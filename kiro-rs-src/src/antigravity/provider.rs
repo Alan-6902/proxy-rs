@@ -273,7 +273,7 @@ impl AntigravityProvider {
             };
             for info in list {
                 let Some(id) = info.get("id").and_then(Value::as_str) else { continue };
-                if !models::is_public(id) || models::is_compact_only(id) {
+                if !models::is_public(id) {
                     continue;
                 }
                 let context = info.get("maxTokens").and_then(Value::as_i64).filter(|c| *c > 0);
@@ -350,58 +350,27 @@ impl AntigravityProvider {
         Ok(results)
     }
 
-    /// 保存对外提供的模型勾选；旧调用方不更改压缩目标。
+    /// 保存对外提供的模型勾选。
     pub fn save_model_selection(&self, ids: &[String]) -> anyhow::Result<()> {
-        self.save_model_settings(ids, None)
-    }
-
-    pub fn compact_model_id(&self) -> anyhow::Result<String> {
-        self.store.compact_model_id()
-    }
-
-    /// 校验当前真实目录，允许压缩目标不对普通请求公开。
-    pub fn save_model_settings(&self, ids: &[String], compact_model_id: Option<&str>) -> anyhow::Result<()> {
         let catalog = self.model_catalog()?;
         for id in ids.iter().map(String::as_str) {
-            if models::is_compact_only(id) || !catalog.iter().any(|model| model.id == id) {
+            if !catalog.iter().any(|model| model.id == id) {
                 anyhow::bail!("模型不在当前目录中: {id}");
             }
         }
-        if let Some(id) = compact_model_id {
-            if models::is_compact_only(id)
-                || (id != self.compact_model_id()? && !catalog.iter().any(|model| model.id == id))
-            {
-                anyhow::bail!("模型不在当前目录中: {id}");
-            }
-        }
-        self.store.set_model_settings(ids, compact_model_id)
+        self.store.set_enabled_model_ids(ids)
     }
 
-    /// 普通模型跟随勾选；压缩专用入口独立保留，即使普通选择明确为空。
     pub fn available_models(&self) -> anyhow::Result<Vec<CatalogModel>> {
         let mut catalog = self.model_catalog()?;
-        let compact_id = self.compact_model_id()?;
-        let target = catalog.iter().find(|entry| entry.id == compact_id).cloned();
-        let compact_upstream = self.resolve_upstream_model(&compact_id)?;
         catalog.retain(|model| model.enabled);
-        catalog.push(CatalogModel {
-            id: models::COMPACT_ONLY_MODEL.to_string(),
-            upstream_model_id: compact_upstream.clone(),
-            display_name: format!("{}（压缩专用）", target.as_ref().map_or_else(|| models::display_name(&compact_id), |entry| entry.display_name.clone())),
-            context_window: target.as_ref().map_or_else(|| models::context_window(&compact_id), |entry| entry.context_window),
-            enabled: true,
-            module: models::module_of(&compact_upstream),
-            account_ids: target.map_or_else(Vec::new, |entry| entry.account_ids),
-        });
         Ok(catalog)
     }
-
 
     pub fn published_models(&self) -> anyhow::Result<Vec<PublishedModel>> {
         let mut published: Vec<PublishedModel> = Vec::new();
         for entry in self.available_models()? {
-            let compact = models::is_compact_only(&entry.id);
-            let base = if compact { entry.id.as_str() } else { models::split_reasoning_variant(&entry.id).0 };
+            let base = models::split_reasoning_variant(&entry.id).0;
             let effort = models::fixed_reasoning_effort(&entry.upstream_model_id);
             if let Some(group) = published.iter_mut().find(|group| group.id == base) {
                 group.context_window = group.context_window.min(entry.context_window);
@@ -415,7 +384,7 @@ impl AntigravityProvider {
             } else {
                 published.push(PublishedModel {
                     id: base.to_string(),
-                    display_name: if compact { entry.display_name.clone() } else { models::base_display_name(&entry.id, &entry.display_name) },
+                    display_name: models::base_display_name(&entry.id, &entry.display_name),
                     context_window: entry.context_window,
                     reasoning_efforts: effort.into_iter().collect(),
                     variants: vec![entry],
@@ -983,9 +952,6 @@ impl AntigravityProvider {
             let Some(entry) = catalog.iter().find(|entry| entry.id == *model) else {
                 anyhow::bail!("模型不在当前目录中: {model}");
             };
-            if models::is_compact_only(model) {
-                anyhow::bail!("模型不在当前目录中: {model}");
-            }
             if !upstreams.contains(&entry.upstream_model_id) {
                 upstreams.push(entry.upstream_model_id.clone());
             }
@@ -1399,14 +1365,13 @@ mod tests {
         let catalog = p.model_catalog().unwrap();
         assert_eq!(catalog.len(), models::PUBLIC_MODELS.len());
         assert!(catalog.iter().all(|m| m.enabled));
-        assert_eq!(p.available_models().unwrap().len(), catalog.len() + 1);
+        assert_eq!(p.available_models().unwrap().len(), catalog.len());
         let opus = catalog.iter().find(|m| m.id == models::CLAUDE_OPUS).unwrap();
         assert_eq!(opus.context_window, models::CLAUDE_CONTEXT_WINDOW);
         p.store.set_enabled_model_ids(&[]).unwrap();
-        assert_eq!(p.available_models().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![models::COMPACT_ONLY_MODEL]);
+        assert!(p.available_models().unwrap().is_empty());
         assert!(p.model_catalog().unwrap().iter().all(|m| !m.enabled));
     }
-
 
     #[test]
     fn published_models_group_only_selected_efforts_and_resolve_the_same_variants() {
@@ -1417,56 +1382,19 @@ mod tests {
             {"id": "gemini-4-hydrogen-high", "displayName": "Gemini 4 Hydrogen (High)", "maxTokens": 1_000_000},
             {"id": "gemini-4-hydrogen-xhigh", "displayName": "Gemini 4 Hydrogen (XHigh)", "maxTokens": 1_000_000}
         ]})).unwrap();
-        p.save_model_settings(&["gemini-4-hydrogen-low".into(), "gemini-4-hydrogen-high".into()],
-            Some("gemini-4-hydrogen-xhigh")).unwrap();
+        p.save_model_selection(&["gemini-4-hydrogen-low".into(), "gemini-4-hydrogen-high".into()]).unwrap();
         let public = p.published_models().unwrap();
-        assert_eq!(public.len(), 2);
+        assert_eq!(public.len(), 1);
         let hydrogen = public.iter().find(|entry| entry.id == "gemini-4-hydrogen").unwrap();
         assert_eq!(hydrogen.display_name, "Gemini 4 Hydrogen");
         assert_eq!(hydrogen.reasoning_efforts, vec![models::ReasoningEffort::Low, models::ReasoningEffort::High]);
-        let compact = public.iter().find(|entry| entry.id == models::COMPACT_ONLY_MODEL).unwrap();
-        assert_eq!(compact.reasoning_efforts, vec![models::ReasoningEffort::XHigh]);
         assert_eq!(p.resolve_published_model("gemini-4-hydrogen", Some("low")).unwrap(), "gemini-4-hydrogen-low");
         assert_eq!(p.resolve_published_model("gemini-4-hydrogen", Some("high")).unwrap(), "gemini-4-hydrogen-high");
         assert_eq!(p.resolve_published_model("gemini-4-hydrogen", None).unwrap(), "gemini-4-hydrogen-high");
         // 客户端遗留的未勾选 effort 使用已公布的默认档位，不越过目录选择。
         assert_eq!(p.resolve_published_model("gemini-4-hydrogen", Some("medium")).unwrap(), "gemini-4-hydrogen-high");
-        assert_eq!(p.resolve_published_model(models::COMPACT_ONLY_MODEL, Some("low")).unwrap(), "gemini-4-hydrogen-xhigh");
-        p.save_model_settings(&["gemini-4-hydrogen-xhigh".into()], Some("gemini-4-hydrogen-low")).unwrap();
+        p.save_model_selection(&["gemini-4-hydrogen-xhigh".into()]).unwrap();
         assert_eq!(p.resolve_published_model("gemini-4-hydrogen", Some("max")).unwrap(), "gemini-4-hydrogen-xhigh");
-        let public = p.published_models().unwrap();
-        assert_eq!(public.iter().find(|entry| entry.id == models::COMPACT_ONLY_MODEL).unwrap().reasoning_efforts,
-            vec![models::ReasoningEffort::Low]);
-    }
-
-    #[test]
-    fn compact_target_is_independent_of_selection_and_validates_before_saving() {
-        let (_db, p, ids) = provider_with_accounts(&["compact@x"]);
-        let target = models::CLAUDE_SONNET_5_5_LOW;
-        p.store.update_quota(ids[0], &serde_json::json!({"models": [
-            {"id": target, "displayName": "Upstream Low", "maxTokens": 333_333},
-            {"id": models::COMPACT_ONLY_MODEL}
-        ]})).unwrap();
-        assert!(!p.model_catalog().unwrap().iter().any(|m| m.id == models::COMPACT_ONLY_MODEL));
-        p.save_model_settings(&[], Some(target)).unwrap();
-        let public = p.available_models().unwrap();
-        assert_eq!(public.len(), 1);
-        assert_eq!(public[0].id, models::COMPACT_ONLY_MODEL);
-        assert_eq!(public[0].display_name, "Upstream Low（压缩专用）");
-        assert_eq!(public[0].context_window, 333_333);
-        assert_eq!(public[0].module, Some(models::AgModule::Claude));
-        assert_eq!(public[0].account_ids, ids);
-        for bad in ["unknown-model", models::COMPACT_ONLY_MODEL] {
-            assert!(p.save_model_settings(&[target.to_string()], Some(bad)).is_err());
-            assert_eq!(p.store.enabled_model_ids().unwrap(), Some(vec![]));
-            assert_eq!(p.compact_model_id().unwrap(), target);
-        }
-        p.save_model_selection(&[target.to_string()]).unwrap();
-        assert_eq!(p.compact_model_id().unwrap(), target);
-        p.store.update_quota(ids[0], &serde_json::json!({"models": [{"id": "replacement-model"}]})).unwrap();
-        p.save_model_settings(&["replacement-model".into()], Some(target)).unwrap();
-        assert_eq!(p.compact_model_id().unwrap(), target);
-        assert!(p.save_model_settings(&[], Some("missing-new-target")).is_err());
     }
 
     #[test]
@@ -1568,7 +1496,7 @@ mod tests {
         ] })).unwrap();
         let catalog = p.model_catalog().unwrap();
         assert!(!catalog.iter().find(|m| m.id == "new-model").unwrap().enabled);
-        assert_eq!(p.available_models().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![models::CLAUDE_OPUS, models::COMPACT_ONLY_MODEL]);
+        assert_eq!(p.available_models().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![models::CLAUDE_OPUS]);
     }
 
     #[test]

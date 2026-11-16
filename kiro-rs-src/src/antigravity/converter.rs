@@ -1225,13 +1225,12 @@ mod tests {
     }
 
     #[test]
-    fn flash_3_8_uses_official_levels_including_compact_alias() {
+    fn flash_3_8_uses_official_levels() {
         for (model, level) in [
             ("gemini-3.8-flash-low", "LOW"),
             ("gemini-3.8-flash-medium", "MEDIUM"),
             ("gemini-3.8-flash-high", "HIGH"),
             ("gemini-3.8-flash-tiered", "HIGH"),
-            (models::COMPACT_ONLY_MODEL, "HIGH"),
         ] {
             let raw = json!({
                 "model": model, "max_tokens": 65536,
@@ -1248,7 +1247,7 @@ mod tests {
         }
         for effort in ["high", "xhigh", "max"] {
             let raw = json!({
-                "model": models::COMPACT_ONLY_MODEL, "max_tokens": 8192,
+                "model": "gemini-3.8-flash", "max_tokens": 8192,
                 "thinking": { "type": "adaptive" },
                 "output_config": { "effort": effort },
                 "messages": [{ "role": "user", "content": "go" }]
@@ -1285,8 +1284,6 @@ mod tests {
             ("gemini-4-hydrogen-medium", models::THINKING_LEVEL_MEDIUM),
             ("gemini-4-hydrogen-high", models::THINKING_LEVEL_HIGH),
             ("gemini-4-hydrogen-xhigh", models::THINKING_LEVEL_EXTRA_HIGH),
-            (models::COMPACT_ONLY_MODEL, models::THINKING_LEVEL_HIGH),
-            (models::LEGACY_COMPACT_ONLY_MODEL, models::THINKING_LEVEL_HIGH),
         ] {
             for effort in ["low", "medium", "high", "xhigh", "max"] {
                 let raw = json!({
@@ -1338,7 +1335,7 @@ mod tests {
 
     #[test]
     fn flash_3_8_rejects_numeric_budgets_and_unknown_effort() {
-        for model in ["gemini-3.8-flash-high", models::COMPACT_ONLY_MODEL] {
+        for model in ["gemini-3.8-flash-high", "gemini-3.8-flash"] {
             for options in [
                 json!({ "thinking": { "type": "enabled", "budget_tokens": 20000 } }),
                 json!({ "thinking": { "type": "adaptive", "budget_tokens": 0 } }),
@@ -1465,7 +1462,7 @@ mod tests {
     fn foreign_client_signatures_are_never_forwarded_to_gemini_or_claude() {
         // Devin 等外部 Claude 上游的签名和 agy 签名同为 Base64，不能按格式猜测来源。
         let foreign = "Q0FRUzJnVUtFZ2dURUFJWUFqZ0JRZ2gwYUdsdWEybHVaeElNdEo5Uzl6Y3lnbFBIM3NBc0dneVgzS3ZZQytWUnEwY1lHb1lpTUdaNmdZMHpQNk9xbGkxSC9QZXF1T3l4Wm8xbEo5VzA0bThUVDg0Y0hQb25JNEc5SFE3WWRISVg3Uk44bTNMcXJpcjFCTlR1WSt5L2hCUXN1N2ZqNjl0b3ozUQ==";
-        for model in ["gemini-3.8-flash-compact", "claude-opus-5-5-high"] {
+        for model in ["gemini-3.8-flash-high", "claude-opus-5-5-high"] {
             let out = convert_json(json!({
                 "model": model,
                 "max_tokens": 4096,

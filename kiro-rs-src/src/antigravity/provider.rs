@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -25,7 +24,7 @@ use super::consts::{
     STICKY_SESSION_TTL_SECS, STREAM_GENERATE_PATH, TOKEN_REFRESH_SKEW_MS, VERSION_REFRESH_SECS,
 };
 use super::converter::{to_aicode_request, upstream_session_id};
-use super::models;
+use super::{converter, models, signatures};
 use super::store::{AgAccount, AgAccountView, AgCounter, AgStore, NewAccount};
 use crate::http_client::{ProxyConfig, build_client, build_streaming_client};
 use crate::kiro::account_store::now_ms;
@@ -91,11 +90,25 @@ pub struct OAuthStart {
 #[serde(rename_all = "camelCase")]
 pub struct CatalogModel {
     pub id: String,
+    /// 实际路由模型，供账号开关对齐已持久化的精确禁用 ID。
+    pub upstream_model_id: String,
     pub display_name: String,
     pub context_window: i32,
     pub enabled: bool,
+    pub module: Option<models::AgModule>,
     /// 当前模型列表里有这个模型的启用账号 id（仅管理接口展示用，公开接口不输出）
     pub account_ids: Vec<i64>,
+}
+
+
+/// 对外按基础型号聚合；能力与请求解析共用这些已启用的实际路由档位。
+#[derive(Debug, Clone)]
+pub struct PublishedModel {
+    pub id: String,
+    pub display_name: String,
+    pub context_window: i32,
+    pub reasoning_efforts: Vec<models::ReasoningEffort>,
+    pub variants: Vec<CatalogModel>,
 }
 
 /// 一次扫描里单个账号的结果
@@ -119,6 +132,8 @@ pub struct AntigravityProvider {
     store: Arc<AgStore>,
     api_client: Client,
     generate_client: Client,
+    #[cfg(test)]
+    generate_endpoint: Option<String>,
     /// 登录与刷新 token 用的 OAuth 客户端，来自配置文件
     oauth: OAuthClient,
     /// (账号, 模型) → 冷却到期时刻；额度按模型计，一个模型限流不影响同号的其它模型
@@ -132,7 +147,6 @@ pub struct AntigravityProvider {
     last_used_flushed: Mutex<HashMap<i64, Instant>>,
     /// 同一账号的刷新串行化，避免并发请求各自去刷
     refresh_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
-    cursor: AtomicUsize,
     oauth_sessions: Mutex<HashMap<String, OAuthSessionView>>,
 }
 
@@ -157,6 +171,8 @@ impl AntigravityProvider {
             store,
             api_client: build_client(proxy, API_TIMEOUT_SECS, tls_backend)?,
             generate_client: build_streaming_client(proxy, GENERATE_READ_IDLE_SECS, tls_backend)?,
+            #[cfg(test)]
+            generate_endpoint: None,
             oauth,
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
@@ -164,7 +180,6 @@ impl AntigravityProvider {
             sticky_sessions: Mutex::new(HashMap::new()),
             last_used_flushed: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
-            cursor: AtomicUsize::new(0),
             oauth_sessions: Mutex::new(HashMap::new()),
         })
     }
@@ -258,7 +273,7 @@ impl AntigravityProvider {
             };
             for info in list {
                 let Some(id) = info.get("id").and_then(Value::as_str) else { continue };
-                if !models::is_public(id) {
+                if !models::is_public(id) || models::is_compact_only(id) {
                     continue;
                 }
                 let context = info.get("maxTokens").and_then(Value::as_i64).filter(|c| *c > 0);
@@ -278,13 +293,40 @@ impl AntigravityProvider {
         }
         if entries.is_empty() {
             entries.extend(models::PUBLIC_MODELS.iter().map(|(id, _)| (id.to_string(), (None, None, Vec::new()))));
+        } else {
+            for &(synthetic_id, fallback_id, label) in models::SYNTHETIC_MAX_MODELS {
+                if !entries.contains_key(synthetic_id)
+                    && let Some((context, _, account_ids)) = entries.get(fallback_id).cloned()
+                {
+                    entries.insert(synthetic_id.to_string(), (context, Some(label.to_string()), account_ids));
+                }
+            }
         }
-        let mut catalog: Vec<_> = entries.into_iter().map(|(id, (context, display_name, account_ids))| CatalogModel {
-            display_name: display_name.unwrap_or_else(|| models::display_name(&id)),
-            context_window: context.map_or_else(|| models::context_window(&id), |c| c.min(i32::MAX as i64) as i32),
-            enabled: enabled.as_ref().is_none_or(|ids| ids.contains(&id)),
-            account_ids,
-            id,
+        let native_listed = |target: &str| {
+            accounts.iter().filter(|a| !a.disabled).any(|a| {
+                a.quota.as_ref().and_then(|q| q.get("models")).and_then(Value::as_array)
+                    .is_some_and(|list| list.iter().any(|m| m.get("id").and_then(Value::as_str) == Some(target)))
+            })
+        };
+        let resolve_upstream = |id: &str| {
+            let mapped = models::map_model(id);
+            match models::fallback_tier_model(&mapped) {
+                Some(fallback) if !native_listed(&mapped) => fallback.to_string(),
+                _ => mapped,
+            }
+        };
+        let mut catalog: Vec<_> = entries.into_iter().map(|(id, (context, display_name, account_ids))| {
+            let upstream_model_id = resolve_upstream(&id);
+            let module = models::module_of(&upstream_model_id);
+            CatalogModel {
+                upstream_model_id,
+                display_name: display_name.unwrap_or_else(|| models::display_name(&id)),
+                context_window: context.map_or_else(|| models::context_window(&id), |c| c.min(i32::MAX as i64) as i32),
+                enabled: enabled.as_ref().is_none_or(|ids| ids.contains(&id)),
+                module,
+                account_ids,
+                id,
+            }
         }).collect();
         catalog.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(catalog)
@@ -308,24 +350,98 @@ impl AntigravityProvider {
         Ok(results)
     }
 
-    /// 保存勾选，并按当前目录把勾选的模型分组到支持它的账号上。
-    /// 之后选账号只看这份分组，账号或订阅变了需要重新扫描并保存。
+    /// 保存对外提供的模型勾选；旧调用方不更改压缩目标。
     pub fn save_model_selection(&self, ids: &[String]) -> anyhow::Result<()> {
-        let catalog = self.model_catalog()?;
-        if let Some(id) = ids.iter().find(|id| !catalog.iter().any(|m| &m.id == *id)) {
-            anyhow::bail!("模型不在当前目录中: {id}");
-        }
-        let groups: HashMap<String, Vec<i64>> = catalog
-            .into_iter()
-            .filter(|m| ids.contains(&m.id) && !m.account_ids.is_empty())
-            .map(|m| (m.id, m.account_ids))
-            .collect();
-        self.store.save_model_selection(ids, &groups)
+        self.save_model_settings(ids, None)
     }
 
-    /// 仅返回已勾选的模型，明确空选择不会重新启用兜底目录。
+    pub fn compact_model_id(&self) -> anyhow::Result<String> {
+        self.store.compact_model_id()
+    }
+
+    /// 校验当前真实目录，允许压缩目标不对普通请求公开。
+    pub fn save_model_settings(&self, ids: &[String], compact_model_id: Option<&str>) -> anyhow::Result<()> {
+        let catalog = self.model_catalog()?;
+        for id in ids.iter().map(String::as_str) {
+            if models::is_compact_only(id) || !catalog.iter().any(|model| model.id == id) {
+                anyhow::bail!("模型不在当前目录中: {id}");
+            }
+        }
+        if let Some(id) = compact_model_id {
+            if models::is_compact_only(id)
+                || (id != self.compact_model_id()? && !catalog.iter().any(|model| model.id == id))
+            {
+                anyhow::bail!("模型不在当前目录中: {id}");
+            }
+        }
+        self.store.set_model_settings(ids, compact_model_id)
+    }
+
+    /// 普通模型跟随勾选；压缩专用入口独立保留，即使普通选择明确为空。
     pub fn available_models(&self) -> anyhow::Result<Vec<CatalogModel>> {
-        Ok(self.model_catalog()?.into_iter().filter(|model| model.enabled).collect())
+        let mut catalog = self.model_catalog()?;
+        let compact_id = self.compact_model_id()?;
+        let target = catalog.iter().find(|entry| entry.id == compact_id).cloned();
+        let compact_upstream = self.resolve_upstream_model(&compact_id)?;
+        catalog.retain(|model| model.enabled);
+        catalog.push(CatalogModel {
+            id: models::COMPACT_ONLY_MODEL.to_string(),
+            upstream_model_id: compact_upstream.clone(),
+            display_name: format!("{}（压缩专用）", target.as_ref().map_or_else(|| models::display_name(&compact_id), |entry| entry.display_name.clone())),
+            context_window: target.as_ref().map_or_else(|| models::context_window(&compact_id), |entry| entry.context_window),
+            enabled: true,
+            module: models::module_of(&compact_upstream),
+            account_ids: target.map_or_else(Vec::new, |entry| entry.account_ids),
+        });
+        Ok(catalog)
+    }
+
+
+    pub fn published_models(&self) -> anyhow::Result<Vec<PublishedModel>> {
+        let mut published: Vec<PublishedModel> = Vec::new();
+        for entry in self.available_models()? {
+            let compact = models::is_compact_only(&entry.id);
+            let base = if compact { entry.id.as_str() } else { models::split_reasoning_variant(&entry.id).0 };
+            let effort = models::fixed_reasoning_effort(&entry.upstream_model_id);
+            if let Some(group) = published.iter_mut().find(|group| group.id == base) {
+                group.context_window = group.context_window.min(entry.context_window);
+                if let Some(effort) = effort {
+                    if !group.reasoning_efforts.contains(&effort) {
+                        group.reasoning_efforts.push(effort);
+                        group.reasoning_efforts.sort_unstable();
+                    }
+                }
+                group.variants.push(entry);
+            } else {
+                published.push(PublishedModel {
+                    id: base.to_string(),
+                    display_name: if compact { entry.display_name.clone() } else { models::base_display_name(&entry.id, &entry.display_name) },
+                    context_window: entry.context_window,
+                    reasoning_efforts: effort.into_iter().collect(),
+                    variants: vec![entry],
+                });
+            }
+        }
+        Ok(published)
+    }
+
+    /// 带档位的历史 ID 原样兼容；基础型号只会解析到本次公布的已选档位。
+    pub fn resolve_published_model(&self, model: &str, effort: Option<&str>) -> anyhow::Result<String> {
+        let published = self.published_models()?;
+        let Some(group) = published.iter().find(|group| group.id == model) else {
+            return Ok(model.to_string());
+        };
+        let requested = effort.and_then(models::ReasoningEffort::parse);
+        let level = |variant: &CatalogModel| models::fixed_reasoning_effort(&variant.upstream_model_id);
+        let variant = requested.and_then(|wanted| group.variants.iter().find(|entry| {
+            level(entry).is_some_and(|actual| actual == wanted || matches!((actual, wanted),
+                (models::ReasoningEffort::XHigh, models::ReasoningEffort::Max)
+                | (models::ReasoningEffort::Max, models::ReasoningEffort::XHigh)))
+        }))
+            .or_else(|| group.variants.iter().find(|entry| level(entry) == Some(models::ReasoningEffort::High)))
+            .or_else(|| group.variants.iter().max_by_key(|entry| level(entry)))
+            .expect("公布的模型至少包含一个实际路由档位");
+        Ok(variant.upstream_model_id.clone())
     }
 
     fn is_cooling(&self, id: i64, model: &str) -> bool {
@@ -414,7 +530,7 @@ impl AntigravityProvider {
         }
     }
 
-    /// 会话当前粘着的账号（过期的顺手清掉）
+    /// 会话最近一次成功的账号（过期的顺手清掉）；只用于维护记录，不参与选号
     fn sticky_account(&self, session_key: &str) -> Option<i64> {
         let mut map = self.sticky_sessions.lock();
         match map.get(session_key) {
@@ -428,13 +544,14 @@ impl AntigravityProvider {
     }
 
     fn bind_session(&self, session_key: &str, id: i64) {
+        // 清理已过期的会话记录，但不再用粘着账号覆盖用户拖动后的顺序
+        let _ = self.sticky_account(session_key);
         let mut map = self.sticky_sessions.lock();
         if map.len() >= STICKY_SESSION_MAX && !map.contains_key(session_key) {
             let ttl = Duration::from_secs(STICKY_SESSION_TTL_SECS);
             map.retain(|_, (_, last)| last.elapsed() < ttl);
             if map.len() >= STICKY_SESSION_MAX {
-                // 仍满：丢掉最久没用的一条
-                if let Some(oldest) = map.iter().min_by_key(|(_, (_, last))| *last).map(|(k, _)| k.clone()) {
+                if let Some(oldest) = map.iter().min_by_key(|(_, last)| *last).map(|(k, _)| k.clone()) {
                     map.remove(&oldest);
                 }
             }
@@ -532,10 +649,9 @@ impl AntigravityProvider {
         }
     }
 
-    /// 本轮候选账号：启用、未在该模型上冷却。
-    /// 会话已粘着某个可用账号时把它排第一；新会话按轮询游标挑起点
-    /// 账号与模型分组都读内存快照，不碰 SQLite
-    fn candidates(&self, model: &str, session_key: Option<&str>) -> Result<Vec<Arc<AgAccount>>, AgError> {
+    /// 本轮候选账号按拖动后的顺序排列；不可用账号跳过，失败时依次回退。
+    /// 会话粘着不再覆盖用户排序，账号读内存快照，不碰 SQLite。
+    fn candidates(&self, model: &str, _session_key: Option<&str>) -> Result<Vec<Arc<AgAccount>>, AgError> {
         let all = self
             .store
             .snapshot()
@@ -548,24 +664,29 @@ impl AntigravityProvider {
         if enabled.is_empty() {
             return Err(AgError::new(StatusCode::SERVICE_UNAVAILABLE, "没有可用的 Antigravity 账号"));
         }
-        // 模型分组：用户在模型目录扫描并保存勾选时固定下来，之后不自动变。
-        // 分组里有这个模型时只用组内账号；没有（未保存过、别名、隐藏模型）时照常全部试。
-        let groups = self
-            .store
-            .model_accounts()
-            .map_err(|e| AgError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let pool = match groups.as_ref().and_then(|groups| groups.get(model)) {
-            Some(ids) => {
-                let pool: Vec<Arc<AgAccount>> = enabled.into_iter().filter(|a| ids.contains(&a.id)).collect();
-                if pool.is_empty() {
-                    return Err(AgError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!("模型分组里支持 {model} 的账号都已停用；账号有变动时请在模型目录重新扫描并保存"),
-                    ));
-                }
-                pool
-            }
-            None => enabled,
+        // 账号卡片上单独关掉的模块：该号不接这类模型
+        let module = models::module_of(model);
+        let enabled: Vec<Arc<AgAccount>> = enabled
+            .into_iter()
+            .filter(|a| !a.disabled_models.iter().any(|id| id == model)
+                && module.is_none_or(|m| !a.disabled_modules.contains(&m)))
+            .collect();
+        if enabled.is_empty() {
+            return Err(AgError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("所有可用账号都关掉了 {model} 或其所属模块"),
+            ));
+        }
+        // 按各账号最近一次拉到的模型列表实时挑：列表里有该模型的号优先；
+        // 还没拉过列表的号视为可能支持。没有任何号列出该模型（别名、隐藏模型）时照常全部试。
+        let lists = |a: &AgAccount| a.quota.as_ref().and_then(|q| q.get("models")).and_then(Value::as_array).cloned();
+        let listed = |a: &AgAccount| {
+            lists(a).is_some_and(|list| list.iter().any(|m| m.get("id").and_then(Value::as_str) == Some(model)))
+        };
+        let pool: Vec<Arc<AgAccount>> = if enabled.iter().any(|a| listed(a)) {
+            enabled.into_iter().filter(|a| listed(a) || lists(a).is_none()).collect()
+        } else {
+            enabled
         };
         let mut ready: Vec<Arc<AgAccount>> = pool.into_iter().filter(|a| !self.is_cooling(a.id, model)).collect();
         if ready.is_empty() {
@@ -574,16 +695,7 @@ impl AntigravityProvider {
                 format!("所有 Antigravity 账号在 {model} 上都已限流，请稍后再试"),
             ));
         }
-        let sticky = session_key
-            .and_then(|k| self.sticky_account(k))
-            .and_then(|id| ready.iter().position(|a| a.id == id));
-        match sticky {
-            Some(pos) => ready.rotate_left(pos),
-            None => {
-                let start = self.cursor.fetch_add(1, Ordering::Relaxed) % ready.len();
-                ready.rotate_left(start);
-            }
-        }
+        ready.sort_by_key(|a| (a.sort_order, a.id));
         Ok(ready)
     }
 
@@ -591,18 +703,23 @@ impl AntigravityProvider {
     ///
     /// 同一账号内：daily 连不上或 5xx 时稍等后改走 sandbox；上游建议的等待很短的 429 在原号等完重试一次。
     /// 账号间：429 / 401 / 403 / 404 换下一个号，换号前随机退避，避免短时间多号连发。
-    /// 400 是请求本身的问题，换号无意义，直接返回。
-    /// `session_key` 相同的请求尽量落在同一账号上，并带稳定的 `sessionId`，上游前缀缓存才能命中。
+    /// 400 通常直接返回；仅历史 thinking 缺签名时修复历史、原号重试一次。
+    /// `session_key` 只用于生成稳定的上游 `sessionId`；账号选择严格按拖动顺序。
     pub async fn stream_generate(
         &self,
         envelope: &Value,
         model: &str,
         session_key: Option<&str>,
-    ) -> Result<reqwest::Response, AgError> {
+        original_request: &crate::anthropic::types::MessagesRequest,
+        raw: &Value,
+    ) -> Result<(reqwest::Response, Option<signatures::SignatureContext>), AgError> {
         let candidates = self.candidates(model, session_key)?;
         let mut last_error = AgError::new(StatusCode::BAD_GATEWAY, "Antigravity 上游调用失败");
         let mut all_rate_limited = true;
         let user_agent = client::user_agent();
+        let mut thinking_recovery = Some(());
+        // 上游疑似按整句拉黑了系统提示时置位：本请求后续所有账号都改用「指令挪进 user」的形态
+        let mut demote_system = false;
 
         for (attempt, account) in candidates.iter().take(MAX_ACCOUNT_ATTEMPTS).enumerate() {
             if attempt > 0 {
@@ -618,39 +735,47 @@ impl AntigravityProvider {
             };
             let (project, user_tier) = self.ensure_project(account, &token).await;
             let session_id = upstream_session_id(account.id, session_key);
-            let mut ccpa_body = envelope.clone();
+            let mut restored = envelope.clone();
+            let mut signature_context = signatures::prepare(&mut restored, model, account.id, session_key);
+            converter::restore_thinking_config(&mut restored, original_request, raw, model);
+            if demote_system {
+                converter::demote_system_instruction(&mut restored);
+            }
+            let mut ccpa_body = restored.clone();
             if let Some(p) = &project {
                 ccpa_body["project"] = Value::String(p.clone());
             }
             ccpa_body["userAgent"] = Value::String(ENVELOPE_USER_AGENT.to_string());
             ccpa_body["request"]["sessionId"] = Value::String(session_id.clone());
-            let aicode_body = to_aicode_request(envelope, model, &user_tier, &session_id);
+            let mut aicode_body = to_aicode_request(&restored, model, &user_tier, &session_id);
 
-            let endpoints: Vec<(&str, &Value)> = if models::prefers_aicode_endpoint(model) {
-                AICODE_GENERATE_BASE_URLS.iter().map(|u| (*u, &aicode_body)).collect()
+            let endpoints: Vec<(&str, bool)> = if models::prefers_aicode_endpoint(model) {
+                AICODE_GENERATE_BASE_URLS.iter().map(|base| (*base, true)).collect()
             } else {
-                GENERATE_BASE_URLS
-                    .iter()
-                    .map(|u| (*u, &ccpa_body))
-                    .chain(AICODE_GENERATE_BASE_URLS.iter().map(|u| (*u, &aicode_body)))
-                    .collect()
+                GENERATE_BASE_URLS.iter().map(|base| (*base, false))
+                    .chain(AICODE_GENERATE_BASE_URLS.iter().map(|base| (*base, true))).collect()
             };
+            #[cfg(test)]
+            let endpoints = self.generate_endpoint.as_deref().map_or_else(
+                || endpoints.clone(), |base| vec![(base, models::prefers_aicode_endpoint(model))],
+            );
 
             let mut retried_auth = false;
             let mut retried_in_place = false;
             let mut not_found_everywhere = true;
-            'endpoints: for (endpoint_index, (base, req_body)) in endpoints.iter().enumerate() {
+            'endpoints: for (endpoint_index, (base, aicode)) in endpoints.iter().enumerate() {
                 if endpoint_index > 0 {
                     jittered_sleep(ENDPOINT_SWITCH_DELAY_MS, ENDPOINT_SWITCH_JITTER_MS).await;
                 }
                 loop {
                     let url = format!("{base}{STREAM_GENERATE_PATH}");
+                    let req_body = if *aicode { &aicode_body } else { &ccpa_body };
                     let sent = self
                         .generate_client
                         .post(&url)
                         .bearer_auth(&token)
                         .header(header::USER_AGENT, &user_agent)
-                        .json(*req_body)
+                        .json(req_body)
                         .send()
                         .await;
                     let resp = match sent {
@@ -682,7 +807,7 @@ impl AntigravityProvider {
                             tracing::warn!("清除 Antigravity 账号 #{} 错误状态失败: {e}", account.id);
                         }
                         tracing::info!("Antigravity 账号 #{}（{}）处理 {model}", account.id, account.email);
-                        return Ok(resp);
+                        return Ok((resp, signature_context));
                     }
                     let text = resp.text().await.unwrap_or_default();
                     let detail = UpstreamError { status: status.as_u16(), body: text };
@@ -692,6 +817,20 @@ impl AntigravityProvider {
                     }
                     match status {
                         StatusCode::TOO_MANY_REQUESTS => {
+                            let suspected_block = !models::is_claude(model) && client::is_suspected_prompt_block(&detail.body);
+                            // 无明细的 RESOURCE_EXHAUSTED 多半是上游按整句拉黑了系统提示，和账号额度无关：
+                            // 不冷却账号，把客户端指令挪进首条 user 消息后原号重试一次
+                            if suspected_block && !demote_system && converter::demote_system_instruction(&mut ccpa_body) {
+                                demote_system = true;
+                                aicode_body = to_aicode_request(&ccpa_body, model, &user_tier, &session_id);
+                                tracing::warn!(account_id = account.id, model,
+                                    "Antigravity 疑似系统提示含上游拦截句（无明细 429），客户端指令挪进 user 消息后原号重试");
+                                continue;
+                            }
+                            if suspected_block && demote_system {
+                                tracing::warn!(account_id = account.id, model,
+                                    "Antigravity 系统提示挪走后仍回无明细 429，按普通限流处理");
+                            }
                             let hinted = client::parse_retry_delay_secs(&detail.body);
                             // 很快就能恢复：原号等一下再试，比换号更像真人，也保住前缀缓存
                             if let Some(wait) = hinted.filter(|s| !retried_in_place && *s <= RETRY_IN_PLACE_MAX_SECS) {
@@ -733,6 +872,23 @@ impl AntigravityProvider {
                             }
                         }
                         StatusCode::BAD_REQUEST => {
+                            if models::is_claude(model) && client::is_missing_thinking_signature(&detail.body)
+                                && thinking_recovery.take().is_some()
+                            {
+                                let mut repaired = envelope.clone();
+                                signature_context = signatures::prepare_without_thinking(
+                                    &mut repaired, model, account.id, session_key,
+                                );
+                                converter::restore_thinking_config(&mut repaired, original_request, raw, model);
+                                if let Some(p) = &project { repaired["project"] = Value::String(p.clone()); }
+                                repaired["userAgent"] = Value::String(ENVELOPE_USER_AGENT.to_string());
+                                repaired["request"]["sessionId"] = Value::String(session_id.clone());
+                                aicode_body = to_aicode_request(&repaired, model, &user_tier, &session_id);
+                                ccpa_body = repaired;
+                                tracing::warn!(account_id = account.id, model,
+                                    "Antigravity 历史思考签名缺失，保留正文和工具、修复缓存后原号重试一次");
+                                continue;
+                            }
                             return Err(AgError::new(StatusCode::BAD_REQUEST, detail.to_string()));
                         }
                         s if s.is_server_error() => {
@@ -783,8 +939,66 @@ impl AntigravityProvider {
         Ok(self.store.get(id)?.as_ref().map(AgAccountView::from))
     }
 
+    pub fn set_display_name(&self, id: i64, display_name: Option<&str>) -> anyhow::Result<bool> {
+        self.store.set_display_name(id, display_name)
+    }
+
+    pub fn set_account_order(&self, ids: &[i64]) -> anyhow::Result<()> {
+        self.store.set_account_order(ids)
+    }
+
+    pub fn set_metadata(&self, id: i64, priority: u32, remark: Option<&str>) -> anyhow::Result<bool> {
+        self.store.set_metadata(id, priority, remark)
+    }
+
+    /// 将模型名解析为当前账号池实际可调度的上游模型 id：
+    /// 合成 Max 档位若尚未被任何启用账号原生下发，自动落到对应的 High 档位。
+    pub fn resolve_upstream_model(&self, model: &str) -> anyhow::Result<String> {
+        let mapped = models::map_model(model);
+        let Some(fallback) = models::fallback_tier_model(&mapped) else {
+            return Ok(mapped);
+        };
+        let accounts = self.store.snapshot()?;
+        let native_available = accounts.iter().filter(|a| !a.disabled).any(|a| {
+            a.quota
+                .as_ref()
+                .and_then(|q| q.get("models"))
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|m| m.get("id").and_then(Value::as_str) == Some(mapped.as_str())))
+        });
+        Ok(if native_available { mapped } else { fallback.to_string() })
+    }
+
+    pub fn set_model_disabled(&self, id: i64, model: &str, disabled: bool) -> anyhow::Result<bool> {
+        self.set_models_disabled(id, &[model.to_string()], disabled)
+    }
+
+    pub fn set_models_disabled(&self, id: i64, requested: &[String], disabled: bool) -> anyhow::Result<bool> {
+        if requested.is_empty() {
+            anyhow::bail!("模型不在当前目录中: 空列表");
+        }
+        let catalog = self.model_catalog()?;
+        let mut upstreams = Vec::new();
+        for model in requested {
+            let Some(entry) = catalog.iter().find(|entry| entry.id == *model) else {
+                anyhow::bail!("模型不在当前目录中: {model}");
+            };
+            if models::is_compact_only(model) {
+                anyhow::bail!("模型不在当前目录中: {model}");
+            }
+            if !upstreams.contains(&entry.upstream_model_id) {
+                upstreams.push(entry.upstream_model_id.clone());
+            }
+        }
+        self.store.set_models_disabled(id, &upstreams, disabled)
+    }
+
     pub fn set_disabled(&self, id: i64, disabled: bool) -> anyhow::Result<bool> {
         self.store.set_disabled(id, disabled)
+    }
+
+    pub fn set_module_disabled(&self, id: i64, module: models::AgModule, disabled: bool) -> anyhow::Result<bool> {
+        self.store.set_module_disabled(id, module, disabled)
     }
 
     /// 失败计数清零，同时清掉该号的限流冷却，下次请求可以立即用它
@@ -960,8 +1174,163 @@ mod tests {
         (TempDb(dir), provider, ids)
     }
 
+    #[tokio::test]
+    async fn missing_thinking_signature_recovers_once_and_repairs_cached_history() {
+        use axum::{Json, Router, response::IntoResponse};
+        use crate::anthropic::types::MessagesRequest;
+
+        for (missing_signature, succeeds_after_retry) in [(true, true), (true, false), (false, true)] {
+            let (_db, mut provider, ids) = provider_with_accounts(&["signature-recovery@test.invalid"]);
+            provider.store.update_project(ids[0], Some("p"), Some("g1-ultra-tier")).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            provider.generate_endpoint = Some(format!("http://{}/v1alpha", listener.local_addr().unwrap()));
+            provider.generate_client = Client::builder().no_proxy().build().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let captured = requests.clone();
+            let app = Router::new().fallback(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    let mut requests = captured.lock();
+                    requests.push(body);
+                    if requests.len() > 1 && succeeds_after_retry {
+                        return (StatusCode::OK, "ok").into_response();
+                    }
+                    let message = if missing_signature {
+                        "messages.55.content.1.thinking.signature: Field required"
+                    } else { "messages.55.content.1.tool_use.id: Field required" };
+                    let native = serde_json::json!({ "type": "error", "error": {
+                        "type": "invalid_request_error", "message": message
+                    } });
+                    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": {
+                        "code": 400, "status": "INVALID_ARGUMENT", "message": native.to_string()
+                    } }))).into_response()
+                }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let mut raw = serde_json::json!({
+                "model": "claude-opus-5-5-high", "max_tokens": 4096,
+                "thinking": { "type": "adaptive" },
+                "metadata": { "user_id": format!("user_test_session_{}", uuid::Uuid::new_v4()) },
+                "tools": [{ "name": "probe", "input_schema": { "type": "object" } }],
+                "messages": [{ "role": "user", "content": "signature recovery test" }]
+            });
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            let mut initial = converter::convert(&req, &raw);
+            signatures::prepare(&mut initial.envelope, &initial.model, ids[0], initial.session_key.as_deref()).unwrap()
+                .remember(&[
+                    serde_json::json!({ "text": "answer", "thoughtSignature": "private-text" }),
+                    serde_json::json!({ "text": "", "thought": true, "thoughtSignature": "opaque-carrier" }),
+                    serde_json::json!({ "functionCall": { "name": "probe", "args": {}, "id": "toolu_recovery" }, "thoughtSignature": "private-tool" }),
+                ]);
+            raw["messages"].as_array_mut().unwrap().extend([
+                serde_json::json!({ "role": "assistant", "content": [
+                    { "type": "text", "text": "answer" },
+                    { "type": "tool_use", "id": "toolu_recovery", "name": "probe", "input": {} }
+                ] }),
+                serde_json::json!({ "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_recovery", "content": "ok" }
+                ] }),
+            ]);
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            let converted = converter::convert(&req, &raw);
+            let result = provider.stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), &req, &raw).await;
+            if missing_signature && succeeds_after_retry {
+                let (response, context) = result.unwrap();
+                assert!(context.is_some());
+                assert_eq!(response.text().await.unwrap(), "ok");
+            } else { assert_eq!(result.err().unwrap().status, StatusCode::BAD_REQUEST); }
+            server.abort();
+            let _ = server.await;
+            let requests = requests.lock();
+            assert_eq!(requests.len(), if missing_signature { 2 } else { 1 });
+            // 首次请求：缓存里的 thought 已按 Claude 规则合并成一个块并放在正文前。
+            assert_eq!(requests[0]["contents"][1]["parts"][0]["thought"], true);
+            assert_eq!(requests[0]["contents"][1]["parts"][0]["thoughtSignature"], "opaque-carrier");
+            assert_eq!(requests[0]["contents"][1]["parts"][1]["text"], "answer");
+            if missing_signature {
+                let parts = requests[1]["contents"][1]["parts"].as_array().unwrap();
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts[0], serde_json::json!({ "text": "answer" }));
+                assert_eq!(parts[1]["functionCall"]["id"], "toolu_recovery");
+                assert_eq!(parts[1]["thoughtSignature"], super::super::consts::PLACEHOLDER_THOUGHT_SIGNATURE);
+                assert_eq!(requests[0]["contents"][2], requests[1]["contents"][2]);
+                let mut later = converted.envelope.clone();
+                signatures::prepare(&mut later, &converted.model, ids[0], converted.session_key.as_deref());
+                assert_eq!(&later["request"]["contents"][1]["parts"], &serde_json::json!(parts));
+            }
+        }
+    }
+
     fn first_candidate(p: &AntigravityProvider, session: Option<&str>) -> i64 {
         p.candidates("m", session).unwrap()[0].id
+    }
+
+    /// 无明细 429 = 疑似系统提示被拦截：挪走系统提示原号重试一次，成功则不冷却；
+    /// 挪走后仍失败按普通限流冷却；带明细的真实额度 429 不触发兜底
+    #[tokio::test]
+    async fn prompt_block_429_demotes_system_once_without_penalizing_account() {
+        use axum::{Json, Router, response::IntoResponse};
+        use crate::anthropic::types::MessagesRequest;
+
+        const MARKER: &str = "BLOCKED-PHRASE-MARKER";
+        // (上游行为, 期望请求次数, 期望成功, 期望冷却)
+        for (behavior, expected_requests, succeeds, cooling) in [
+            ("block_system", 2, true, false),
+            ("always_block", 2, false, true),
+            ("real_quota", 1, false, true),
+        ] {
+            let (_db, mut provider, ids) = provider_with_accounts(&["prompt-block@test.invalid"]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
+            provider.generate_client = Client::builder().no_proxy().build().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let captured = requests.clone();
+            let app = Router::new().fallback(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    let system = body["request"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap_or("").to_string();
+                    captured.lock().push(body);
+                    let blocked = serde_json::json!({ "error": {
+                        "code": 429, "message": "Resource has been exhausted (e.g. check quota).", "status": "RESOURCE_EXHAUSTED"
+                    } });
+                    match behavior {
+                        "block_system" if !system.contains(MARKER) => (StatusCode::OK, "ok").into_response(),
+                        "real_quota" => (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": {
+                            "code": 429, "message": "Individual quota reached.", "status": "RESOURCE_EXHAUSTED",
+                            "details": [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED",
+                                "metadata": { "quotaResetDelay": "3600s" } }]
+                        } }))).into_response(),
+                        _ => (StatusCode::TOO_MANY_REQUESTS, Json(blocked)).into_response(),
+                    }
+                }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let raw = serde_json::json!({
+                "model": "gemini-4-carbon-high", "max_tokens": 4096,
+                "system": format!("Keep answers short. {MARKER}"),
+                "messages": [{ "role": "user", "content": "hello" }]
+            });
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            let converted = converter::convert(&req, &raw);
+            let result = provider.stream_generate(&converted.envelope, &converted.model, None, &req, &raw).await;
+            server.abort();
+            let _ = server.await;
+
+            assert_eq!(result.is_ok(), succeeds, "{behavior}");
+            if !succeeds {
+                assert_eq!(result.err().unwrap().status, StatusCode::TOO_MANY_REQUESTS, "{behavior}");
+            }
+            assert_eq!(provider.is_cooling(ids[0], &converted.model), cooling, "{behavior}");
+            let requests = requests.lock();
+            assert_eq!(requests.len(), expected_requests, "{behavior}");
+            if expected_requests == 2 {
+                let retry = &requests[1]["request"];
+                assert_eq!(retry["systemInstruction"]["parts"][0]["text"], super::super::consts::DEFAULT_IDENTITY);
+                let preamble = retry["contents"][0]["parts"][0]["text"].as_str().unwrap();
+                assert!(preamble.starts_with("<system_instructions>") && preamble.contains(MARKER));
+                assert_eq!(retry["contents"][0]["parts"][1]["text"], "hello");
+            }
+        }
     }
 
     #[test]
@@ -978,32 +1347,50 @@ mod tests {
             v.sort();
             v
         };
-        // 没保存过分组：照常全部试
-        assert_eq!(ids_for(argon), vec![ids[0], ids[1]]);
-        let catalog = p.model_catalog().unwrap();
-        assert_eq!(catalog.iter().find(|m| m.id == argon).unwrap().account_ids, vec![ids[1]]);
-
-        p.save_model_selection(&[argon.to_string(), "gemini-3-flash".to_string()]).unwrap();
+        // 只发给列表里有该模型的号，不用保存
         assert_eq!(ids_for(argon), vec![ids[1]]);
         assert_eq!(ids_for("gemini-3-flash"), vec![ids[0], ids[1]]);
-        // 分组外的模型（别名、未勾选）不受限制
+        let catalog = p.model_catalog().unwrap();
+        assert_eq!(catalog.iter().find(|m| m.id == argon).unwrap().account_ids, vec![ids[1]]);
+        // 没有任何号列出的模型（别名、隐藏模型）不受限制
         assert_eq!(ids_for("gemini-pro-agent"), vec![ids[0], ids[1]]);
 
-        // 分组固定：之后 pro 的模型列表变了也不自动生效，要重新保存
+        // 列表一变立即生效
         p.store.update_quota(ids[0], &serde_json::json!({ "models": [{ "id": argon }] })).unwrap();
-        assert_eq!(ids_for(argon), vec![ids[1]]);
-        p.save_model_selection(&[argon.to_string()]).unwrap();
         assert_eq!(ids_for(argon), vec![ids[0], ids[1]]);
+        assert_eq!(ids_for("gemini-3-flash"), vec![ids[1]]);
 
-        // 组内账号都停用：明确报错，不回落到组外账号
-        p.save_model_selection(&["gemini-3-flash".to_string()]).unwrap();
-        p.store.update_quota(ids[0], &serde_json::json!({ "models": [{ "id": argon }] })).unwrap();
-        p.store.update_quota(ids[1], &serde_json::json!({ "models": [{ "id": "gemini-3-flash" }] })).unwrap();
-        p.save_model_selection(&["gemini-3-flash".to_string(), argon.to_string()]).unwrap();
-        p.store.set_disabled(ids[0], true).unwrap();
-        assert_eq!(p.candidates(argon, None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        // 新加的号还没拉过列表：视为可能支持，一起参与
+        let (_db2, p2, ids2) = provider_with_accounts(&["old@x", "new@x"]);
+        p2.store.update_quota(ids2[0], &serde_json::json!({ "models": [{ "id": argon }] })).unwrap();
+        let mut v: Vec<i64> = p2.candidates(argon, None).unwrap().iter().map(|a| a.id).collect();
+        v.sort();
+        assert_eq!(v, vec![ids2[0], ids2[1]]);
+
+        // 支持该模型的号都停用：退回全部启用号，由上游决定
+        p.store.set_disabled(ids[1], true).unwrap();
+        p.store.update_quota(ids[0], &serde_json::json!({ "models": [{ "id": "gemini-3-flash" }] })).unwrap();
+        assert_eq!(ids_for(argon), vec![ids[0]]);
         // 保存时校验目录
         assert!(p.save_model_selection(&["not-in-catalog".to_string()]).is_err());
+    }
+
+    #[test]
+    fn disabled_modules_skip_account_for_that_module_only() {
+        let (_db, p, ids) = provider_with_accounts(&["a@x", "b@x"]);
+        let ids_for = |model: &str| -> Vec<i64> {
+            let mut v: Vec<i64> = p.candidates(model, None).unwrap().iter().map(|a| a.id).collect();
+            v.sort();
+            v
+        };
+        p.set_module_disabled(ids[0], models::AgModule::Claude, true).unwrap();
+        assert_eq!(ids_for("claude-opus-5-5-high"), vec![ids[1]]);
+        assert_eq!(ids_for("gemini-3.8-flash"), vec![ids[0], ids[1]]);
+        assert_eq!(ids_for("gemini-4-argon-high"), vec![ids[0], ids[1]]);
+        p.set_module_disabled(ids[1], models::AgModule::Claude, true).unwrap();
+        assert_eq!(p.candidates("claude-opus-5-5-high", None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        p.set_module_disabled(ids[1], models::AgModule::Flash, true).unwrap();
+        assert_eq!(ids_for("gemini-3.8-flash"), vec![ids[0]]);
     }
 
     #[test]
@@ -1012,12 +1399,141 @@ mod tests {
         let catalog = p.model_catalog().unwrap();
         assert_eq!(catalog.len(), models::PUBLIC_MODELS.len());
         assert!(catalog.iter().all(|m| m.enabled));
-        assert_eq!(p.available_models().unwrap().len(), catalog.len());
+        assert_eq!(p.available_models().unwrap().len(), catalog.len() + 1);
         let opus = catalog.iter().find(|m| m.id == models::CLAUDE_OPUS).unwrap();
         assert_eq!(opus.context_window, models::CLAUDE_CONTEXT_WINDOW);
         p.store.set_enabled_model_ids(&[]).unwrap();
-        assert!(p.available_models().unwrap().is_empty());
+        assert_eq!(p.available_models().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![models::COMPACT_ONLY_MODEL]);
         assert!(p.model_catalog().unwrap().iter().all(|m| !m.enabled));
+    }
+
+
+    #[test]
+    fn published_models_group_only_selected_efforts_and_resolve_the_same_variants() {
+        let (_db, p, ids) = provider_with_accounts(&["a@x"]);
+        p.store.update_quota(ids[0], &serde_json::json!({ "models": [
+            {"id": "gemini-4-hydrogen-low", "displayName": "Gemini 4 Hydrogen (Low)", "maxTokens": 1_000_000},
+            {"id": "gemini-4-hydrogen-medium", "displayName": "Gemini 4 Hydrogen (Medium)", "maxTokens": 1_000_000},
+            {"id": "gemini-4-hydrogen-high", "displayName": "Gemini 4 Hydrogen (High)", "maxTokens": 1_000_000},
+            {"id": "gemini-4-hydrogen-xhigh", "displayName": "Gemini 4 Hydrogen (XHigh)", "maxTokens": 1_000_000}
+        ]})).unwrap();
+        p.save_model_settings(&["gemini-4-hydrogen-low".into(), "gemini-4-hydrogen-high".into()],
+            Some("gemini-4-hydrogen-xhigh")).unwrap();
+        let public = p.published_models().unwrap();
+        assert_eq!(public.len(), 2);
+        let hydrogen = public.iter().find(|entry| entry.id == "gemini-4-hydrogen").unwrap();
+        assert_eq!(hydrogen.display_name, "Gemini 4 Hydrogen");
+        assert_eq!(hydrogen.reasoning_efforts, vec![models::ReasoningEffort::Low, models::ReasoningEffort::High]);
+        let compact = public.iter().find(|entry| entry.id == models::COMPACT_ONLY_MODEL).unwrap();
+        assert_eq!(compact.reasoning_efforts, vec![models::ReasoningEffort::XHigh]);
+        assert_eq!(p.resolve_published_model("gemini-4-hydrogen", Some("low")).unwrap(), "gemini-4-hydrogen-low");
+        assert_eq!(p.resolve_published_model("gemini-4-hydrogen", Some("high")).unwrap(), "gemini-4-hydrogen-high");
+        assert_eq!(p.resolve_published_model("gemini-4-hydrogen", None).unwrap(), "gemini-4-hydrogen-high");
+        // 客户端遗留的未勾选 effort 使用已公布的默认档位，不越过目录选择。
+        assert_eq!(p.resolve_published_model("gemini-4-hydrogen", Some("medium")).unwrap(), "gemini-4-hydrogen-high");
+        assert_eq!(p.resolve_published_model(models::COMPACT_ONLY_MODEL, Some("low")).unwrap(), "gemini-4-hydrogen-xhigh");
+        p.save_model_settings(&["gemini-4-hydrogen-xhigh".into()], Some("gemini-4-hydrogen-low")).unwrap();
+        assert_eq!(p.resolve_published_model("gemini-4-hydrogen", Some("max")).unwrap(), "gemini-4-hydrogen-xhigh");
+        let public = p.published_models().unwrap();
+        assert_eq!(public.iter().find(|entry| entry.id == models::COMPACT_ONLY_MODEL).unwrap().reasoning_efforts,
+            vec![models::ReasoningEffort::Low]);
+    }
+
+    #[test]
+    fn compact_target_is_independent_of_selection_and_validates_before_saving() {
+        let (_db, p, ids) = provider_with_accounts(&["compact@x"]);
+        let target = models::CLAUDE_SONNET_5_5_LOW;
+        p.store.update_quota(ids[0], &serde_json::json!({"models": [
+            {"id": target, "displayName": "Upstream Low", "maxTokens": 333_333},
+            {"id": models::COMPACT_ONLY_MODEL}
+        ]})).unwrap();
+        assert!(!p.model_catalog().unwrap().iter().any(|m| m.id == models::COMPACT_ONLY_MODEL));
+        p.save_model_settings(&[], Some(target)).unwrap();
+        let public = p.available_models().unwrap();
+        assert_eq!(public.len(), 1);
+        assert_eq!(public[0].id, models::COMPACT_ONLY_MODEL);
+        assert_eq!(public[0].display_name, "Upstream Low（压缩专用）");
+        assert_eq!(public[0].context_window, 333_333);
+        assert_eq!(public[0].module, Some(models::AgModule::Claude));
+        assert_eq!(public[0].account_ids, ids);
+        for bad in ["unknown-model", models::COMPACT_ONLY_MODEL] {
+            assert!(p.save_model_settings(&[target.to_string()], Some(bad)).is_err());
+            assert_eq!(p.store.enabled_model_ids().unwrap(), Some(vec![]));
+            assert_eq!(p.compact_model_id().unwrap(), target);
+        }
+        p.save_model_selection(&[target.to_string()]).unwrap();
+        assert_eq!(p.compact_model_id().unwrap(), target);
+        p.store.update_quota(ids[0], &serde_json::json!({"models": [{"id": "replacement-model"}]})).unwrap();
+        p.save_model_settings(&["replacement-model".into()], Some(target)).unwrap();
+        assert_eq!(p.compact_model_id().unwrap(), target);
+        assert!(p.save_model_settings(&[], Some("missing-new-target")).is_err());
+    }
+
+    #[test]
+    fn exact_model_switches_do_not_disable_other_tiers_or_accounts() {
+        let (_db, p, ids) = provider_with_accounts(&["a@x", "b@x"]);
+        let high = models::CLAUDE_SONNET_5_5_HIGH;
+        let low = models::CLAUDE_SONNET_5_5_LOW;
+        for id in &ids {
+            p.store.update_quota(*id, &serde_json::json!({"models": [
+                {"id": high}, {"id": low}, {"id": "gemini-3.8-flash-high"}
+            ]})).unwrap();
+        }
+        let candidates = |model: &str| p.candidates(model, None).unwrap().iter().map(|account| account.id).collect::<Vec<_>>();
+        p.set_model_disabled(ids[0], high, true).unwrap();
+        assert_eq!(candidates(high), vec![ids[1]]);
+        assert_eq!(candidates(low), ids);
+        assert_eq!(candidates("gemini-3.8-flash-high"), ids);
+        p.set_model_disabled(ids[1], high, true).unwrap();
+        assert_eq!(p.candidates(high, None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        p.set_module_disabled(ids[0], models::AgModule::Claude, true).unwrap();
+        p.set_model_disabled(ids[0], high, false).unwrap();
+        assert_eq!(candidates(high), vec![ids[0]]);
+        assert_eq!(candidates(low), vec![ids[1]]);
+        assert!(p.store.get(ids[0]).unwrap().unwrap().disabled_modules.is_empty());
+        assert_eq!(p.store.get(ids[0]).unwrap().unwrap().disabled_models, vec![low]);
+    }
+
+    #[test]
+    fn catalog_alias_switch_reports_the_actual_disabled_model() {
+        let (_db, p, ids) = provider_with_accounts(&["a@x"]);
+        let alias = "gemini-3-flash-preview";
+        let upstream = models::map_model(alias);
+        p.store.update_quota(ids[0], &serde_json::json!({"models": [{"id": alias}]})).unwrap();
+        let catalog = p.model_catalog().unwrap();
+        let entry = catalog.iter().find(|model| model.id == alias).unwrap();
+        assert_eq!(entry.upstream_model_id, upstream);
+        assert_eq!(serde_json::to_value(entry).unwrap()["upstreamModelId"], upstream);
+        p.set_model_disabled(ids[0], alias, true).unwrap();
+        assert_eq!(p.store.get(ids[0]).unwrap().unwrap().disabled_models, vec![upstream.clone()]);
+        assert_eq!(p.candidates(&upstream, None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        p.set_model_disabled(ids[0], alias, false).unwrap();
+        assert_eq!(p.candidates(&upstream, None).unwrap()[0].id, ids[0]);
+    }
+
+    #[test]
+    fn synthetic_claude_max_falls_back_to_high_until_natively_listed() {
+        let (_db, p, ids) = provider_with_accounts(&["a@x", "b@x"]);
+        p.store.update_quota(ids[0], &serde_json::json!({
+            "models": [{"id": models::CLAUDE_OPUS_5_5_HIGH, "maxTokens": 1_000_000}]
+        })).unwrap();
+        let catalog = p.model_catalog().unwrap();
+        let max_entry = catalog.iter().find(|m| m.id == models::CLAUDE_OPUS_5_5_MAX).unwrap();
+        assert_eq!(max_entry.upstream_model_id, models::CLAUDE_OPUS_5_5_HIGH);
+        assert_eq!(max_entry.account_ids, vec![ids[0]]);
+        assert_eq!(p.resolve_upstream_model(models::CLAUDE_OPUS_5_5_MAX).unwrap(), models::CLAUDE_OPUS_5_5_HIGH);
+
+        // 批量切换同款模型档位时原子写入实际路由 ID
+        p.set_models_disabled(ids[0], &[models::CLAUDE_OPUS_5_5_HIGH.into(), models::CLAUDE_OPUS_5_5_MAX.into()], true).unwrap();
+        assert_eq!(p.store.get(ids[0]).unwrap().unwrap().disabled_models, vec![models::CLAUDE_OPUS_5_5_HIGH]);
+
+        // 一旦某个启用账号原生下发了 -max，立即直连 -max 不再降档
+        p.store.update_quota(ids[1], &serde_json::json!({
+            "models": [{"id": models::CLAUDE_OPUS_5_5_MAX, "maxTokens": 1_000_000}]
+        })).unwrap();
+        assert_eq!(p.resolve_upstream_model(models::CLAUDE_OPUS_5_5_MAX).unwrap(), models::CLAUDE_OPUS_5_5_MAX);
+        let catalog = p.model_catalog().unwrap();
+        assert_eq!(catalog.iter().find(|m| m.id == models::CLAUDE_OPUS_5_5_MAX).unwrap().upstream_model_id, models::CLAUDE_OPUS_5_5_MAX);
     }
 
     #[test]
@@ -1052,23 +1568,37 @@ mod tests {
         ] })).unwrap();
         let catalog = p.model_catalog().unwrap();
         assert!(!catalog.iter().find(|m| m.id == "new-model").unwrap().enabled);
-        assert_eq!(p.available_models().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![models::CLAUDE_OPUS]);
+        assert_eq!(p.available_models().unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![models::CLAUDE_OPUS, models::COMPACT_ONLY_MODEL]);
     }
 
     #[test]
-    fn sticky_session_keeps_the_same_account() {
+    fn drag_order_controls_candidates_and_falls_back_without_session_override() {
+        let (_db, p, ids) = provider_with_accounts(&["a@x", "b@x", "c@x"]);
+        p.store.set_account_order(&[ids[2], ids[0], ids[1]]).unwrap();
+        p.bind_session("existing", ids[1]);
+        for _ in 0..3 {
+            assert_eq!(first_candidate(&p, Some("existing")), ids[2]);
+            assert_eq!(first_candidate(&p, None), ids[2]);
+        }
+        p.cool_down(ids[2], "m", 60.0);
+        assert_eq!(first_candidate(&p, None), ids[0]);
+        p.set_disabled(ids[0], true).unwrap();
+        assert_eq!(first_candidate(&p, None), ids[1]);
+        p.reset_failures(ids[2]).unwrap();
+        p.store.set_account_order(&[ids[1], ids[2], ids[0]]).unwrap();
+        assert_eq!(first_candidate(&p, Some("existing")), ids[1]);
+        p.set_module_disabled(ids[1], models::AgModule::Claude, true).unwrap();
+        assert_eq!(p.candidates(models::CLAUDE_OPUS, None).unwrap()[0].id, ids[2]);
+    }
+
+    #[test]
+    fn default_order_is_stable_and_cooling_accounts_are_skipped() {
         let (_db, p, ids) = provider_with_accounts(&["a@x", "b@x", "c@x"]);
         p.bind_session("s1", ids[2]);
-        for _ in 0..5 {
-            assert_eq!(first_candidate(&p, Some("s1")), ids[2]);
-        }
-        // 绑定的号冷却了就让给别的号，而不是硬等
-        p.cool_down(ids[2], "m", 60.0);
-        assert_ne!(first_candidate(&p, Some("s1")), ids[2]);
-        // 没有会话指纹时照常轮询
-        let a = first_candidate(&p, None);
-        let b = first_candidate(&p, None);
-        assert_ne!(a, b);
+        assert_eq!(first_candidate(&p, Some("s1")), ids[0]);
+        assert_eq!(first_candidate(&p, None), ids[0]);
+        p.cool_down(ids[0], "m", 60.0);
+        assert_eq!(first_candidate(&p, Some("s1")), ids[1]);
     }
 
     #[test]

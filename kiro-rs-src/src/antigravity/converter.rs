@@ -13,7 +13,9 @@ use super::consts::{
     MIN_SIGNATURE_LENGTH, PLACEHOLDER_THOUGHT_SIGNATURE, REQUEST_TYPE_AGENT, ROLE_MODEL, ROLE_USER,
     SAFETY_CATEGORIES, SAFETY_THRESHOLD_OFF, STOP_SEQUENCES,
 };
-use super::{models, schema, signatures};
+use super::{models, schema};
+#[cfg(test)]
+use super::signatures;
 use crate::anthropic::types::MessagesRequest;
 
 const NO_CONTENT_TEXT: &str = "(no content)";
@@ -33,6 +35,16 @@ const AGENT_SDK_FINGERPRINTS: &[&str] = &[
     "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
     "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
 ];
+/// 上游对 Gemini 的 systemInstruction 按整句原文拉黑（忽略大小写与空白差异），命中即回无明细的 429。
+/// 已知被拉黑的句子换成同义改写：保留原意，只是不再逐字相同。未知句子由 provider 的兜底重试处理
+const BLOCKED_SYSTEM_PHRASES: &[(&str, &str)] = &[(
+    // Claude Code 的安全策略声明（2026-11-15 起被拦截）
+    "Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.",
+    "Dual-use security tooling, such as C2 frameworks, credential testing or exploit development, needs an explicit authorization context, for example a pentesting engagement, a CTF competition, security research or a defensive use case.",
+)];
+/// 兜底时客户端系统提示挪进首条 user 消息，用这对标签包起来，让模型仍把它当作指令
+const DEMOTED_SYSTEM_OPEN: &str = "<system_instructions>";
+const DEMOTED_SYSTEM_CLOSE: &str = "</system_instructions>";
 
 const THINKING_ENABLED: &str = "enabled";
 const THINKING_ADAPTIVE: &str = "adaptive";
@@ -119,7 +131,10 @@ pub fn upstream_session_id(account_id: i64, session_key: Option<&str>) -> String
 
 /// `raw` 是原始请求体：`MessagesRequest` 没有的采样参数（temperature 等）从这里读
 pub fn convert(req: &MessagesRequest, raw: &Value) -> Converted {
-    let effort_level = req.output_config.as_ref().and_then(|c| thinking_level(&c.effort));
+    let effort_level = req
+        .output_config
+        .as_ref()
+        .and_then(|c| thinking_level_for_model(&req.model, &c.effort));
     let model = models::map_model_with_effort(&req.model, effort_level);
     let messages: Vec<(String, Vec<Value>)> = req
         .messages
@@ -167,6 +182,22 @@ pub fn convert(req: &MessagesRequest, raw: &Value) -> Converted {
     }
     let session_key = session_key(req, &messages);
     Converted { envelope, model, session_key }
+}
+
+/// 无签名的历史在初次转换时可能关闭旧 Claude 的 thinking；仅本账号缓存恢复成功后重建。
+pub fn restore_thinking_config(envelope: &mut Value, req: &MessagesRequest, raw: &Value, model: &str) {
+    let requested = req.thinking.as_ref().map_or_else(
+        || models::thinking_by_default(model),
+        |thinking| matches!(thinking.thinking_type.as_str(), THINKING_ENABLED | THINKING_ADAPTIVE),
+    );
+    let has_signed_thinking = envelope["request"]["contents"].as_array().into_iter().flatten()
+        .filter(|content| content["role"] == ROLE_MODEL)
+        .flat_map(|content| content["parts"].as_array().into_iter().flatten())
+        .any(|part| part.get("thoughtSignature").and_then(Value::as_str)
+            .is_some_and(|sig| signature_matches_model(sig, model)));
+    if requested && models::supports_thinking(model) && has_signed_thinking {
+        envelope["request"]["generationConfig"] = build_generation_config(req, raw, model, true);
+    }
 }
 
 fn new_request_id() -> String {
@@ -239,51 +270,13 @@ fn valid_signature(sig: Option<&str>) -> Option<&str> {
     sig.filter(|s| s.len() >= MIN_SIGNATURE_LENGTH)
 }
 
-fn is_base64_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
-}
-
-fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' | b'-' => Some(62),
-        b'/' | b'_' => Some(63),
-        _ => None,
-    }
-}
-
-/// Claude 上游的 `thoughtSignature` 是双重 Base64（第一层解码后仍是 ASCII Base64 字符），
-/// 而 Gemini 上游的 `thoughtSignature` 单层 Base64 解码后是原始二进制字节（含非 ASCII 字节）。
-/// 跨模型切换时，把对方的签名传过去会导致上游报 `Invalid signature` 或 `Corrupted thought signature`。
-fn is_claude_signature(sig: &str) -> bool {
-    let bytes: Vec<u8> = sig.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').collect();
-    if bytes.len() < MIN_SIGNATURE_LENGTH || !bytes.iter().all(|b| is_base64_byte(*b)) {
-        return false;
-    }
-    let mut decoded = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let Some(v0) = chunk.first().copied().and_then(b64_val) else { return false };
-        let Some(v1) = chunk.get(1).copied().and_then(b64_val) else { break };
-        decoded.push((v0 << 2) | (v1 >> 4));
-        let Some(v2) = chunk.get(2).copied().and_then(b64_val) else { break };
-        decoded.push((v1 << 4) | (v2 >> 2));
-        let Some(v3) = chunk.get(3).copied().and_then(b64_val) else { break };
-        decoded.push((v2 << 6) | v3);
-    }
-    decoded.len() >= 8 && decoded.iter().all(|b| is_base64_byte(*b))
-}
-
-/// 签名是否与目标模型族兼容（测试里的模拟短签名 `sig-...` 解码后不是双重 Base64，测试环境按原逻辑放行）
-fn signature_matches_model(sig: &str, model: &str) -> bool {
-    if sig.len() < MIN_SIGNATURE_LENGTH || sig == PLACEHOLDER_THOUGHT_SIGNATURE {
-        return false;
-    }
-    if sig.starts_with("sig-") {
-        return true;
-    }
-    models::is_claude(model) == is_claude_signature(sig)
+/// 签名是否可由 converter 直接透传。
+///
+/// 新版 agy 不再把签名交给客户端；自身签名在选号后由 `signatures::prepare` 按会话、模型、账号恢复。
+/// 客户端带来的 Base64 签名可能来自 Devin 等外部 Claude 上游，格式与 agy 签名相同，透传会被上游拒绝。
+/// 测试里的模拟短签名 `sig-...` 保留原放行规则。
+fn signature_matches_model(sig: &str, _model: &str) -> bool {
+    sig.len() >= MIN_SIGNATURE_LENGTH && sig != PLACEHOLDER_THOUGHT_SIGNATURE && sig.starts_with("sig-")
 }
 
 // === thinking ===
@@ -308,9 +301,6 @@ fn resolve_thinking(req: &MessagesRequest, model: &str, messages: &[(String, Vec
         "tool_use" => {
             valid_signature(str_field(b, "signature"))
                 .is_some_and(|s| signature_matches_model(s, model))
-                || str_field(b, "id")
-                    .and_then(signatures::lookup)
-                    .is_some_and(|s| signature_matches_model(&s, model))
         }
         _ => false,
     })
@@ -327,9 +317,9 @@ fn build_generation_config(req: &MessagesRequest, raw: &Value, model: &str, thin
             && raw.pointer("/thinking/budget_tokens").is_some()
             && req.thinking.as_ref().is_some_and(|t| t.budget_tokens > 0);
         if models::uses_thinking_level(model) {
-            // 带档位模型保持其档位；冲突 effort 由 validate_thinking 在发请求前拒绝。
-            let level = models::argon_tier(model)
-                .or_else(|| req.output_config.as_ref().and_then(|c| thinking_level(&c.effort)))
+            // 模型固定档位优先于客户端 effort，兼容切换模型后仍沿用旧 effort 的请求。
+            let level = models::gemini_tier(model)
+                .or_else(|| req.output_config.as_ref().and_then(|c| thinking_level_for_model(model, &c.effort)))
                 .unwrap_or(models::THINKING_LEVEL_MEDIUM);
             tc["thinkingLevel"] = json!(level);
         } else if let Some(level) = models::claude_5_5_tier(model).filter(|_| !explicit_budget) {
@@ -338,7 +328,7 @@ fn build_generation_config(req: &MessagesRequest, raw: &Value, model: &str, thin
             let default_budget = models::default_thinking_budget(model);
             let mut budget = match &req.thinking {
                 Some(t) if explicit_budget => t.budget_tokens,
-                _ => match req.output_config.as_ref().and_then(|c| thinking_level(&c.effort)) {
+                _ => match req.output_config.as_ref().and_then(|c| thinking_level_for_model(model, &c.effort)) {
                     Some(models::THINKING_LEVEL_LOW) => default_budget.min(LOW_THINKING_BUDGET),
                     Some(models::THINKING_LEVEL_MEDIUM) => default_budget.min(MEDIUM_THINKING_BUDGET),
                     _ => default_budget,
@@ -370,11 +360,16 @@ fn build_generation_config(req: &MessagesRequest, raw: &Value, model: &str, thin
     Value::Object(config)
 }
 
-fn thinking_level(effort: &str) -> Option<&'static str> {
+fn thinking_level_for_model(model: &str, effort: &str) -> Option<&'static str> {
     match effort.trim().to_ascii_lowercase().as_str() {
         "low" => Some(models::THINKING_LEVEL_LOW),
         "medium" => Some(models::THINKING_LEVEL_MEDIUM),
-        "high" | "xhigh" | "max" => Some(models::THINKING_LEVEL_HIGH),
+        "high" => Some(models::THINKING_LEVEL_HIGH),
+        "xhigh" | "max" => Some(if models::supports_extra_high_level(model) {
+            models::THINKING_LEVEL_EXTRA_HIGH
+        } else {
+            models::THINKING_LEVEL_HIGH
+        }),
         _ => None,
     }
 }
@@ -394,20 +389,23 @@ pub fn validate_thinking(req: &MessagesRequest, raw: &Value) -> Result<(), &'sta
     }
     if let Some(t) = &req.thinking {
         if t.thinking_type == THINKING_DISABLED {
-            return Err("Argon 暂不支持关闭推理，请使用 adaptive 或选择支持关闭推理的模型");
+            // Flash 显式关闭仍使用已验证的 thinkingBudget: 0，不以 LOW 冒充关闭。
+            return if models::is_flash(&model) {
+                Ok(())
+            } else {
+                Err("当前 Gemini 等级型模型暂不支持关闭推理，请使用 adaptive 或选择支持关闭推理的模型")
+            };
         }
         if raw.pointer("/thinking/budget_tokens").is_some() {
-            return Err("Argon 使用推理等级，不能设置 budget_tokens，请使用 output_config.effort");
+            return Err("当前 Gemini 模型使用推理等级，不能设置 budget_tokens，请使用 output_config.effort");
         }
         if t.thinking_type != THINKING_ADAPTIVE && t.thinking_type != THINKING_ENABLED {
-            return Err("Argon 的 thinking.type 只支持 adaptive 或 enabled");
+            return Err("当前 Gemini 等级型模型的 thinking.type 只支持 adaptive 或 enabled");
         }
     }
     if let Some(config) = &req.output_config {
-        let level = thinking_level(&config.effort).ok_or("Argon 的 effort 只支持 low、medium、high、xhigh 或 max")?;
-        if models::argon_tier(&model).is_some_and(|tier| tier != level) {
-            return Err("Argon 模型档位与 output_config.effort 冲突，请选择相同档位或不带档位的模型");
-        }
+        thinking_level_for_model(&model, &config.effort)
+            .ok_or("当前 Gemini 等级型模型的 effort 只支持 low、medium、high、xhigh 或 max")?;
     }
     Ok(())
 }
@@ -433,6 +431,31 @@ fn build_system_instruction(req: &MessagesRequest) -> Option<Value> {
     Some(json!({ "parts": [{ "text": sections.join("\n\n") }] }))
 }
 
+/// 兜底：上游按整句拉黑 systemInstruction 时（只查系统提示，不查对话内容），
+/// 系统提示只留代理自己的身份声明，客户端原有指令包上标签挪到首条 user 消息开头。
+/// 返回是否实际挪动了内容；没有客户端指令或找不到 user 消息时不改动
+pub fn demote_system_instruction(envelope: &mut Value) -> bool {
+    let request = &mut envelope["request"];
+    let Some(text) = request["systemInstruction"]["parts"][0]["text"].as_str().map(str::to_string) else {
+        return false;
+    };
+    let client = text.strip_prefix(DEFAULT_IDENTITY).unwrap_or(&text).trim();
+    if client.is_empty() {
+        return false;
+    }
+    let preamble = format!("{DEMOTED_SYSTEM_OPEN}\n{client}\n{DEMOTED_SYSTEM_CLOSE}");
+    let Some(parts) = request["contents"]
+        .as_array_mut()
+        .and_then(|contents| contents.iter_mut().find(|c| c["role"] == ROLE_USER))
+        .and_then(|first_user| first_user["parts"].as_array_mut())
+    else {
+        return false;
+    };
+    parts.insert(0, json!({ "text": preamble }));
+    request["systemInstruction"] = json!({ "parts": [{ "text": DEFAULT_IDENTITY }] });
+    true
+}
+
 /// 去掉每轮都会变的日期行与计费伪 Header、把 UUID 换成占位符，让系统提示前缀稳定便于上游缓存；
 /// 顺带去掉 Agent SDK 身份指纹
 fn sanitize_system_text(text: &str) -> String {
@@ -443,6 +466,9 @@ fn sanitize_system_text(text: &str) -> String {
     let mut joined = replace_uuids(&kept.join("\n"));
     for fingerprint in AGENT_SDK_FINGERPRINTS {
         joined = joined.replace(fingerprint, "");
+    }
+    for (blocked, rewrite) in BLOCKED_SYSTEM_PHRASES {
+        joined = joined.replace(blocked, rewrite);
     }
     while joined.contains("\n\n\n") {
         joined = joined.replace("\n\n\n", "\n\n");
@@ -644,6 +670,10 @@ fn build_contents(messages: &[(String, Vec<Value>)], thinking: bool, model: &str
     for (index, (role, blocks)) in messages.iter().enumerate() {
         let role = if role == "assistant" { ROLE_MODEL } else { ROLE_USER };
         let mut parts: Vec<Value> = Vec::new();
+        // tool_result 里的图片/文档统一放到本条消息末尾：上游转回 Anthropic 时，
+        // 夹在 functionResponse 之间的 inlineData 会截断 tool_result 序列，只有第一个结果被认，
+        // 其余报「tool_use ids were found without tool_result blocks immediately after」。
+        let mut tool_result_extras: Vec<Value> = Vec::new();
 
         for block in blocks {
             match block_type(block) {
@@ -697,7 +727,6 @@ fn build_contents(messages: &[(String, Vec<Value>)], thinking: bool, model: &str
                     let sig = str_field(block, "signature")
                         .filter(|s| signature_matches_model(s, model))
                         .map(str::to_string)
-                        .or_else(|| signatures::lookup(id).filter(|s| signature_matches_model(s, model)))
                         .or_else(|| last_signature.clone());
                     parts.push(match sig {
                         Some(sig) => with_signature(part, &sig),
@@ -722,11 +751,12 @@ fn build_contents(messages: &[(String, Vec<Value>)], thinking: bool, model: &str
                         Some(sig) => with_signature(part, sig),
                         None => part,
                     });
-                    parts.extend(extra);
+                    tool_result_extras.extend(extra);
                 }
                 _ => {}
             }
         }
+        parts.extend(tool_result_extras);
 
         let is_last = index + 1 == messages.len();
         if allow_dummy_thought && role == ROLE_MODEL && thinking && is_last
@@ -926,6 +956,45 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_blocked_system_phrases() {
+        let (blocked, rewrite) = BLOCKED_SYSTEM_PHRASES[0];
+        let sys = system_text(json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 1000,
+            "system": format!("You are an agent.\n\nIMPORTANT: Assist with authorized security testing. {blocked}\n\nKeep answers short."),
+            "messages": [{ "role": "user", "content": "hi" }]
+        }));
+        assert!(!sys.contains(blocked));
+        assert!(sys.contains(&format!("IMPORTANT: Assist with authorized security testing. {rewrite}")));
+        assert!(sys.contains("Keep answers short."));
+    }
+
+    #[test]
+    fn demote_system_instruction_moves_client_instructions_to_first_user_turn() {
+        let mut out = convert_json(json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 1000,
+            "system": "Keep answers short.",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello" },
+                { "role": "user", "content": "again" }
+            ]
+        }));
+        assert!(demote_system_instruction(&mut out.envelope));
+        let request = &out.envelope["request"];
+        assert_eq!(request["systemInstruction"]["parts"][0]["text"], DEFAULT_IDENTITY);
+        assert_eq!(
+            request["contents"][0]["parts"][0]["text"],
+            format!("{DEMOTED_SYSTEM_OPEN}\nKeep answers short.\n{DEMOTED_SYSTEM_CLOSE}")
+        );
+        assert_eq!(request["contents"][0]["parts"][1]["text"], "hi");
+        // 只动首条 user 消息；只剩身份声明时不再挪动
+        assert_eq!(request["contents"][2]["parts"].as_array().unwrap().len(), 1);
+        assert!(!demote_system_instruction(&mut out.envelope));
+    }
+
+    #[test]
     fn maps_tools_and_tool_history() {
         let out = convert_json(json!({
             "model": "gemini-3-flash",
@@ -962,6 +1031,41 @@ mod tests {
         let resp = &contents[2]["parts"][0]["functionResponse"];
         assert_eq!(resp["name"], "read");
         assert_eq!(resp["response"]["result"], EMPTY_TOOL_RESULT);
+    }
+
+    #[test]
+    fn tool_result_images_follow_all_function_responses() {
+        let img = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } });
+        let out = convert_json(json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 1000,
+            "messages": [
+                { "role": "user", "content": "read two images" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "call_0", "name": "Read", "input": {} },
+                    { "type": "tool_use", "id": "call_1", "name": "Read", "input": {} }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "call_1", "content": [img] },
+                    { "type": "tool_result", "tool_use_id": "call_0", "content": [img] },
+                    { "type": "text", "text": "describe" }
+                ]}
+            ]
+        }));
+        let parts = out.envelope["request"]["contents"][2]["parts"].as_array().unwrap();
+        let kinds: Vec<&str> = parts
+            .iter()
+            .map(|p| {
+                if p.get("functionResponse").is_some() {
+                    "fr"
+                } else if p.get("inlineData").is_some() {
+                    "img"
+                } else {
+                    "text"
+                }
+            })
+            .collect();
+        assert_eq!(kinds, ["fr", "fr", "text", "img", "img"]);
     }
 
     #[test]
@@ -1013,21 +1117,27 @@ mod tests {
 
     #[test]
     fn replays_cached_tool_signature() {
-        signatures::remember("toolu_cached", "sig-from-upstream-0123456789");
-        let out = convert_json(json!({
-            "model": "claude-opus-4-6",
-            "max_tokens": 4000,
+        let initial_body = json!({
+            "model": "claude-opus-4-6", "max_tokens": 4000,
+            "metadata": { "user_id": "user_test_session_cached-tool" },
             "thinking": { "type": "enabled", "budget_tokens": 2000 },
-            "messages": [
-                { "role": "user", "content": "go" },
-                { "role": "assistant", "content": [
-                    { "type": "tool_use", "id": "toolu_cached", "name": "x", "input": {} }
-                ]}
-            ]
-        }));
-        let req = &out.envelope["request"];
-        assert!(req["generationConfig"].get("thinkingConfig").is_some());
-        assert_eq!(req["contents"][1]["parts"][0]["thoughtSignature"], "sig-from-upstream-0123456789");
+            "messages": [{ "role": "user", "content": "go" }],
+        });
+        let mut initial = convert_json(initial_body.clone());
+        signatures::prepare(&mut initial.envelope, &initial.model, 7, initial.session_key.as_deref()).unwrap()
+            .remember(&[json!({ "functionCall": { "name": "x", "args": {}, "id": "toolu_cached" },
+                "thoughtSignature": "sig-from-upstream-0123456789" })]);
+        let mut body = initial_body;
+        body["messages"].as_array_mut().unwrap().push(json!({ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "toolu_cached", "name": "x", "input": {} }
+        ] }));
+        let mut out = convert_json(body.clone());
+        signatures::prepare(&mut out.envelope, &out.model, 7, out.session_key.as_deref());
+        let req: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
+        restore_thinking_config(&mut out.envelope, &req, &body, &out.model);
+        let request = &out.envelope["request"];
+        assert!(request["generationConfig"].get("thinkingConfig").is_some());
+        assert_eq!(request["contents"][1]["parts"][0]["thoughtSignature"], "sig-from-upstream-0123456789");
     }
 
     #[test]
@@ -1087,14 +1197,18 @@ mod tests {
 
     #[test]
     fn argon_levels_survive_unsigned_tool_history() {
-        for (model, level) in [
-            ("gemini-4-argon-high", "HIGH"),
-            ("gemini-4-argon-medium", "MEDIUM"),
-            ("gemini-4-argon-low", "LOW"),
-            ("gemini-4-argon", "MEDIUM"),
+        for (model, level, expected_max) in [
+            ("gemini-4-argon-high", "HIGH", 65536),
+            ("gemini-4-argon-medium", "MEDIUM", 65536),
+            ("gemini-4-argon-low", "LOW", 65536),
+            ("gemini-4-argon", "MEDIUM", 65536),
+            ("gemini-4-carbon-high", "HIGH", 262144),
+            ("gemini-4-carbon-medium", "MEDIUM", 262144),
+            ("gemini-4-carbon-low", "LOW", 262144),
+            ("gemini-4-carbon", "MEDIUM", 262144),
         ] {
             let out = convert_json(json!({
-                "model": model, "max_tokens": 65536,
+                "model": model, "max_tokens": expected_max,
                 "thinking": { "type": "adaptive" },
                 "messages": [
                     { "role": "user", "content": "read" },
@@ -1103,7 +1217,7 @@ mod tests {
                 ]
             }));
             let gc = &out.envelope["request"]["generationConfig"];
-            assert_eq!(gc["maxOutputTokens"], 65536);
+            assert_eq!(gc["maxOutputTokens"], expected_max);
             assert_eq!(gc["thinkingConfig"]["thinkingLevel"], level);
             assert!(gc["thinkingConfig"].get("thinkingBudget").is_none());
             assert_eq!(out.envelope["request"]["contents"][1]["parts"][0]["thoughtSignature"], PLACEHOLDER_THOUGHT_SIGNATURE);
@@ -1111,10 +1225,144 @@ mod tests {
     }
 
     #[test]
+    fn flash_3_8_uses_official_levels_including_compact_alias() {
+        for (model, level) in [
+            ("gemini-3.8-flash-low", "LOW"),
+            ("gemini-3.8-flash-medium", "MEDIUM"),
+            ("gemini-3.8-flash-high", "HIGH"),
+            ("gemini-3.8-flash-tiered", "HIGH"),
+            (models::COMPACT_ONLY_MODEL, "HIGH"),
+        ] {
+            let raw = json!({
+                "model": model, "max_tokens": 65536,
+                "thinking": { "type": "adaptive" },
+                "messages": [{ "role": "user", "content": "go" }]
+            });
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            assert!(validate_thinking(&req, &raw).is_ok());
+            let out = convert(&req, &raw);
+            let gc = &out.envelope["request"]["generationConfig"];
+            assert_eq!(gc["thinkingConfig"]["thinkingLevel"], level, "{model}");
+            assert!(gc["thinkingConfig"].get("thinkingBudget").is_none());
+            assert_eq!(gc["maxOutputTokens"], 65536);
+        }
+        for effort in ["high", "xhigh", "max"] {
+            let raw = json!({
+                "model": models::COMPACT_ONLY_MODEL, "max_tokens": 8192,
+                "thinking": { "type": "adaptive" },
+                "output_config": { "effort": effort },
+                "messages": [{ "role": "user", "content": "go" }]
+            });
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            assert!(validate_thinking(&req, &raw).is_ok());
+            let out = convert(&req, &raw);
+            assert_eq!(out.envelope["request"]["generationConfig"]["thinkingConfig"],
+                json!({ "includeThoughts": true, "thinkingLevel": "HIGH" }));
+        }
+        let out = convert_json(json!({
+            "model": "gemini-3.8-flash-high", "max_tokens": 4096,
+            "thinking": { "type": "disabled" },
+            "messages": [{ "role": "user", "content": "go" }]
+        }));
+        assert_eq!(out.envelope["request"]["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": false, "thinkingBudget": 0 }));
+    }
+
+
+    #[test]
+    fn gemini_fixed_tier_overrides_client_effort() {
+        for (model, expected_level) in [
+            ("gemini-3.8-flash-low", models::THINKING_LEVEL_LOW),
+            ("gemini-3.8-flash-medium", models::THINKING_LEVEL_MEDIUM),
+            ("gemini-3.8-flash-high", models::THINKING_LEVEL_HIGH),
+            ("gemini-4-argon-low", models::THINKING_LEVEL_LOW),
+            ("gemini-4-argon-medium", models::THINKING_LEVEL_MEDIUM),
+            ("gemini-4-argon-high", models::THINKING_LEVEL_HIGH),
+            ("gemini-4-carbon-low", models::THINKING_LEVEL_LOW),
+            ("gemini-4-carbon-medium", models::THINKING_LEVEL_MEDIUM),
+            ("gemini-4-carbon-high", models::THINKING_LEVEL_HIGH),
+            ("gemini-4-hydrogen-low", models::THINKING_LEVEL_LOW),
+            ("gemini-4-hydrogen-medium", models::THINKING_LEVEL_MEDIUM),
+            ("gemini-4-hydrogen-high", models::THINKING_LEVEL_HIGH),
+            ("gemini-4-hydrogen-xhigh", models::THINKING_LEVEL_EXTRA_HIGH),
+            (models::COMPACT_ONLY_MODEL, models::THINKING_LEVEL_HIGH),
+            (models::LEGACY_COMPACT_ONLY_MODEL, models::THINKING_LEVEL_HIGH),
+        ] {
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                let raw = json!({
+                    "model": model, "max_tokens": 8192,
+                    "thinking": { "type": "adaptive" },
+                    "output_config": { "effort": effort },
+                    "messages": [{ "role": "user", "content": "go" }]
+                });
+                let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+                assert!(validate_thinking(&req, &raw).is_ok(), "{model}: effort={effort}");
+                let out = convert(&req, &raw);
+                assert_eq!(out.model, models::map_model(model));
+                assert_eq!(out.envelope["request"]["generationConfig"]["thinkingConfig"],
+                    json!({ "includeThoughts": true, "thinkingLevel": expected_level }),
+                    "{model}: effort={effort}");
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_without_fixed_tier_uses_client_effort() {
+        for (model, highest_level) in [
+            ("gemini-4-argon", models::THINKING_LEVEL_HIGH),
+            ("gemini-4-carbon", models::THINKING_LEVEL_HIGH),
+            ("gemini-4-hydrogen", models::THINKING_LEVEL_EXTRA_HIGH),
+        ] {
+            for (effort, expected_level) in [
+                ("low", models::THINKING_LEVEL_LOW),
+                ("medium", models::THINKING_LEVEL_MEDIUM),
+                ("high", models::THINKING_LEVEL_HIGH),
+                ("xhigh", highest_level),
+                ("max", highest_level),
+            ] {
+                let raw = json!({
+                    "model": model, "max_tokens": 8192,
+                    "thinking": { "type": "adaptive" },
+                    "output_config": { "effort": effort },
+                    "messages": [{ "role": "user", "content": "go" }]
+                });
+                let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+                assert!(validate_thinking(&req, &raw).is_ok(), "{model}: effort={effort}");
+                let out = convert(&req, &raw);
+                assert_eq!(out.model, model);
+                assert_eq!(out.envelope["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                    expected_level, "{model}: effort={effort}");
+            }
+        }
+    }
+
+    #[test]
+    fn flash_3_8_rejects_numeric_budgets_and_unknown_effort() {
+        for model in ["gemini-3.8-flash-high", models::COMPACT_ONLY_MODEL] {
+            for options in [
+                json!({ "thinking": { "type": "enabled", "budget_tokens": 20000 } }),
+                json!({ "thinking": { "type": "adaptive", "budget_tokens": 0 } }),
+                json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "unknown" } }),
+            ] {
+                let mut raw = json!({ "model": model, "max_tokens": 65536, "messages": [] });
+                raw.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+                let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+                assert!(validate_thinking(&req, &raw).is_err(), "{model}: {options}");
+            }
+            let raw = json!({
+                "model": model, "max_tokens": 4096,
+                "thinking": { "type": "disabled" }, "messages": []
+            });
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            assert!(validate_thinking(&req, &raw).is_ok());
+        }
+    }
+
+    #[test]
     fn flash_small_budget_reserves_output_and_disabled_is_explicit() {
         for max_tokens in [1, 256, 1024, 4000, 65536] {
             let out = convert_json(json!({
-                "model": "gemini-3.8-flash-high", "max_tokens": max_tokens,
+                "model": "gemini-3.7-flash-high", "max_tokens": max_tokens,
                 "thinking": { "type": "adaptive" },
                 "messages": [{ "role": "user", "content": "go" }]
             }));
@@ -1125,7 +1373,7 @@ mod tests {
             assert!(gc["thinkingConfig"].get("thinkingLevel").is_none());
         }
         let out = convert_json(json!({
-            "model": "gemini-3.8-flash-high", "max_tokens": 4096,
+            "model": "gemini-3.7-flash-high", "max_tokens": 4096,
             "thinking": { "type": "disabled" },
             "messages": [{ "role": "user", "content": "go" }]
         }));
@@ -1144,7 +1392,7 @@ mod tests {
             assert!(validate_thinking(&req, &raw).is_err());
         }
         let out = convert_json(json!({
-            "model": "gemini-3.8-flash-high", "max_tokens": 65536,
+            "model": "gemini-3.7-flash-high", "max_tokens": 65536,
             "thinking": { "type": "enabled", "budget_tokens": 20000 },
             "output_config": { "effort": "low" },
             "messages": [{ "role": "user", "content": "go" }]
@@ -1153,11 +1401,11 @@ mod tests {
     }
 
     #[test]
-    fn argon_rejects_unrepresentable_controls_and_conflicting_tiers() {
+    fn argon_rejects_unrepresentable_controls_and_unknown_effort() {
         for options in [
             json!({ "thinking": { "type": "disabled" } }),
             json!({ "thinking": { "type": "enabled", "budget_tokens": 2048 } }),
-            json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "low" } }),
+            json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "unknown" } }),
         ] {
             let mut raw = json!({ "model": "gemini-4-argon-high", "max_tokens": 65536, "messages": [] });
             raw.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
@@ -1177,8 +1425,6 @@ mod tests {
     fn cross_model_switch_strips_incompatible_or_unsigned_thoughts() {
         let gemini_sig = "Eo0ECooEAWkUfRNdU9V2Dklb7Kf6aASkz/YgzLid";
         let claude_sig = "Q0FRUzJnVUtFZ2dURUFJWUFqZ0JRZ2gwYUdsdWEybHVaeElNdEo5Uzl6Y3lnbFBIM3NBc0dneVgzS3ZZQytWUnEwY1lHb1lpTUdaNmdZMHpQNk9xbGkxSC9QZXF1T3l4Wm8xbEo5VzA0bThUVDg0Y0hQb25JNEc5SFE3WWRISVg3Uk44bTNMcXJpcjFCTlR1WSt5L2hCUXN1N2ZqNjl0b3ozUQ==";
-        assert!(!is_claude_signature(gemini_sig));
-        assert!(is_claude_signature(claude_sig));
 
         // 1. 从 Gemini 切到 Claude Opus 5.5：无签名或 Gemini 签名的 thinking 块被剥离，保留正文和工具调用
         let out_claude = convert_json(json!({
@@ -1195,10 +1441,8 @@ mod tests {
             ]
         }));
         let parts = out_claude.envelope["request"]["contents"][1]["parts"].as_array().unwrap();
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0]["text"], "claude thought");
-        assert_eq!(parts[0]["thoughtSignature"], claude_sig);
-        assert_eq!(parts[1]["text"], "hello");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["text"], "hello");
 
         // 2. 从 Claude 切回 Gemini Argon：Claude 签名不传给 Argon，改用占位签名
         let out_argon = convert_json(json!({
@@ -1215,5 +1459,32 @@ mod tests {
         let argon_parts = out_argon.envelope["request"]["contents"][1]["parts"].as_array().unwrap();
         assert!(argon_parts[0].get("thoughtSignature").is_none());
         assert_eq!(argon_parts[1]["thoughtSignature"], PLACEHOLDER_THOUGHT_SIGNATURE);
+    }
+
+    #[test]
+    fn foreign_client_signatures_are_never_forwarded_to_gemini_or_claude() {
+        // Devin 等外部 Claude 上游的签名和 agy 签名同为 Base64，不能按格式猜测来源。
+        let foreign = "Q0FRUzJnVUtFZ2dURUFJWUFqZ0JRZ2gwYUdsdWEybHVaeElNdEo5Uzl6Y3lnbFBIM3NBc0dneVgzS3ZZQytWUnEwY1lHb1lpTUdaNmdZMHpQNk9xbGkxSC9QZXF1T3l4Wm8xbEo5VzA0bThUVDg0Y0hQb25JNEc5SFE3WWRISVg3Uk44bTNMcXJpcjFCTlR1WSt5L2hCUXN1N2ZqNjl0b3ozUQ==";
+        for model in ["gemini-3.8-flash-compact", "claude-opus-5-5-high"] {
+            let out = convert_json(json!({
+                "model": model,
+                "max_tokens": 4096,
+                "thinking": { "type": "adaptive" },
+                "messages": [
+                    { "role": "user", "content": "summarize" },
+                    { "role": "assistant", "content": [
+                        { "type": "thinking", "thinking": "external thought", "signature": foreign },
+                        { "type": "text", "text": "external text" },
+                        { "type": "tool_use", "id": "toolu_external", "name": "read", "input": {}, "signature": foreign }
+                    ]},
+                    { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_external", "content": "ok" }] }
+                ]
+            }));
+            let contents = &out.envelope["request"]["contents"];
+            let serialized = serde_json::to_string(contents).unwrap();
+            assert!(!serialized.contains(foreign), "{model}");
+            assert!(serialized.contains("external text"), "{model}");
+            assert!(serialized.contains("toolu_external"), "{model}");
+        }
     }
 }

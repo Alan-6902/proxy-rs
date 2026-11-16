@@ -477,11 +477,15 @@ async fn fetch_ccpa_models(client: &Client, access_token: &str, project_id: Opti
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("fetchAvailableModels 无可用端点")))
 }
 
-/// 合并 AICode (`fetchConfig` + `fetchQuotaStatus`) 与 CCPA (`fetchAvailableModels`) 模型目录及额度
+/// 合并 AICode (`fetchConfig` + `fetchQuotaStatus`) 与 CCPA (`fetchAvailableModels` + `retrieveUserQuotaSummary`) 模型目录及额度
 pub async fn fetch_quota(client: &Client, access_token: &str, project_id: Option<&str>) -> anyhow::Result<Value> {
-    let aicode_config = fetch_aicode_json(client, AICODE_FETCH_CONFIG_URLS, access_token).await;
-    let aicode_status = fetch_aicode_json(client, AICODE_FETCH_QUOTA_URLS, access_token).await.ok();
-    let ccpa = fetch_ccpa_models(client, access_token, project_id).await;
+    let (aicode_config, aicode_status, ccpa, ccpa_groups) = tokio::join!(
+        fetch_aicode_json(client, AICODE_FETCH_CONFIG_URLS, access_token),
+        fetch_aicode_json(client, AICODE_FETCH_QUOTA_URLS, access_token),
+        fetch_ccpa_models(client, access_token, project_id),
+        fetch_quota_groups(client, access_token, project_id),
+    );
+    let aicode_status = aicode_status.ok();
 
     let aicode = aicode_config
         .as_ref()
@@ -496,11 +500,8 @@ pub async fn fetch_quota(client: &Client, access_token: &str, project_id: Option
     let aicode_groups = aicode_status
         .as_ref()
         .and_then(|s| s.get("quotaSummary"))
-        .map(summarize_quota_groups)
-        .filter(|g| g.as_array().is_some_and(|a| !a.is_empty()));
-    if let Some(groups) = aicode_groups {
-        quota["groups"] = groups;
-    } else if let Some(groups) = fetch_quota_groups(client, access_token, project_id).await {
+        .map(summarize_quota_groups);
+    if let Some(groups) = merge_quota_groups(ccpa_groups, aicode_groups) {
         quota["groups"] = groups;
     }
     Ok(quota)
@@ -566,7 +567,14 @@ fn merge_quota_models(aicode: Option<Value>, ccpa: Option<Value>) -> Value {
             let Some(id) = m["id"].as_str() else { continue };
             let mut merged = m.clone();
             if let Some(prev) = by_id.get(id) {
-                if merged["resetTime"].is_null() && !prev["resetTime"].is_null() {
+                let prev_tighter = match (
+                    prev["remainingFraction"].as_f64(),
+                    merged["remainingFraction"].as_f64(),
+                ) {
+                    (Some(p), Some(a)) => p < a,
+                    _ => false,
+                };
+                if (merged["resetTime"].is_null() && !prev["resetTime"].is_null()) || prev_tighter {
                     merged["remainingFraction"] = prev["remainingFraction"].clone();
                     merged["resetTime"] = prev["resetTime"].clone();
                 }
@@ -589,6 +597,9 @@ fn summarize_quota(v: &Value) -> Value {
         .map(|m| {
             m.iter()
                 .filter_map(|(id, info)| {
+                    if info.get("disabled").and_then(Value::as_bool) == Some(true) {
+                        return None;
+                    }
                     let q = info.get("quotaInfo")?;
                     Some(json!({
                         "id": id,
@@ -631,7 +642,7 @@ async fn fetch_quota_groups(client: &Client, access_token: &str, project_id: Opt
 }
 
 /// `{ groups: [{ displayName, buckets: [{ bucketId, window, remainingFraction, resetTime }] }] }`
-/// → 只保留展示需要的字段；缺 remainingFraction 的桶保留为 null，前端显示「—」
+/// → 只保留展示需要的字段；AICode 用 `refreshWindowLabel` 表示窗口；缺 remainingFraction 的桶保留为 null，前端显示「—」
 fn summarize_quota_groups(v: &Value) -> Value {
     let pick = |obj: &Value, key: &str| obj.get(key).cloned().unwrap_or(Value::Null);
     let groups: Vec<Value> = v
@@ -647,9 +658,14 @@ fn summarize_quota_groups(v: &Value) -> Value {
                         .map(|bs| {
                             bs.iter()
                                 .map(|b| {
+                                    let window = b
+                                        .get("window")
+                                        .or_else(|| b.get("refreshWindowLabel"))
+                                        .cloned()
+                                        .unwrap_or(Value::Null);
                                     json!({
                                         "bucketId": pick(b, "bucketId"),
-                                        "window": pick(b, "window"),
+                                        "window": window,
                                         "displayName": pick(b, "displayName"),
                                         "remainingFraction": b.get("remainingFraction").and_then(Value::as_f64),
                                         "resetTime": pick(b, "resetTime"),
@@ -664,6 +680,59 @@ fn summarize_quota_groups(v: &Value) -> Value {
         })
         .unwrap_or_default();
     Value::Array(groups)
+}
+
+/// 合并 CCPA 与 AICode 的分组桶：AICode 的 `quotaSummary` 常对带项目消耗返回恒 `1.0` 占位值，
+/// 同一 `bucketId`（或同组同 `window`）保留 `remainingFraction` 更紧的一方。
+fn merge_quota_groups(ccpa: Option<Value>, aicode: Option<Value>) -> Option<Value> {
+    let non_empty = |v: Option<Value>| v.and_then(|g| g.as_array().cloned()).filter(|a| !a.is_empty());
+    match (non_empty(ccpa), non_empty(aicode)) {
+        (None, None) => None,
+        (Some(g), None) | (None, Some(g)) => Some(Value::Array(g)),
+        (Some(mut out), Some(extra)) => {
+            for ag in extra {
+                let Some(existing) = out.iter_mut().find(|cg| cg["displayName"] == ag["displayName"]) else {
+                    out.push(ag);
+                    continue;
+                };
+                let (Some(target_buckets), Some(incoming_buckets)) = (
+                    existing.get_mut("buckets").and_then(Value::as_array_mut),
+                    ag.get("buckets").and_then(Value::as_array),
+                ) else {
+                    continue;
+                };
+                for ab in incoming_buckets {
+                    let matched = target_buckets.iter_mut().find(|cb| {
+                        (!cb["bucketId"].is_null() && cb["bucketId"] == ab["bucketId"])
+                            || (cb["bucketId"].is_null()
+                                && ab["bucketId"].is_null()
+                                && !cb["window"].is_null()
+                                && cb["window"] == ab["window"])
+                    });
+                    let Some(cb) = matched else {
+                        target_buckets.push(ab.clone());
+                        continue;
+                    };
+                    if cb["window"].is_null() && !ab["window"].is_null() {
+                        cb["window"] = ab["window"].clone();
+                    }
+                    let incoming_tighter = match (
+                        cb["remainingFraction"].as_f64(),
+                        ab["remainingFraction"].as_f64(),
+                    ) {
+                        (None, Some(_)) => true,
+                        (Some(c), Some(a)) => a < c,
+                        _ => false,
+                    };
+                    if incoming_tighter {
+                        cb["remainingFraction"] = ab["remainingFraction"].clone();
+                        cb["resetTime"] = ab["resetTime"].clone();
+                    }
+                }
+            }
+            Some(Value::Array(out))
+        }
+    }
 }
 
 /// 429 的具体原因，决定冷却时长
@@ -693,6 +762,35 @@ const REASON_RATE_LIMIT: &str = "RATE_LIMIT_EXCEEDED";
 const REASON_CAPACITY: &str = "MODEL_CAPACITY_EXHAUSTED";
 const REASON_VALIDATION_REQUIRED: &str = "VALIDATION_REQUIRED";
 const QUOTA_FAILURE_TYPE: &str = "google.rpc.QuotaFailure";
+const STATUS_RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
+
+/// 上游拦截提示词时的 429：`RESOURCE_EXHAUSTED` 且完全不带 `details`。
+/// 真实额度耗尽或限流都会带 `QUOTA_EXHAUSTED` / `RATE_LIMIT_EXCEEDED` 等明细和重置时间，据此区分。
+/// 只代表「疑似」，调用方应先换提示词形态重试，仍失败再按普通 429 处理
+pub fn is_suspected_prompt_block(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    let error = &v["error"];
+    error["status"].as_str() == Some(STATUS_RESOURCE_EXHAUSTED)
+        && error["details"].as_array().is_none_or(Vec::is_empty)
+}
+
+/// 仅识别历史 thinking 缺必填签名；其它 400 和签名校验失败不能据此重发。
+pub fn is_missing_thinking_signature(body: &str) -> bool {
+    let Ok(mut error) = serde_json::from_str::<Value>(body) else { return false };
+    // Google 的 error.message 中还包着一层 Anthropic JSON 错误。
+    for _ in 0..2 {
+        let Some(message) = error["error"]["message"].as_str() else { return false };
+        if let Some(path) = message.strip_suffix(".thinking.signature: Field required") {
+            let Some((message_index, content_index)) = path.strip_prefix("messages.")
+                .and_then(|path| path.split_once(".content.")) else { return false };
+            return [message_index, content_index].iter()
+                .all(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()));
+        }
+        let Ok(nested) = serde_json::from_str::<Value>(message) else { return false };
+        error = nested;
+    }
+    false
+}
 
 /// 错误体里 `details[].reason` 与 `@type`，统一大写，方便匹配
 fn error_markers(body: &str) -> (Vec<String>, String) {
@@ -831,22 +929,53 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_quota_groups() {
-        let groups = summarize_quota_groups(&json!({
+    fn summarizes_and_merges_quota_groups_and_models() {
+        let ccpa_groups = summarize_quota_groups(&json!({
             "groups": [{
-                "displayName": "Claude and GPT models",
+                "displayName": "Gemini Models",
                 "description": "ignored",
                 "buckets": [
-                    { "bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.94, "resetTime": "2026-11-03T15:04:00Z" },
-                    { "bucketId": "3p-weekly", "window": "weekly" }
+                    { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.81, "resetTime": "2026-11-10T20:16:22Z" },
+                    { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.88, "resetTime": "2026-11-14T07:35:22Z" }
                 ]
             }]
         }));
-        assert_eq!(groups[0]["displayName"], "Claude and GPT models");
-        assert!(groups[0].get("description").is_none());
-        assert_eq!(groups[0]["buckets"][0]["remainingFraction"], 0.94);
-        assert_eq!(groups[0]["buckets"][1]["remainingFraction"], Value::Null);
+        let aicode_groups = summarize_quota_groups(&json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [
+                    { "bucketId": "gemini-5h", "refreshWindowLabel": "5h", "remainingFraction": 1.0, "resetTime": "2026-11-11T01:07:54Z" },
+                    { "bucketId": "gemini-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 1.0, "resetTime": "2026-11-17T20:07:54Z" }
+                ]
+            }, {
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    { "bucketId": "3p-weekly", "refreshWindowLabel": "weekly" }
+                ]
+            }]
+        }));
+        assert_eq!(aicode_groups[0]["buckets"][0]["window"], "5h");
+        assert_eq!(aicode_groups[1]["buckets"][0]["remainingFraction"], Value::Null);
         assert_eq!(summarize_quota_groups(&json!({})), json!([]));
+
+        let merged_groups = merge_quota_groups(Some(ccpa_groups), Some(aicode_groups)).unwrap();
+        assert_eq!(merged_groups[0]["buckets"][0]["remainingFraction"], 0.81);
+        assert_eq!(merged_groups[0]["buckets"][0]["resetTime"], "2026-11-10T20:16:22Z");
+        assert_eq!(merged_groups[0]["buckets"][1]["remainingFraction"], 0.88);
+        assert_eq!(merged_groups.as_array().unwrap().len(), 2);
+
+        let merged_models = merge_quota_models(
+            Some(json!({ "models": [
+                { "id": "gemini-3.8-flash-high", "displayName": "Gemini 3.8 Flash (High)", "remainingFraction": 1.0, "resetTime": "2026-11-11T01:07:54Z" },
+                { "id": "claude-opus-5-5-high", "displayName": "Claude Opus 5.5 (High)", "remainingFraction": 0.0, "resetTime": "2026-11-11T14:42:17Z" }
+            ]})),
+            Some(json!({ "models": [
+                { "id": "gemini-3.8-flash-high", "displayName": "Gemini 3.8 Flash (High)", "remainingFraction": 0.81, "resetTime": "2026-11-10T20:16:22Z" }
+            ]})),
+        );
+        let flash = merged_models["models"].as_array().unwrap().iter().find(|m| m["id"] == "gemini-3.8-flash-high").unwrap();
+        assert_eq!(flash["remainingFraction"], 0.81);
+        assert_eq!(flash["resetTime"], "2026-11-10T20:16:22Z");
     }
 
     #[test]
@@ -861,6 +990,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_thinking_signature_matches_native_and_wrapped_errors_only() {
+        for message in [
+            "messages.27.content.1.thinking.signature: Field required",
+            "messages.55.content.1.thinking.signature: Field required",
+        ] {
+            let native = json!({ "type": "error", "error": { "type": "invalid_request_error", "message": message } });
+            assert!(is_missing_thinking_signature(&native.to_string()));
+            let wrapped = json!({ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": native.to_string() } });
+            assert!(is_missing_thinking_signature(&wrapped.to_string()));
+        }
+        for message in [
+            "messages.55.content.1.thinking.signature: Invalid signature",
+            "messages.55.content.1.tool_use.id: Field required",
+            "messages.x.content.1.thinking.signature: Field required",
+            "messages.55.content..thinking.signature: Field required",
+            "unrelated messages.55.content.1.thinking.signature: Field required",
+        ] {
+            let body = json!({ "error": { "message": message } }).to_string();
+            assert!(!is_missing_thinking_signature(&body), "{message}");
+        }
+        assert!(!is_missing_thinking_signature("not JSON"));
+    }
+
+    #[test]
     fn classifies_rate_limit_reasons() {
         let with_reason = |r: &str| {
             format!(r#"{{"error":{{"code":429,"details":[{{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"{r}"}}]}}}}"#)
@@ -872,6 +1025,19 @@ mod tests {
         assert_eq!(classify_rate_limit(quota_failure), RateLimitKind::QuotaExhausted);
         assert_eq!(classify_rate_limit("No capacity available for model"), RateLimitKind::Capacity);
         assert_eq!(classify_rate_limit("Resource has been exhausted"), RateLimitKind::Unknown);
+    }
+
+    #[test]
+    fn detects_detail_less_resource_exhausted_as_suspected_prompt_block() {
+        let blocked = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+        assert!(is_suspected_prompt_block(blocked));
+        let empty_details = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[]}}"#;
+        assert!(is_suspected_prompt_block(empty_details));
+        // 真实额度耗尽带明细；其它状态或非 JSON 都不算
+        let real_quota = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}"#;
+        assert!(!is_suspected_prompt_block(real_quota));
+        assert!(!is_suspected_prompt_block(r#"{"error":{"code":429,"status":"UNAVAILABLE"}}"#));
+        assert!(!is_suspected_prompt_block("Resource has been exhausted"));
     }
 
     #[test]

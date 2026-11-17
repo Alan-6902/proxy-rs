@@ -18,6 +18,7 @@ use tokio::time::{Instant, interval, timeout_at};
 
 use super::models;
 use super::provider::{AgError, AntigravityProvider};
+use super::signatures::SignatureContext;
 use super::stream::{SseDecoder, StreamState, aggregate};
 use super::converter;
 use crate::anthropic::stream::SseEvent;
@@ -189,10 +190,12 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
     let st = st.with_signature_context(signature_context);
     let request_id = st.request_id().to_string();
     let provider = state.provider.clone();
+    let shared_for_cont = shared.clone();
+    let cont_request_id = request_id.clone();
     let continuation: Continuation = Box::new(move || {
         let provider = provider.clone();
-        let shared = shared.clone();
-        let request_id = request_id.clone();
+        let shared = shared_for_cont.clone();
+        let request_id = cont_request_id.clone();
         async move {
             let (converted, req, raw) = &*shared;
             let envelope = converter::continuation_envelope(&converted.envelope);
@@ -208,13 +211,38 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
             }
         }.boxed()
     });
+    let provider = state.provider.clone();
+    let empty_retry: EmptyRetry = Box::new(move || {
+        let provider = provider.clone();
+        let shared = shared.clone();
+        let request_id = request_id.clone();
+        async move {
+            let (converted, req, raw) = &*shared;
+            match provider.stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), req, raw).await {
+                Ok((resp, sig_ctx)) => {
+                    log_upstream_shape(&resp, &request_id);
+                    Some((upstream_body(resp.bytes_stream()), sig_ctx))
+                }
+                Err(e) => {
+                    tracing::warn!(request_id, "Antigravity 空响应重试请求失败: {}", e.message);
+                    None
+                }
+            }
+        }.boxed()
+    });
     let limits = Limits {
         first: first_deadline,
         total: total_deadline,
         idle: Duration::from_secs(UPSTREAM_IDLE_TIMEOUT_SECS),
         grace: Duration::from_secs(UPSTREAM_IDLE_GRACE_SECS),
     };
-    let events = generation_events(upstream_body(upstream.bytes_stream()), st, limits, Some(continuation));
+    let events = generation_events_with_retry(
+        upstream_body(upstream.bytes_stream()),
+        st,
+        limits,
+        Some(continuation),
+        Some(empty_retry),
+    );
     if stream_response_requested {
         stream_response(events)
     } else {
@@ -245,9 +273,12 @@ type GenerationEvents = futures::stream::BoxStream<'static, Result<Vec<SseEvent>
 type UpstreamBody = futures::stream::BoxStream<'static, Result<Bytes, ()>>;
 /// 只思考、不出正文时发起的续跑请求；拿不到上游响应时返回 None
 type Continuation = Box<dyn FnMut() -> BoxFuture<'static, Option<UpstreamBody>> + Send>;
+/// 上游 200 后未产出任何内容块就结束时，原样重发一次原始请求
+type EmptyRetry = Box<dyn FnMut() -> BoxFuture<'static, Option<(UpstreamBody, Option<SignatureContext>)>> + Send>;
 
 const CONTINUATION_ERROR: &str = "上游续跑请求失败，本次生成没有正文或工具调用";
 const MAX_THINKING_CONTINUATIONS: usize = 3;
+const MAX_EMPTY_RETRIES: usize = 2;
 
 fn upstream_body<S, E>(body: S) -> UpstreamBody
 where
@@ -274,13 +305,15 @@ struct Generation {
     grace_used: bool,
     continuation: Option<Continuation>,
     continuations_used: usize,
+    empty_retry: Option<EmptyRetry>,
+    empty_retries_used: usize,
     completed: bool,
 }
 
 impl Drop for Generation {
     fn drop(&mut self) {
         if !self.completed {
-            self.decoder.log_shape(self.st.request_id(), self.continuations_used);
+            self.decoder.log_shape(self.st.request_id(), self.continuations_used + self.empty_retries_used);
             self.st.log_outcome(Some("下游停止消费，生成已取消"));
         }
     }
@@ -293,11 +326,22 @@ impl Drop for Generation {
 /// 本地发出的 ping 不算上游进展。全部不超过总上限。
 ///
 /// 上游正常结束但只有思考时，用 `continuation` 在同一条消息后面最多续跑三次。
+#[cfg(test)]
 fn generation_events(
     body: UpstreamBody,
     st: StreamState,
     limits: Limits,
     continuation: Option<Continuation>,
+) -> GenerationEvents {
+    generation_events_with_retry(body, st, limits, continuation, None)
+}
+
+fn generation_events_with_retry(
+    body: UpstreamBody,
+    st: StreamState,
+    limits: Limits,
+    continuation: Option<Continuation>,
+    empty_retry: Option<EmptyRetry>,
 ) -> GenerationEvents {
     let g = Generation {
         body,
@@ -308,6 +352,8 @@ fn generation_events(
         grace_used: false,
         continuation,
         continuations_used: 0,
+        empty_retry,
+        empty_retries_used: 0,
         completed: false,
     };
     stream::unfold(Some(g), move |state| async move {
@@ -356,20 +402,24 @@ fn generation_events(
             _ = g.ping.tick() => Ok(vec![SseEvent::new("ping", serde_json::json!({ "type": "ping" }))]),
         };
         if ended || result.is_err() {
-            g.decoder.log_shape(g.st.request_id(), g.continuations_used);
+            g.decoder.log_shape(g.st.request_id(), g.continuations_used + g.empty_retries_used);
         }
         let mut finished = false;
         if ended
             && let Ok(events) = result.as_mut() {
-                match continue_thinking_only(&mut g, limits).await {
+                match retry_empty_stream(&mut g, limits).await {
                     Ok(true) => {}
-                    Ok(false) => {
-                        finished = true;
-                        match g.st.finish() {
-                            Ok(tail) => events.extend(tail),
-                            Err(e) => result = Err(e),
+                    Ok(false) => match continue_thinking_only(&mut g, limits).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            finished = true;
+                            match g.st.finish() {
+                                Ok(tail) => events.extend(tail),
+                                Err(e) => result = Err(e),
+                            }
                         }
-                    }
+                        Err(e) => result = Err(e),
+                    },
                     Err(e) => result = Err(e),
                 }
             }
@@ -387,6 +437,40 @@ fn generation_events(
     }).boxed()
 }
 
+/// 上游 200 后未产出任何内容块就结束时原样重试，避免瞬态空流直接报 502。
+async fn retry_empty_stream(g: &mut Generation, limits: Limits) -> Result<bool, &'static str> {
+    if !g.st.should_retry_empty() || g.empty_retries_used >= MAX_EMPTY_RETRIES {
+        return Ok(false);
+    }
+    let Some(retry) = g.empty_retry.as_mut() else {
+        return Ok(false);
+    };
+    if Instant::now() >= limits.total {
+        return Err(GENERATION_TIMEOUT_ERROR);
+    }
+    let next_attempt = g.empty_retries_used + 1;
+    tracing::warn!(
+        request_id = g.st.request_id(),
+        attempt = next_attempt,
+        max_attempts = MAX_EMPTY_RETRIES,
+        elapsed_ms = elapsed_ms(limits.first),
+        "Antigravity 上游返回空流，自动重试原始请求"
+    );
+    g.empty_retries_used = next_attempt;
+    match timeout_at(limits.total, retry()).await {
+        Ok(Some((body, sig_ctx))) => {
+            g.body = body;
+            g.decoder = SseDecoder::default();
+            g.st.reset_for_empty_retry(sig_ctx);
+            g.grace_used = false;
+            g.idle_deadline = Some(Instant::now() + limits.idle);
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(_) => Err(GENERATION_TIMEOUT_ERROR),
+    }
+}
+
 /// 上游只思考就结束时换上续跑流。返回 true 表示已换上，继续读；false 表示照常收尾。
 async fn continue_thinking_only(g: &mut Generation, limits: Limits) -> Result<bool, &'static str> {
     if !g.st.thinking_only() || g.continuations_used >= MAX_THINKING_CONTINUATIONS {
@@ -398,15 +482,16 @@ async fn continue_thinking_only(g: &mut Generation, limits: Limits) -> Result<bo
     if Instant::now() >= limits.total {
         return Err(GENERATION_TIMEOUT_ERROR);
     }
-    g.continuations_used += 1;
+    let next_attempt = g.continuations_used + 1;
     tracing::info!(
         request_id = g.st.request_id(),
         thinking_tokens = g.st.thinking_tokens(),
-        attempt = g.continuations_used,
+        attempt = next_attempt,
         max_attempts = MAX_THINKING_CONTINUATIONS,
         elapsed_ms = elapsed_ms(limits.first),
         "Antigravity 只有思考没有正文，自动续跑"
     );
+    g.continuations_used = next_attempt;
     match timeout_at(limits.total, next()).await {
         Ok(Some(body)) => {
             g.body = body;
@@ -805,5 +890,69 @@ mod tests {
             limits(Duration::from_secs(5), Duration::from_secs(10), IDLE, Duration::ZERO));
         assert_eq!(non_stream_response(batches).await.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(non_stream_response(events(b"data: {broken}\n")).await.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn empty_stream_retries_in_both_response_modes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const EMPTY_FRAME: &[u8] = b"data: {\"usageMetadata\":{\"promptTokenCount\":42}}\n";
+
+        for stream_mode in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let empty_retry: EmptyRetry = Box::new(move || {
+                let attempt = count.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    let data = if attempt < MAX_EMPTY_RETRIES { EMPTY_FRAME } else { ANSWER };
+                    Some((upstream_body(stream::iter(vec![Ok::<_, ()>(Bytes::from_static(data))])), None))
+                }.boxed()
+            });
+            let events = generation_events_with_retry(
+                upstream_body(stream::iter(vec![Ok::<_, ()>(Bytes::from_static(EMPTY_FRAME))])),
+                StreamState::new("gemini-4-hydrogen"),
+                limits(Duration::from_secs(5), Duration::from_secs(10), IDLE, Duration::ZERO),
+                None,
+                Some(empty_retry),
+            );
+            let response = if stream_mode { stream_response(events) } else { non_stream_response(events).await };
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), MAX_EMPTY_RETRIES);
+            assert!(text.contains("\"text\":\"done\""));
+            if stream_mode {
+                assert_eq!(text.matches("event: message_start").count(), 1);
+                assert_eq!(text.matches("event: message_stop").count(), 1);
+                assert!(!text.contains("event: error"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_and_max_tokens_and_exhausted_empty_do_not_loop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const EMPTY_FRAME: &[u8] = b"data: {\"usageMetadata\":{\"promptTokenCount\":42}}\n";
+        const BLOCKED: &[u8] = b"data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n";
+        const MAX_TOKENS_EMPTY: &[u8] = b"data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}\n";
+
+        for (first, expected_calls) in [(BLOCKED, 0), (MAX_TOKENS_EMPTY, 0), (EMPTY_FRAME, MAX_EMPTY_RETRIES)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let empty_retry: EmptyRetry = Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Some((upstream_body(stream::iter(vec![Ok::<_, ()>(Bytes::from_static(EMPTY_FRAME))])), None))
+                }.boxed()
+            });
+            let events = generation_events_with_retry(
+                upstream_body(stream::iter(vec![Ok::<_, ()>(Bytes::from_static(first))])),
+                StreamState::new("gemini-4-hydrogen"),
+                limits(Duration::from_secs(5), Duration::from_secs(10), IDLE, Duration::ZERO),
+                None,
+                Some(empty_retry),
+            );
+            assert_eq!(non_stream_response(events).await.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        }
     }
 }

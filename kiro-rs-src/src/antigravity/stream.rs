@@ -34,6 +34,7 @@ pub struct SseDecoder {
     data_lines: usize,
     json_frames: usize,
     non_data_lines: usize,
+    logged: bool,
 }
 
 impl SseDecoder {
@@ -50,7 +51,10 @@ impl SseDecoder {
         Ok(value)
     }
 
-    pub fn log_shape(&self, request_id: &str, attempt: usize) {
+    pub fn log_shape(&mut self, request_id: &str, attempt: usize) {
+        if std::mem::replace(&mut self.logged, true) {
+            return;
+        }
         tracing::info!(request_id, attempt, response_bytes = self.bytes,
             data_lines = self.data_lines, json_frames = self.json_frames,
             non_data_lines = self.non_data_lines, pending_bytes = self.buf.len(),
@@ -252,7 +256,7 @@ impl StreamState {
                 }
             }
         }
-        let mut events = self.message_start();
+        let mut events = Vec::new();
         let candidate = &resp["candidates"][0];
         self.shape.finish_message |= candidate.get("finishMessage").is_some();
         if let Some(parts) = candidate["content"]["parts"].as_array() {
@@ -279,7 +283,8 @@ impl StreamState {
     }
 
     fn start_block(&mut self, kind: BlockKind, content_block: Value) -> Vec<SseEvent> {
-        let mut events = self.end_block();
+        let mut events = self.message_start();
+        events.extend(self.end_block());
         events.push(SseEvent::new(
             "content_block_start",
             json!({ "type": "content_block_start", "index": self.block_index, "content_block": content_block }),
@@ -423,6 +428,29 @@ impl StreamState {
         self.signature_context = None;
     }
 
+    /// 尚未向客户端发出任何内容块，且上游既未报错/拦截也不是 MAX_TOKENS 时，可安全重试空响应
+    pub fn should_retry_empty(&self) -> bool {
+        !self.started
+            && !self.has_content()
+            && !self.thinking_only()
+            && !self.upstream_error
+            && self.prompt_block.is_none()
+            && self.finish_reason.as_deref() != Some(FINISH_MAX_TOKENS)
+    }
+
+    /// 空流重试前重置流状态并替换新一轮的签名上下文
+    pub fn reset_for_empty_retry(&mut self, signature_context: Option<signatures::SignatureContext>) {
+        self.usage = Usage::default();
+        self.completed_usage = Usage::default();
+        self.saw_thinking = false;
+        self.finish_reason = None;
+        self.prompt_block = None;
+        self.upstream_error = false;
+        self.shape = ResponseShape::default();
+        self.replay_parts.clear();
+        self.signature_context = signature_context;
+    }
+
     /// 只有明确正常结束的思考段才能续跑；截断、拦截和额度耗尽不能当成正常结束。
     pub fn thinking_only(&self) -> bool {
         (self.saw_thinking || self.usage.thinking > 0)
@@ -463,6 +491,9 @@ impl StreamState {
             return Err("上游未正常结束生成，响应可能不完整");
         }
         if !self.has_content() {
+            if self.finish_reason.as_deref() == Some(FINISH_MAX_TOKENS) {
+                return Err("思考耗尽输出上限，未生成正文或工具调用");
+            }
             return Err(EMPTY_RESPONSE_ERROR);
         }
         let mut events = self.message_start();
@@ -890,5 +921,27 @@ mod tests {
             signatures::prepare(&mut next.envelope, &next.model, 71, next.session_key.as_deref());
             assert_eq!(next.envelope["request"]["contents"][1]["parts"], json!(expected), "{case}");
         }
+    }
+
+    #[test]
+    fn defers_message_start_and_marks_unstarted_empty_retryable() {
+        let mut st = StreamState::new("gemini-4-hydrogen");
+        assert!(st.process(&json!({ "usageMetadata": { "promptTokenCount": 50 } })).is_empty());
+        assert!(st.should_retry_empty());
+
+        st.reset_for_empty_retry(None);
+        assert!(st.should_retry_empty());
+
+        let events = st.process(&json!({ "candidates": [{ "content": { "parts": [{ "text": "ok" }] }, "finishReason": "STOP" }] }));
+        assert_eq!(events[0].event, "message_start");
+        assert!(!st.should_retry_empty());
+
+        let mut blocked = StreamState::new("gemini-4-hydrogen");
+        assert!(blocked.process(&json!({ "promptFeedback": { "blockReason": "SAFETY" } })).is_empty());
+        assert!(!blocked.should_retry_empty());
+
+        let mut max_tokens = StreamState::new("gemini-4-hydrogen");
+        assert!(max_tokens.process(&json!({ "candidates": [{ "finishReason": "MAX_TOKENS" }] })).is_empty());
+        assert!(!max_tokens.should_retry_empty());
     }
 }

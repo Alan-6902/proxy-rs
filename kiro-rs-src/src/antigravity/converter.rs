@@ -317,9 +317,15 @@ fn build_generation_config(req: &MessagesRequest, raw: &Value, model: &str, thin
             && raw.pointer("/thinking/budget_tokens").is_some()
             && req.thinking.as_ref().is_some_and(|t| t.budget_tokens > 0);
         if models::uses_thinking_level(model) {
-            // 模型固定档位优先于客户端 effort，兼容切换模型后仍沿用旧 effort 的请求。
+            // 模型固定档位优先于客户端控制；未锁档位时优先明确 output_config.effort，
+            // 其次再按显式 thinking.budget_tokens 映射等级，兼容仅传预算的请求。
+            let budget_level = raw.pointer("/thinking/budget_tokens")
+                .and_then(|_| req.thinking.as_ref())
+                .filter(|t| t.budget_tokens > 0)
+                .map(|t| thinking_level_for_budget(t.budget_tokens));
             let level = models::gemini_tier(model)
                 .or_else(|| req.output_config.as_ref().and_then(|c| thinking_level_for_model(model, &c.effort)))
+                .or(budget_level)
                 .unwrap_or(models::THINKING_LEVEL_MEDIUM);
             tc["thinkingLevel"] = json!(level);
         } else if let Some(level) = models::claude_5_5_tier(model).filter(|_| !explicit_budget) {
@@ -374,11 +380,21 @@ fn thinking_level_for_model(model: &str, effort: &str) -> Option<&'static str> {
     }
 }
 
+fn thinking_level_for_budget(budget: i32) -> &'static str {
+    if budget <= LOW_THINKING_BUDGET {
+        models::THINKING_LEVEL_LOW
+    } else if budget <= MEDIUM_THINKING_BUDGET {
+        models::THINKING_LEVEL_MEDIUM
+    } else {
+        models::THINKING_LEVEL_HIGH
+    }
+}
+
 fn is_disabled(req: &MessagesRequest) -> bool {
     req.thinking.as_ref().is_some_and(|t| t.thinking_type == THINKING_DISABLED)
 }
 
-/// 无法忠实表达的推理控制在发送前拒绝，避免静默降档或把省略参数假装成关闭。
+/// 兼容正整数预算到推理等级的映射，拒绝非法参数和无法表达的显式关闭。
 pub fn validate_thinking(req: &MessagesRequest, raw: &Value) -> Result<(), &'static str> {
     let model = models::map_model(&req.model);
     if is_disabled(req) && models::is_claude(&model) {
@@ -396,11 +412,13 @@ pub fn validate_thinking(req: &MessagesRequest, raw: &Value) -> Result<(), &'sta
                 Err("当前 Gemini 等级型模型暂不支持关闭推理，请使用 adaptive 或选择支持关闭推理的模型")
             };
         }
-        if raw.pointer("/thinking/budget_tokens").is_some() {
-            return Err("当前 Gemini 模型使用推理等级，不能设置 budget_tokens，请使用 output_config.effort");
-        }
         if t.thinking_type != THINKING_ADAPTIVE && t.thinking_type != THINKING_ENABLED {
             return Err("当前 Gemini 等级型模型的 thinking.type 只支持 adaptive 或 enabled");
+        }
+        if let Some(budget_val) = raw.pointer("/thinking/budget_tokens")
+            && (budget_val.as_i64().is_none_or(|b| b <= 0) || t.budget_tokens <= 0)
+        {
+            return Err("当前 Gemini 等级型模型的 thinking.budget_tokens 必须是大于 0 的整数");
         }
     }
     if let Some(config) = &req.output_config {
@@ -1337,9 +1355,11 @@ mod tests {
     fn flash_3_8_rejects_numeric_budgets_and_unknown_effort() {
         for model in ["gemini-3.8-flash-high", "gemini-3.8-flash"] {
             for options in [
-                json!({ "thinking": { "type": "enabled", "budget_tokens": 20000 } }),
+                json!({ "thinking": { "type": "enabled", "budget_tokens": 0 } }),
+                json!({ "thinking": { "type": "enabled", "budget_tokens": -1024 } }),
                 json!({ "thinking": { "type": "adaptive", "budget_tokens": 0 } }),
                 json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "unknown" } }),
+                json!({ "thinking": { "type": "enabled", "budget_tokens": 2048 }, "output_config": { "effort": "unknown" } }),
             ] {
                 let mut raw = json!({ "model": model, "max_tokens": 65536, "messages": [] });
                 raw.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
@@ -1401,13 +1421,15 @@ mod tests {
     fn argon_rejects_unrepresentable_controls_and_unknown_effort() {
         for options in [
             json!({ "thinking": { "type": "disabled" } }),
-            json!({ "thinking": { "type": "enabled", "budget_tokens": 2048 } }),
+            json!({ "thinking": { "type": "enabled", "budget_tokens": 0 } }),
+            json!({ "thinking": { "type": "enabled", "budget_tokens": -1 } }),
+            json!({ "thinking": { "type": "enabled", "budget_tokens": -1 }, "output_config": { "effort": "high" } }),
             json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "unknown" } }),
         ] {
             let mut raw = json!({ "model": "gemini-4-argon-high", "max_tokens": 65536, "messages": [] });
             raw.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
             let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
-            assert!(validate_thinking(&req, &raw).is_err());
+            assert!(validate_thinking(&req, &raw).is_err(), "expected err for {options}");
         }
         let raw = json!({
             "model": "gemini-4-argon", "max_tokens": 65536,
@@ -1416,6 +1438,88 @@ mod tests {
         let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
         assert!(validate_thinking(&req, &raw).is_ok());
         assert_eq!(build_generation_config(&req, &raw, &req.model, true)["thinkingConfig"]["thinkingLevel"], "LOW");
+    }
+
+    #[test]
+    fn gemini_level_models_map_budget_tokens_with_effort_and_tier_priority() {
+        // 1. 无固定档位也无 effort 时，按 LOW_THINKING_BUDGET / MEDIUM_THINKING_BUDGET 映射等级
+        for model in ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen"] {
+            for thinking_type in ["enabled", "adaptive"] {
+                for (budget, expected_level) in [
+                    (1, models::THINKING_LEVEL_LOW),
+                    (LOW_THINKING_BUDGET, models::THINKING_LEVEL_LOW),
+                    (LOW_THINKING_BUDGET + 1, models::THINKING_LEVEL_MEDIUM),
+                    (4096, models::THINKING_LEVEL_MEDIUM),
+                    (MEDIUM_THINKING_BUDGET, models::THINKING_LEVEL_MEDIUM),
+                    (MEDIUM_THINKING_BUDGET + 1, models::THINKING_LEVEL_HIGH),
+                    (20000, models::THINKING_LEVEL_HIGH),
+                ] {
+                    let raw = json!({
+                        "model": model, "max_tokens": 65536,
+                        "thinking": { "type": thinking_type, "budget_tokens": budget },
+                        "messages": [{ "role": "user", "content": "go" }]
+                    });
+                    let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+                    assert!(validate_thinking(&req, &raw).is_ok(), "{model} {thinking_type} {budget}");
+                    let out = convert(&req, &raw);
+                    let tc = &out.envelope["request"]["generationConfig"]["thinkingConfig"];
+                    assert_eq!(tc["thinkingLevel"], expected_level, "{model} {thinking_type} {budget}");
+                    assert!(tc.get("thinkingBudget").is_none());
+                }
+            }
+
+            // 未显式传 budget_tokens 时不受默认值 20000 影响，仍走默认 MEDIUM
+            let raw = json!({
+                "model": model, "max_tokens": 65536,
+                "thinking": { "type": "enabled" },
+                "messages": [{ "role": "user", "content": "go" }]
+            });
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            assert!(validate_thinking(&req, &raw).is_ok());
+            let out = convert(&req, &raw);
+            assert_eq!(out.envelope["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], models::THINKING_LEVEL_MEDIUM);
+        }
+
+        // 2. 明确 output_config.effort 优先于 thinking.budget_tokens
+        for (model, effort, budget, expected_level) in [
+            ("gemini-4-argon", "high", 1024, models::THINKING_LEVEL_HIGH),
+            ("gemini-4-argon", "low", 20000, models::THINKING_LEVEL_LOW),
+            ("gemini-4-hydrogen", "max", 20000, models::THINKING_LEVEL_EXTRA_HIGH),
+            ("gemini-4-hydrogen", "low", 16000, models::THINKING_LEVEL_LOW),
+        ] {
+            let raw = json!({
+                "model": model, "max_tokens": 65536,
+                "thinking": { "type": "enabled", "budget_tokens": budget },
+                "output_config": { "effort": effort },
+                "messages": [{ "role": "user", "content": "go" }]
+            });
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            assert!(validate_thinking(&req, &raw).is_ok(), "{model} effort={effort} budget={budget}");
+            let out = convert(&req, &raw);
+            assert_eq!(out.envelope["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected_level);
+        }
+
+        // 3. 模型固定档位优先于 effort 和 budget_tokens
+        for (model, effort, budget, expected_level) in [
+            ("gemini-4-argon-low", Some("high"), 20000, models::THINKING_LEVEL_LOW),
+            ("gemini-4-hydrogen-xhigh", Some("low"), 1024, models::THINKING_LEVEL_EXTRA_HIGH),
+            ("gemini-3.8-flash-high", None, 1024, models::THINKING_LEVEL_HIGH),
+            ("gemini-3.8-flash", Some("low"), 1024, models::THINKING_LEVEL_HIGH),
+            ("gemini-3.8-flash-low", Some("high"), 20000, models::THINKING_LEVEL_LOW),
+        ] {
+            let mut raw = json!({
+                "model": model, "max_tokens": 65536,
+                "thinking": { "type": "enabled", "budget_tokens": budget },
+                "messages": [{ "role": "user", "content": "go" }]
+            });
+            if let Some(effort) = effort {
+                raw["output_config"] = json!({ "effort": effort });
+            }
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            assert!(validate_thinking(&req, &raw).is_ok(), "{model}");
+            let out = convert(&req, &raw);
+            assert_eq!(out.envelope["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected_level);
+        }
     }
 
     #[test]

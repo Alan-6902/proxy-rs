@@ -130,8 +130,9 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
         generation_config = %converted.envelope["request"]["generationConfig"],
         "Antigravity 生成配置"
     );
+    let shared = Arc::new(converted);
     let upstream = match timeout_at(first_deadline, state.provider.stream_generate(
-        &converted.envelope, &converted.model, converted.session_key.as_deref(),
+        &shared.envelope, &shared.model, shared.session_key.as_deref(),
     )).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
@@ -147,8 +148,11 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
         "Antigravity 上游响应头已到达");
     let provider = state.provider.clone();
     let continuation: Continuation = Box::new(move || {
-        let envelope = converter::continuation_envelope(&converted.envelope);
+        let provider = provider.clone();
+        let shared = shared.clone();
         async move {
+            let converted = &*shared;
+            let envelope = converter::continuation_envelope(&converted.envelope);
             match provider.stream_generate(&envelope, &converted.model, converted.session_key.as_deref()).await {
                 Ok(resp) => Some(upstream_body(resp.bytes_stream())),
                 Err(e) => {
@@ -181,9 +185,10 @@ fn sse_bytes(events: Vec<SseEvent>) -> stream::Iter<std::vec::IntoIter<Result<By
 type GenerationEvents = futures::stream::BoxStream<'static, Result<Vec<SseEvent>, &'static str>>;
 type UpstreamBody = futures::stream::BoxStream<'static, Result<Bytes, ()>>;
 /// 只思考、不出正文时发起的续跑请求；拿不到上游响应时返回 None
-type Continuation = Box<dyn FnOnce() -> BoxFuture<'static, Option<UpstreamBody>> + Send>;
+type Continuation = Box<dyn FnMut() -> BoxFuture<'static, Option<UpstreamBody>> + Send>;
 
 const CONTINUATION_ERROR: &str = "上游续跑请求失败，本次生成没有正文或工具调用";
+const MAX_THINKING_CONTINUATIONS: usize = 3;
 
 fn upstream_body<S, E>(body: S) -> UpstreamBody
 where
@@ -209,6 +214,7 @@ struct Generation {
     idle_deadline: Option<Instant>,
     grace_used: bool,
     continuation: Option<Continuation>,
+    continuations_used: usize,
 }
 
 /// 两种响应模式共用解码、截止时间与错误判断；终止时立即释放上游流。
@@ -217,7 +223,7 @@ struct Generation {
 /// 上游每来一块数据就顺延 `idle`。第一次静默满 `idle` 时再宽限一次 `grace`。
 /// 本地发出的 ping 不算上游进展。全部不超过总上限。
 ///
-/// 上游正常结束但只有思考时，用 `continuation` 在同一条消息后面续跑一次。
+/// 上游正常结束但只有思考时，用 `continuation` 在同一条消息后面最多续跑三次。
 fn generation_events(
     body: UpstreamBody,
     st: StreamState,
@@ -232,6 +238,7 @@ fn generation_events(
         idle_deadline: None,
         grace_used: false,
         continuation,
+        continuations_used: 0,
     };
     stream::unfold(Some(g), move |state| async move {
         let mut g = state?;
@@ -308,14 +315,24 @@ fn generation_events(
 
 /// 上游只思考就结束时换上续跑流。返回 true 表示已换上，继续读；false 表示照常收尾。
 async fn continue_thinking_only(g: &mut Generation, limits: Limits) -> Result<bool, &'static str> {
-    if !g.st.thinking_only() {
+    if !g.st.thinking_only() || g.continuations_used >= MAX_THINKING_CONTINUATIONS {
         return Ok(false);
     }
-    let Some(next) = g.continuation.take() else {
+    let Some(next) = g.continuation.as_mut() else {
         return Ok(false);
     };
-    tracing::info!(request_id = g.st.request_id(), thinking_tokens = g.st.thinking_tokens(),
-        elapsed_ms = elapsed_ms(limits.first), "Antigravity 只有思考没有正文，续跑一次");
+    if Instant::now() >= limits.total {
+        return Err(GENERATION_TIMEOUT_ERROR);
+    }
+    g.continuations_used += 1;
+    tracing::info!(
+        request_id = g.st.request_id(),
+        thinking_tokens = g.st.thinking_tokens(),
+        attempt = g.continuations_used,
+        max_attempts = MAX_THINKING_CONTINUATIONS,
+        elapsed_ms = elapsed_ms(limits.first),
+        "Antigravity 只有思考没有正文，自动续跑"
+    );
     match timeout_at(limits.total, next()).await {
         Ok(Some(body)) => {
             g.body = body;
@@ -476,7 +493,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thinking_only_stop_continues_once_in_same_message() {
+    async fn thinking_only_stop_continues_with_bounded_attempts_in_same_message() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // 续跑出正文：同一条消息里先思考后正文，只有一个 message_start / message_stop
         let calls = Arc::new(AtomicUsize::new(0));
@@ -489,18 +506,86 @@ mod tests {
         assert!(text.contains("\"text\":\"done\""));
         assert!(!text.contains("event: error"));
 
-        // 续跑后仍只有思考：只续一次，按空回复失败，不伪造 message_stop
+        // 连续只出思考：达到上限后按空回复失败，不伪造 message_stop。
         let calls = Arc::new(AtomicUsize::new(0));
         let response = stream_response(with_continuation(THINK_STOP, Some(THINK_STOP), calls.clone()));
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_THINKING_CONTINUATIONS);
+        assert_eq!(text.matches("event: message_start").count(), 1);
         assert!(text.contains("event: error"));
         assert!(!text.contains("event: message_stop"));
 
         // 续跑请求本身失败：报续跑失败
         let calls = Arc::new(AtomicUsize::new(0));
         assert_eq!(first_error(with_continuation(THINK_STOP, None, calls)).await, CONTINUATION_ERROR);
+    }
+
+    #[tokio::test]
+    async fn repeated_thinking_recovers_without_duplicate_message_events() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for stream_mode in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let continuation: Continuation = Box::new(move || {
+                let attempt = count.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    let data = if attempt < MAX_THINKING_CONTINUATIONS { THINK_STOP } else { ANSWER };
+                    Some(upstream_body(stream::iter(vec![Ok::<_, ()>(Bytes::from_static(data))])))
+                }.boxed()
+            });
+            let events = generation_events(
+                upstream_body(stream::iter(vec![Ok::<_, ()>(Bytes::from_static(THINK_STOP))])),
+                StreamState::new("gemini-4-argon-high"),
+                limits(Duration::from_secs(5), Duration::from_secs(10), IDLE, Duration::ZERO),
+                Some(continuation),
+            );
+            let response = if stream_mode { stream_response(events) } else { non_stream_response(events).await };
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), MAX_THINKING_CONTINUATIONS);
+            assert!(text.contains("\"text\":\"done\""));
+            if stream_mode {
+                assert_eq!(text.matches("event: message_start").count(), 1);
+                assert_eq!(text.matches("event: message_stop").count(), 1);
+                assert!(!text.contains("event: error"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn continuation_wait_obeys_total_deadline_and_client_cancellation() {
+        for cancel in [false, true] {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut signals = Some((started_tx, dropped_tx));
+            let continuation: Continuation = Box::new(move || {
+                let (started_tx, dropped_tx) = signals.take().unwrap();
+                async move {
+                    let _ = started_tx.send(());
+                    let _drop_on_cancel = dropped_tx;
+                    futures::future::pending::<Option<UpstreamBody>>().await
+                }.boxed()
+            });
+            let total = if cancel { Duration::from_secs(10) } else { Duration::from_millis(100) };
+            let events = generation_events(
+                upstream_body(stream::iter(vec![Ok::<_, ()>(Bytes::from_static(THINK_STOP))])),
+                StreamState::new("gemini-4-argon-high"),
+                limits(Duration::from_secs(5), total, IDLE, Duration::ZERO),
+                Some(continuation),
+            );
+            let task = tokio::spawn(first_error(events));
+            tokio::time::timeout(Duration::from_secs(2), started_rx).await.unwrap().unwrap();
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert_eq!(tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), GENERATION_TIMEOUT_ERROR);
+            }
+            // 取消消费或截止后，挂起的上游续跑 future 都必须被释放。
+            assert!(tokio::time::timeout(Duration::from_secs(2), dropped_rx).await.unwrap().is_err());
+        }
     }
 
     #[tokio::test]

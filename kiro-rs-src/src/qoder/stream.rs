@@ -534,6 +534,21 @@ mod tests {
         assert!(!hb.meaningful());
     }
 
+    #[test]
+    fn upstream_response_413_frame_can_fail_over_but_payload_limit_cannot() {
+        for body in [json!("Error in upstream response"), json!({"message":"Error in upstream response"})] {
+            for status in [json!(413), json!("413")] {
+                let line = format!("data:{}", json!({"statusCodeValue":status,"body":body}));
+                let Some(Frame::Error(error)) = parse_line(&line) else { panic!("没有解析出上游错误") };
+                assert_eq!((error.status, error.kind), (502, Some(FailureKind::Unavailable)));
+                assert_eq!(error.message, "Qoder 上游 413: Error in upstream response");
+            }
+        }
+        let line = format!("data:{}", json!({"statusCodeValue":413,"body":"Payload Too Large"}));
+        let Some(Frame::Error(error)) = parse_line(&line) else { panic!("没有解析出请求过大错误") };
+        assert_eq!((error.status, error.kind), (400, Some(FailureKind::InvalidRequest)));
+    }
+
     /// 信封层排队：HTTP 200 建流后在信封里投 403 + isQueued，要被认成排队而不是凭证问题
     #[test]
     fn envelope_queue_frame_is_queued_not_auth() {

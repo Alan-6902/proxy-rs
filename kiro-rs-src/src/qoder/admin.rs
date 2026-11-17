@@ -36,6 +36,12 @@ struct SetDisabledRequest {
 }
 
 #[derive(Deserialize)]
+struct SetLimitRequest {
+    /// null 取消限额
+    limit: Option<f64>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetModelsRequest {
     enabled_model_ids: Vec<String>,
@@ -113,6 +119,20 @@ async fn set_disabled(State(state): State<AdminState>, Path(id): Path<i64>, Json
     }
 }
 
+async fn set_limit(State(state): State<AdminState>, Path(id): Path<i64>, Json(p): Json<SetLimitRequest>) -> Response {
+    match state.provider.set_spend_limit(id, p.limit) {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => qoder_error(e),
+    }
+}
+
+async fn reset_limit(State(state): State<AdminState>, Path(id): Path<i64>) -> Response {
+    match state.provider.reset_limit(id) {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => qoder_error(e),
+    }
+}
+
 async fn delete_account(State(state): State<AdminState>, Path(id): Path<i64>) -> Response {
     match state.provider.delete(id) {
         Ok(true) => Json(SuccessResponse::new("已删除")).into_response(),
@@ -151,6 +171,8 @@ async fn set_models(State(state): State<AdminState>, Json(p): Json<SetModelsRequ
 /// - `POST /accounts` 粘贴 PAT 添加，body `{ "pat": "pt-..." }`
 /// - `POST /accounts/{id}/refresh` 强制续期并刷新额度
 /// - `POST /accounts/{id}/disabled` 启用 / 禁用
+/// - `PUT /accounts/{id}/limit` 设消耗上限，body `{ "limit": 100 }`，`null` 取消
+/// - `POST /accounts/{id}/limit/reset` 限额用量清零
 /// - `DELETE /accounts/{id}` 删除
 /// - `GET|PUT /models` 模型目录与勾选
 /// - `PUT /models/overrides` 别名、上下文档位、思考强度，body `{ "overrides": { "<key>": {...} } }`
@@ -161,6 +183,8 @@ pub fn create_admin_router(admin_api_key: impl Into<String>, provider: Arc<Qoder
         .route("/accounts/{id}", delete(delete_account))
         .route("/accounts/{id}/refresh", post(refresh_account))
         .route("/accounts/{id}/disabled", post(set_disabled))
+        .route("/accounts/{id}/limit", put(set_limit))
+        .route("/accounts/{id}/limit/reset", post(reset_limit))
         .route("/models", get(list_models).put(set_models))
         .route("/models/overrides", put(set_model_overrides))
         .layer(middleware::from_fn_with_state(state.clone(), admin_auth))

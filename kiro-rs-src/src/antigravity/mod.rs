@@ -152,6 +152,64 @@ mod tests {
         assert_eq!(client.get(format!("{ag_url}/api/admin/antigravity/accounts"))
             .header("x-api-key", "test-admin-key").send().await.unwrap().status(), StatusCode::OK);
         assert_eq!(client.get(format!("{ag_url}/api/admin/antigravity/accounts")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let id = provider.store().upsert(&store::NewAccount {
+            email: "metadata@x",
+            name: None,
+            refresh_token: "test-refresh-token",
+            access_token: "test-access-token",
+            expires_at_ms: i64::MAX,
+            project_id: None,
+            tier: None,
+        }).unwrap();
+        let metadata_url = format!("{ag_url}/api/admin/antigravity/accounts/{id}/metadata");
+        let payload = serde_json::json!({"priority": 3, "remark": " 主力账号 "});
+        assert_eq!(client.put(&metadata_url).json(&payload).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.put(&metadata_url).header("x-api-key", "test-api-key")
+            .json(&payload).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.put(&metadata_url).header("x-api-key", "test-admin-key")
+            .json(&payload).send().await.unwrap().status(), StatusCode::OK);
+        let accounts: serde_json::Value = client.get(format!("{ag_url}/api/admin/antigravity/accounts"))
+            .header("x-api-key", "test-admin-key").send().await.unwrap().json().await.unwrap();
+        assert_eq!(accounts["accounts"][0]["priority"], 3);
+        assert_eq!(accounts["accounts"][0]["remark"], "主力账号");
+        assert!(accounts["accounts"][0].get("refreshToken").is_none());
+        for invalid in [
+            serde_json::json!({"priority": -1}),
+            serde_json::json!({"priority": 1.5}),
+            serde_json::json!({"priority": u64::from(u32::MAX) + 1}),
+            serde_json::json!({"remark": "缺少优先级"}),
+        ] {
+            assert_eq!(client.put(&metadata_url).header("x-api-key", "test-admin-key")
+                .json(&invalid).send().await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let account = provider.store().get(id).unwrap().unwrap();
+        assert_eq!(account.priority, 3);
+        assert_eq!(account.remark.as_deref(), Some("主力账号"));
+        assert_eq!(client.put(format!("{ag_url}/api/admin/antigravity/accounts/{}/metadata", id + 1))
+            .header("x-api-key", "test-admin-key").json(&payload).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(client.put(&metadata_url).header("x-api-key", "test-admin-key")
+            .json(&serde_json::json!({"priority": u32::MAX, "remark": null})).send().await.unwrap().status(), StatusCode::OK);
+        let account = provider.store().get(id).unwrap().unwrap();
+        assert_eq!(account.priority, u32::MAX);
+        assert_eq!(account.remark, None);
+        let name_url = format!("{ag_url}/api/admin/antigravity/accounts/{id}/name");
+        let name_payload = serde_json::json!({"displayName": " 1550 "});
+        assert_eq!(client.put(&name_url).json(&name_payload).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.put(&name_url).header("x-api-key", "test-admin-key")
+            .json(&name_payload).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(provider.store().get(id).unwrap().unwrap().display_name.as_deref(), Some("1550"));
+        assert_eq!(client.put(&name_url).header("x-api-key", "test-admin-key")
+            .json(&serde_json::json!({"displayName": null})).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(provider.store().get(id).unwrap().unwrap().display_name, None);
+        let order_url = format!("{ag_url}/api/admin/antigravity/accounts/order");
+        assert_eq!(client.put(&order_url).json(&serde_json::json!({"accountIds": [id]}))
+            .send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.put(&order_url).header("x-api-key", "test-admin-key")
+            .json(&serde_json::json!({"accountIds": [id]})).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.put(&order_url).header("x-api-key", "test-admin-key")
+            .json(&serde_json::json!({"accountIds": [id, id]})).send().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(client.put(&order_url).header("x-api-key", "test-admin-key")
+            .json(&serde_json::json!({"accountIds": []})).send().await.unwrap().status(), StatusCode::CONFLICT);
         let catalog_url = format!("{ag_url}/api/admin/antigravity/models");
         assert_eq!(client.get(&catalog_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
         assert_eq!(client.put(&catalog_url).json(&serde_json::json!({"enabledModelIds": []}))
@@ -160,7 +218,10 @@ mod tests {
         assert_eq!(catalog_response.status(), StatusCode::OK);
         let catalog: serde_json::Value = catalog_response.json().await.unwrap();
         let catalog_models = catalog["models"].as_array().unwrap();
-        assert_eq!(catalog_models.len(), models["data"].as_array().unwrap().len());
+        let family_count = catalog_models.iter()
+            .map(|entry| self::models::split_reasoning_variant(entry["id"].as_str().unwrap()).0)
+            .collect::<std::collections::HashSet<_>>().len();
+        assert_eq!(family_count, models["data"].as_array().unwrap().len());
         assert!(catalog_models.iter().all(|m| m["enabled"] == true));
         let selected_id = catalog_models[0]["id"].as_str().unwrap();
         let updated = client.put(&catalog_url).header("x-api-key", "test-admin-key")
@@ -171,8 +232,9 @@ mod tests {
         let public: serde_json::Value = client.get(format!("{ag_url}/v1/models")).header("x-api-key", "test-api-key")
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(public["data"].as_array().unwrap().len(), 1);
-        assert_eq!(public["data"][0]["id"], selected_id);
-        assert_eq!(public["data"][0]["display_name"], catalog_models[0]["displayName"]);
+        assert_eq!(public["data"][0]["id"], self::models::split_reasoning_variant(selected_id).0);
+        assert_eq!(public["data"][0]["display_name"],
+            self::models::base_display_name(selected_id, catalog_models[0]["displayName"].as_str().unwrap()));
         assert_eq!(public["data"][0]["context_window"], catalog_models[0]["contextWindow"]);
         let invalid = client.put(&catalog_url).header("x-api-key", "test-admin-key")
             .json(&serde_json::json!({"enabledModelIds": ["not-in-catalog"]})).send().await.unwrap();
@@ -186,7 +248,17 @@ mod tests {
         assert_eq!(cleared.status(), StatusCode::OK);
         let public: serde_json::Value = client.get(format!("{ag_url}/v1/models")).header("x-api-key", "test-api-key")
             .send().await.unwrap().json().await.unwrap();
-        assert!(public["data"].as_array().unwrap().is_empty());
+        assert_eq!(public["data"].as_array().unwrap().len(), 0);
+        let switch_target = self::models::CLAUDE_SONNET_5_5_LOW;
+        let model_switch_url = format!("{ag_url}/api/admin/antigravity/accounts/{id}/models");
+        let disabled_model = serde_json::json!({"model": switch_target, "disabled": true});
+        assert_eq!(client.post(&model_switch_url).json(&disabled_model)
+            .send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.post(&model_switch_url).header("x-api-key", "test-admin-key").json(&disabled_model)
+            .send().await.unwrap().status(), StatusCode::OK);
+        let accounts: serde_json::Value = client.get(format!("{ag_url}/api/admin/antigravity/accounts"))
+            .header("x-api-key", "test-admin-key").send().await.unwrap().json().await.unwrap();
+        assert_eq!(accounts["accounts"][0]["disabledModels"], serde_json::json!([switch_target]));
         for route in ["/ag/v1/models", "/api/admin/credentials"] {
             assert_eq!(client.get(format!("{ag_url}{route}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
         }

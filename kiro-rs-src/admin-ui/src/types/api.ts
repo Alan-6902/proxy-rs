@@ -141,13 +141,27 @@ export interface AgQuotaGroup {
   buckets: AgQuotaBucket[]
 }
 
+/** 账号卡片上可单独开关的模块，与额度条 key 一致 */
+export type AgModule = 'claude' | 'flash' | 'gemini'
+
 export interface AgAccount {
   id: number
   email: string
   name: string | null
+  /** 用户自定义名称；未设置时标题仅显示邮箱 */
+  displayName: string | null
+  /** 拖动后的排列位置，越靠前越先调度 */
+  sortOrder: number
+  /** 兼容旧版字段，不再用于调度 */
+  priority: number
+  remark: string | null
   projectId: string | null
   tier: string | null
   disabled: boolean
+  /** 单独关掉的模块，这些模型的请求不会落到该号 */
+  disabledModules: AgModule[]
+  /** 按完整模型 ID 单独停用；不同思考档位互不影响 */
+  disabledModels: string[]
   expiresAtMs: number | null
   /** groups 为空表示分组额度接口没拉到，按模型额度兜底展示 */
   quota: { models: AgQuotaModel[]; groups?: AgQuotaGroup[] } | null
@@ -159,6 +173,12 @@ export interface AgAccount {
   refreshFailureCount: number
 }
 
+export interface SetAgAccountMetadataRequest {
+  priority: number
+  /** null 或空白备注表示清除 */
+  remark: string | null
+}
+
 export interface AgAccountsResponse {
   accounts: AgAccount[]
   dbPath: string
@@ -167,6 +187,10 @@ export interface AgAccountsResponse {
 
 export interface AgCatalogModel {
   id: string
+  /** 实际路由 ID，已知别名与账号禁用状态按此对齐 */
+  upstreamModelId: string
+  /** 兼容旧版整类开关；不限制模型目录 */
+  module: AgModule | null
   displayName: string
   contextWindow: number
   enabled: boolean
@@ -239,6 +263,12 @@ export interface QoderAccount {
   failureCount: number
   /** 反代累计记录的消耗 credits，跨额度周期累加 */
   consumedTotal: number
+  /** 消耗上限（与额度同单位），null 表示不限 */
+  spendLimit: number | null
+  /** 上次清零以来的消耗 */
+  limitUsed: number
+  /** 已到上限：反代不再调度，清零或调高上限后自动恢复 */
+  limitReached: boolean
 }
 
 export interface QoderAccountsResponse {

@@ -61,7 +61,7 @@ const zh = {
   },
 
   kiroLogs: {
-    description: 'kiro-rs 子进程的输出：启动、刷新 token、查额度、请求报错'
+    description: 'kiro-rs 子进程的输出：启动、刷新 token、查额度、请求报错；另含 Qoder 自动重试汇总'
   },
 
   // 主页

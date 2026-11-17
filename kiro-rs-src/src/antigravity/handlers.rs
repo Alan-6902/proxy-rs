@@ -22,7 +22,7 @@ use super::stream::{SseDecoder, StreamState, aggregate};
 use super::converter;
 use crate::anthropic::stream::SseEvent;
 use crate::anthropic::types::{
-    CountTokensRequest, CountTokensResponse, ErrorResponse, MessagesRequest, Model, ModelsResponse,
+    CountTokensRequest, CountTokensResponse, ErrorResponse, MessagesRequest, Model,
 };
 use crate::common::websearch_relay::WebSearchRelay;
 use crate::token;
@@ -49,6 +49,16 @@ pub struct AgState {
     pub websearch: Option<Arc<WebSearchRelay>>,
 }
 
+
+#[derive(serde::Serialize)]
+struct AgModelResponse {
+    #[serde(flatten)]
+    model: Model,
+    /// Magpie 从厂商模型列表读取的真实档位集合。
+    supported_reasoning_levels: Vec<models::ReasoningEffort>,
+    max_output_tokens: i32,
+}
+
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     let kind = match status {
         StatusCode::BAD_REQUEST => "invalid_request_error",
@@ -65,35 +75,59 @@ impl IntoResponse for AgError {
     }
 }
 
-/// GET /v1/models（独立服务）或 /ag/v1/models（兼容挂载）
-/// 管理与公开接口共用规格；用户明确清空后返回空列表。
+/// GET /v1/models：每款模型只公布一个 ID，能力与已选实际路由档位一致。
 pub async fn get_models(State(state): State<AgState>) -> Response {
-    let entries = match state.provider.available_models() {
+    let entries = match state.provider.published_models() {
         Ok(entries) => entries,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let data = entries.into_iter().map(|entry| {
-        let max_tokens = models::max_output_tokens(&models::map_model(&entry.id));
-        Model {
-            max_tokens,
-            max_completion_tokens: max_tokens,
-            id: entry.id,
-            object: "model".to_string(),
-            created: MODEL_CREATED_AT,
-            owned_by: MODEL_OWNER.to_string(),
-            display_name: entry.display_name,
-            model_type: "chat".to_string(),
-            context_window: entry.context_window,
-            context_length: entry.context_window,
+    let data: Vec<_> = entries.into_iter().map(|entry| {
+        let max_tokens = entry.variants.iter()
+            .map(|variant| models::max_output_tokens(&variant.upstream_model_id))
+            .min().expect("公布的模型至少包含一个实际路由档位");
+        AgModelResponse {
+            supported_reasoning_levels: entry.reasoning_efforts,
+            max_output_tokens: max_tokens,
+            model: Model {
+                max_tokens,
+                max_completion_tokens: max_tokens,
+                id: entry.id,
+                object: "model".to_string(),
+                created: MODEL_CREATED_AT,
+                owned_by: MODEL_OWNER.to_string(),
+                display_name: entry.display_name,
+                model_type: "chat".to_string(),
+                context_window: entry.context_window,
+                context_length: entry.context_window,
+            },
         }
     }).collect();
-    Json(ModelsResponse { object: "list".to_string(), data }).into_response()
+    Json(serde_json::json!({ "object": "list", "data": data })).into_response()
 }
 
 /// POST /v1/messages/count_tokens
 pub async fn count_tokens(Json(payload): Json<CountTokensRequest>) -> impl IntoResponse {
     let total = token::count_all_tokens(payload.model, payload.system, payload.messages, payload.tools);
     Json(CountTokensResponse { input_tokens: (total as i32).max(1) })
+}
+
+/// 在协议校验与转换前换成真实模型，确保规格、推理与签名走同一目标；
+/// 当上游暂未对账号开放 Claude 5.5 Max 时自动落到对应的 High 档位。
+fn resolve_request_model(provider: &AntigravityProvider, req: &mut MessagesRequest) -> anyhow::Result<()> {
+    req.model = provider.resolve_published_model(&req.model,
+        req.output_config.as_ref().map(|config| config.effort.as_str()))?;
+    let effort_max = req
+        .output_config
+        .as_ref()
+        .is_some_and(|c| matches!(c.effort.trim().to_ascii_lowercase().as_str(), "xhigh" | "max"));
+    let candidate = models::map_model_with_effort(
+        &req.model,
+        effort_max.then_some(models::THINKING_LEVEL_EXTRA_HIGH),
+    );
+    if models::fallback_tier_model(&candidate).is_some() {
+        req.model = provider.resolve_upstream_model(&candidate)?;
+    }
+    Ok(())
 }
 
 /// POST /v1/messages
@@ -104,13 +138,17 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
     {
         return response;
     }
-    let req: MessagesRequest = match serde_json::from_value(raw.clone()) {
+    let mut req: MessagesRequest = match serde_json::from_value(raw.clone()) {
         Ok(r) => r,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, format!("请求体无效: {e}")),
     };
+    let requested_model = req.model.clone();
+    if let Err(e) = resolve_request_model(&state.provider, &mut req) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
     tracing::info!(
         "[AG] model: {}, stream: {}, messages: {}, max_tokens: {}",
-        req.model,
+        requested_model,
         req.stream,
         req.messages.len(),
         req.max_tokens
@@ -123,16 +161,17 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
     let first_deadline = started + Duration::from_secs(FIRST_OUTPUT_TIMEOUT_SECS);
     let total_deadline = started + Duration::from_secs(GENERATION_TIMEOUT_SECS);
     // 对客户端回显请求型号；日志同时记录实际送往上游的型号与配置。
-    let st = StreamState::new(req.model.clone());
+    let st = StreamState::new(requested_model.clone());
     tracing::info!(
-        request_id = st.request_id(), requested_model = %req.model,
+        request_id = st.request_id(), requested_model = %requested_model,
         upstream_model = %converted.model,
         generation_config = %converted.envelope["request"]["generationConfig"],
         "Antigravity 生成配置"
     );
-    let shared = Arc::new(converted);
-    let upstream = match timeout_at(first_deadline, state.provider.stream_generate(
-        &shared.envelope, &shared.model, shared.session_key.as_deref(),
+    let stream_response_requested = req.stream;
+    let shared = Arc::new((converted, req, raw));
+    let (upstream, signature_context) = match timeout_at(first_deadline, state.provider.stream_generate(
+        &shared.0.envelope, &shared.0.model, shared.0.session_key.as_deref(), &shared.1, &shared.2,
     )).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
@@ -146,15 +185,22 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
     };
     tracing::info!(request_id = st.request_id(), elapsed_ms = started.elapsed().as_millis() as u64,
         "Antigravity 上游响应头已到达");
+    log_upstream_shape(&upstream, st.request_id());
+    let st = st.with_signature_context(signature_context);
+    let request_id = st.request_id().to_string();
     let provider = state.provider.clone();
     let continuation: Continuation = Box::new(move || {
         let provider = provider.clone();
         let shared = shared.clone();
+        let request_id = request_id.clone();
         async move {
-            let converted = &*shared;
+            let (converted, req, raw) = &*shared;
             let envelope = converter::continuation_envelope(&converted.envelope);
-            match provider.stream_generate(&envelope, &converted.model, converted.session_key.as_deref()).await {
-                Ok(resp) => Some(upstream_body(resp.bytes_stream())),
+            match provider.stream_generate(&envelope, &converted.model, converted.session_key.as_deref(), req, raw).await {
+                Ok((resp, _)) => {
+                    log_upstream_shape(&resp, &request_id);
+                    Some(upstream_body(resp.bytes_stream()))
+                },
                 Err(e) => {
                     tracing::warn!("Antigravity 续跑请求失败: {}", e.message);
                     None
@@ -169,11 +215,24 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
         grace: Duration::from_secs(UPSTREAM_IDLE_GRACE_SECS),
     };
     let events = generation_events(upstream_body(upstream.bytes_stream()), st, limits, Some(continuation));
-    if req.stream {
+    if stream_response_requested {
         stream_response(events)
     } else {
         non_stream_response(events).await
     }
+}
+
+fn log_upstream_shape(response: &reqwest::Response, request_id: &str) {
+    let content_type = match response.headers().get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok()).and_then(|v| v.split(';').next()).map(str::trim) {
+        Some("text/event-stream") => "text/event-stream",
+        Some("application/json") => "application/json",
+        Some("text/html") => "text/html",
+        None => "missing",
+        _ => "other",
+    };
+    tracing::info!(request_id, status = response.status().as_u16(), content_type,
+        content_length = ?response.content_length(), "Antigravity 上游响应格式");
 }
 
 fn sse_bytes(events: Vec<SseEvent>) -> stream::Iter<std::vec::IntoIter<Result<Bytes, Infallible>>> {
@@ -215,6 +274,16 @@ struct Generation {
     grace_used: bool,
     continuation: Option<Continuation>,
     continuations_used: usize,
+    completed: bool,
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.decoder.log_shape(self.st.request_id(), self.continuations_used);
+            self.st.log_outcome(Some("下游停止消费，生成已取消"));
+        }
+    }
 }
 
 /// 两种响应模式共用解码、截止时间与错误判断；终止时立即释放上游流。
@@ -239,6 +308,7 @@ fn generation_events(
         grace_used: false,
         continuation,
         continuations_used: 0,
+        completed: false,
     };
     stream::unfold(Some(g), move |state| async move {
         let mut g = state?;
@@ -285,6 +355,9 @@ fn generation_events(
             }
             _ = g.ping.tick() => Ok(vec![SseEvent::new("ping", serde_json::json!({ "type": "ping" }))]),
         };
+        if ended || result.is_err() {
+            g.decoder.log_shape(g.st.request_id(), g.continuations_used);
+        }
         let mut finished = false;
         if ended
             && let Ok(events) = result.as_mut() {
@@ -305,6 +378,7 @@ fn generation_events(
                 "Antigravity 首次有效内容");
         }
         if finished || result.is_err() {
+            g.completed = true;
             g.st.log_outcome(result.as_ref().err().copied());
             Some((result, None))
         } else {
@@ -592,12 +666,99 @@ mod tests {
     async fn max_tokens_and_normal_answers_do_not_continue() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const THINK_MAX: &[u8] = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hmm\",\"thought\":true}]},\"finishReason\":\"MAX_TOKENS\"}]}\n";
-        for (data, ok) in [(THINK_MAX, false), (ANSWER, true)] {
+        const BLOCKED: &[u8] = b"data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n";
+        // THINKING 没有 finishReason：截断后不能再次发起上游请求。
+        for (data, ok) in [(THINK_MAX, false), (THINKING, false), (BLOCKED, false), (ANSWER, true)] {
             let calls = Arc::new(AtomicUsize::new(0));
             let status = non_stream_response(with_continuation(data, Some(ANSWER), calls.clone())).await.status();
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert_eq!(status.is_success(), ok);
         }
+    }
+
+    #[tokio::test]
+    async fn published_and_synthetic_models_resolve_before_conversion_and_preserve_requested_model() {
+        let directory = std::env::temp_dir().join(format!("ag-resolve-handler-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let store = Arc::new(super::super::store::AgStore::open_or_create(&directory.join("test.sqlite3")).unwrap());
+        let provider = Arc::new(AntigravityProvider::new(
+            store.clone(), None, crate::model::config::TlsBackend::Rustls,
+            super::super::client::OAuthClient::for_tests(),
+        ).unwrap());
+        let ordinary = json!({"model": models::CLAUDE_OPUS_5_5_HIGH, "max_tokens": 10, "messages": []});
+        let mut req: MessagesRequest = serde_json::from_value(ordinary).unwrap();
+        resolve_request_model(&provider, &mut req).unwrap();
+        assert_eq!(req.model, models::CLAUDE_OPUS_5_5_HIGH);
+        let opus_max = json!({"model": models::CLAUDE_OPUS_5_5_MAX, "max_tokens": 1024, "output_config": {"effort": "max"}, "messages": []});
+        let mut max_req: MessagesRequest = serde_json::from_value(opus_max.clone()).unwrap();
+        let requested_model = max_req.model.clone();
+        resolve_request_model(&provider, &mut max_req).unwrap();
+        assert_eq!(max_req.model, models::CLAUDE_OPUS_5_5_HIGH);
+        assert!(converter::validate_thinking(&max_req, &opus_max).is_ok());
+        assert_eq!(converter::convert(&max_req, &opus_max).model, models::CLAUDE_OPUS_5_5_HIGH);
+        let response = non_stream_response(generation_events(
+            upstream_body(stream::iter(vec![Ok::<_, ()>(Bytes::from_static(ANSWER))])),
+            StreamState::new(requested_model),
+            limits(Duration::from_secs(5), Duration::from_secs(10), IDLE, Duration::ZERO), None,
+        )).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["model"], models::CLAUDE_OPUS_5_5_MAX);
+        drop(provider);
+        drop(store);
+        std::fs::rename(&directory, std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash").join(directory.file_name().unwrap())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_list_efforts_match_hydrogen_routes() {
+        let directory = std::env::temp_dir().join(format!("ag-model-efforts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let store = Arc::new(super::super::store::AgStore::open_or_create(&directory.join("test.sqlite3")).unwrap());
+        let id = store.upsert(&super::super::store::NewAccount {
+            email: "model-efforts@test.invalid", name: None, refresh_token: "test-refresh",
+            access_token: "test-access", expires_at_ms: i64::MAX, project_id: Some("test-project"), tier: None,
+        }).unwrap();
+        store.update_quota(id, &json!({"models": [
+            {"id": "gemini-4-hydrogen-low", "displayName": "Gemini 4 Hydrogen (Low)", "maxTokens": 1_000_000},
+            {"id": "gemini-4-hydrogen-medium", "displayName": "Gemini 4 Hydrogen (Medium)", "maxTokens": 1_000_000},
+            {"id": "gemini-4-hydrogen-high", "displayName": "Gemini 4 Hydrogen (High)", "maxTokens": 1_000_000},
+            {"id": "gemini-4-hydrogen-xhigh", "displayName": "Gemini 4 Hydrogen (XHigh)", "maxTokens": 1_000_000}
+        ]})).unwrap();
+        let provider = Arc::new(AntigravityProvider::new(store.clone(), None,
+            crate::model::config::TlsBackend::Rustls, super::super::client::OAuthClient::for_tests()).unwrap());
+        let selected = vec!["gemini-4-hydrogen-low".into(), "gemini-4-hydrogen-high".into(), "gemini-4-hydrogen-xhigh".into()];
+        provider.save_model_selection(&selected).unwrap();
+        let response = get_models(State(AgState { api_key: "test".into(), provider: provider.clone(), websearch: None })).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let entries = body["data"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let hydrogen = entries.iter().find(|entry| entry["id"] == "gemini-4-hydrogen").unwrap();
+        assert_eq!(hydrogen["display_name"], "Gemini 4 Hydrogen");
+        assert_eq!(hydrogen["supported_reasoning_levels"], json!(["low", "high", "xhigh"]));
+        assert!(hydrogen["max_output_tokens"].as_i64().unwrap() > 0);
+        for (effort, target, level) in [
+            ("low", "gemini-4-hydrogen-low", models::THINKING_LEVEL_LOW),
+            ("high", "gemini-4-hydrogen-high", models::THINKING_LEVEL_HIGH),
+            ("xhigh", "gemini-4-hydrogen-xhigh", models::THINKING_LEVEL_EXTRA_HIGH),
+            ("max", "gemini-4-hydrogen-xhigh", models::THINKING_LEVEL_EXTRA_HIGH),
+            ("medium", "gemini-4-hydrogen-high", models::THINKING_LEVEL_HIGH),
+        ] {
+            let raw = json!({"model": "gemini-4-hydrogen", "max_tokens": 8192,
+                "thinking": {"type": "adaptive"}, "output_config": {"effort": effort},
+                "messages": [{"role": "user", "content": "go"}]});
+            let mut req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            resolve_request_model(&provider, &mut req).unwrap();
+            assert!(converter::validate_thinking(&req, &raw).is_ok());
+            let converted = converter::convert(&req, &raw);
+            assert_eq!(converted.model, target);
+            assert_eq!(converted.envelope["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], level);
+        }
+        drop(provider);
+        drop(store);
+        std::fs::rename(&directory, std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".Trash").join(directory.file_name().unwrap())).unwrap();
     }
 
     #[tokio::test]

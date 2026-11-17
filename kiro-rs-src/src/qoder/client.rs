@@ -105,14 +105,24 @@ fn secs_field(v: &Value) -> Option<u64> {
 fn error_fields(body: &str) -> ErrorFields {
     let parsed = error_json(body);
     let inner = parsed.get("error").filter(|v| v.is_object()).unwrap_or(&parsed);
-    let text = |keys: &[&str]| keys.iter().find_map(|k| non_empty(&inner[*k])).unwrap_or_default();
-    let sub_code = text(&["subCode", "sub_code"]);
+    let text = |v: &Value, keys: &[&str]| keys.iter().find_map(|k| non_empty(&v[*k])).unwrap_or_default();
+    let message = text(inner, &["message", "errorMessage"]);
+    // 10605 排队体常把真实详情（retryAfterSeconds / isQueued / modelKey）塞进 message 的 JSON 字符串里
+    let msg_obj = serde_json::from_str::<Value>(&message).ok().filter(Value::is_object).unwrap_or(Value::Null);
+    let sub_code = {
+        let s = text(inner, &["subCode", "sub_code"]);
+        if s.is_empty() { text(&msg_obj, &["subCode", "sub_code"]) } else { s }
+    };
+    let is_queued = |v: &Value| v["isQueued"] == true || v["isQueued"].as_str() == Some("true");
     ErrorFields {
-        code: text(&["code", "errorCode"]),
-        message: text(&["message", "errorMessage"]),
-        error_type: text(&["type"]),
-        queued: inner["isQueued"] == true || inner["isQueued"].as_str() == Some("true") || sub_code == QUEUE_SUB_CODE,
-        retry_after_secs: secs_field(&inner["retryAfterSeconds"]),
+        code: {
+            let c = text(inner, &["code", "errorCode"]);
+            if c.is_empty() { text(&msg_obj, &["code", "errorCode"]) } else { c }
+        },
+        message,
+        error_type: text(inner, &["type"]),
+        queued: is_queued(inner) || is_queued(&msg_obj) || sub_code == QUEUE_SUB_CODE,
+        retry_after_secs: secs_field(&inner["retryAfterSeconds"]).or_else(|| secs_field(&msg_obj["retryAfterSeconds"])),
     }
 }
 
@@ -172,8 +182,12 @@ pub fn classify(status: u16, body: &str) -> UpstreamError {
     if QUOTA_CODES.contains(&code.as_str()) {
         return error(FailureKind::Quota, None);
     }
-    // 上游把模型供应商自身的故障包装成 400：不是请求的问题，按不可用换网关 / 换号
-    if status == 400 && lower.contains(UPSTREAM_VENDOR_ERROR_TEXT) {
+    // 上游供应商故障：400 保留原识别规则；413 只匹配已实测的笼统故障文案，
+    // 明确的请求过大、参数错误或业务拒绝仍不可重试。
+    let upstream_response_413 = status == 413
+        && (error_type.is_empty() || error_type == "api_error")
+        && text.eq_ignore_ascii_case(UPSTREAM_VENDOR_ERROR_TEXT);
+    if (status == 400 && lower.contains(UPSTREAM_VENDOR_ERROR_TEXT)) || upstream_response_413 {
         return error(FailureKind::Unavailable, None);
     }
     let quota = lower.contains("pricingurl") || lower.contains("insufficient_quota") || lower.contains("quota");
@@ -389,6 +403,10 @@ mod tests {
     fn queue_signals_are_recognized_in_every_shape() {
         let http = classify(403, r#"{"code":"10605","isQueued":true,"retryAfterSeconds":30}"#);
         assert_eq!((http.kind, http.retry_after_secs), (FailureKind::Queued, Some(30)));
+        // 真实上游形态：外层是 code=10605 + subCode=RESOURCE_LIMIT，retryAfterSeconds 嵌在 message 的 JSON 字符串里
+        let nested = classify(403, r#"{"code":"10605","message":"{\"isQueued\":false,\"modelKey\":\"ultimate\",\"queueCount\":0,\"queueType\":\"p0\",\"retryAfterSeconds\":2,\"serviceAvailable\":true,\"waitTime\":0}","subCode":"RESOURCE_LIMIT"}"#);
+        assert_eq!((nested.kind, nested.retry_after_secs), (FailureKind::Queued, Some(2)));
+        assert!(nested.message.contains("2s 后重试"));
         // 信封层：没有 code，只有 isQueued / subCode；秒数是字符串
         let envelope = classify(403, r#"{"isQueued":true,"retryAfterSeconds":"7","subCode":"RESOURCE_LIMIT"}"#);
         assert_eq!((envelope.kind, envelope.retry_after_secs), (FailureKind::Queued, Some(7)));
@@ -414,6 +432,34 @@ mod tests {
         assert_eq!(classify(400, r#"{"code":"InternalError","message":"Error in upstream response"}"#).kind,
             FailureKind::Unavailable);
         assert_eq!(classify(400, r#"{"message":"invalid parameter"}"#).kind, FailureKind::InvalidRequest);
+    }
+
+    #[test]
+    fn upstream_response_413_is_retryable_but_real_size_errors_are_not() {
+        for body in [
+            "Error in upstream response",
+            "  ERROR IN UPSTREAM RESPONSE\n",
+            r#"{"message":"Error in upstream response"}"#,
+            r#"{"error":{"message":"Error in upstream response","type":"api_error"}}"#,
+        ] {
+            let error = classify(413, body);
+            assert_eq!((error.kind, error.status), (FailureKind::Unavailable, 413), "{body}");
+            assert!(error.message.eq_ignore_ascii_case(UPSTREAM_VENDOR_ERROR_TEXT));
+        }
+        for body in [
+            "Payload Too Large",
+            "Request entity too large",
+            "",
+            "Error in upstream response: input token limit exceeded",
+            r#"{"error":{"type":"request_too_large","message":"Error in upstream response"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"Error in upstream response"}}"#,
+            r#"{"error":{"code":406,"type":"intention_rejected","message":"Error in upstream response"}}"#,
+        ] {
+            assert_eq!(classify(413, body).kind, FailureKind::InvalidRequest, "{body}");
+        }
+        for status in [401, 403, 404, 422, 429] {
+            assert_ne!(classify(status, "Error in upstream response").kind, FailureKind::Unavailable, "{status}");
+        }
     }
 
 #[test]

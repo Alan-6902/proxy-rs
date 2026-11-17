@@ -12,6 +12,8 @@ import type {
   ModelCatalogResponse,
   AgAccount,
   AgAccountsResponse,
+  SetAgAccountMetadataRequest,
+  AgModule,
   AgModelCatalogResponse,
   AgModelScanResponse,
   AgOAuthStart,
@@ -207,8 +209,34 @@ export async function refreshAgAccount(id: number): Promise<AgAccount> {
   return data
 }
 
+export async function setAgAccountDisplayName(id: number, displayName: string | null): Promise<SuccessResponse> {
+  const { data } = await api.put<SuccessResponse>(`/antigravity/accounts/${id}/name`, { displayName })
+  return data
+}
+
+export async function setAgAccountOrder(accountIds: number[]): Promise<AgAccountsResponse> {
+  const { data } = await api.put<AgAccountsResponse>('/antigravity/accounts/order', { accountIds })
+  return data
+}
+
+export async function setAgAccountMetadata(id: number, metadata: SetAgAccountMetadataRequest): Promise<SuccessResponse> {
+  const { data } = await api.put<SuccessResponse>(`/antigravity/accounts/${id}/metadata`, metadata)
+  return data
+}
+
 export async function setAgAccountDisabled(id: number, disabled: boolean): Promise<SuccessResponse> {
   const { data } = await api.post<SuccessResponse>(`/antigravity/accounts/${id}/disabled`, { disabled })
+  return data
+}
+
+export async function setAgAccountModuleDisabled(id: number, module: AgModule, disabled: boolean): Promise<SuccessResponse> {
+  const { data } = await api.post<SuccessResponse>(`/antigravity/accounts/${id}/modules`, { module, disabled })
+  return data
+}
+
+export async function setAgAccountModelDisabled(id: number, modelOrModels: string | string[], disabled: boolean): Promise<SuccessResponse> {
+  const payload = Array.isArray(modelOrModels) ? { models: modelOrModels, disabled } : { model: modelOrModels, disabled }
+  const { data } = await api.post<SuccessResponse>(`/antigravity/accounts/${id}/models`, payload)
   return data
 }
 
@@ -242,6 +270,16 @@ export async function refreshQoderAccount(id: number): Promise<QoderAccount> {
 
 export async function setQoderAccountDisabled(id: number, disabled: boolean): Promise<SuccessResponse> {
   const { data } = await api.post<SuccessResponse>(`/qoder/accounts/${id}/disabled`, { disabled })
+  return data
+}
+
+export async function setQoderAccountLimit(id: number, limit: number | null): Promise<QoderAccount> {
+  const { data } = await api.put<QoderAccount>(`/qoder/accounts/${id}/limit`, { limit })
+  return data
+}
+
+export async function resetQoderAccountLimit(id: number): Promise<QoderAccount> {
+  const { data } = await api.post<QoderAccount>(`/qoder/accounts/${id}/limit/reset`)
   return data
 }
 

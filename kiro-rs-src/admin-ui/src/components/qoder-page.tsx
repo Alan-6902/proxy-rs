@@ -27,7 +27,7 @@ export function QoderPage({ onLogout }: { onLogout: () => void }) {
   const [refreshingAll, setRefreshingAll] = useState(false)
 
   const accounts = data?.accounts ?? []
-  const available = accounts.filter((a) => !a.disabled).length
+  const available = accounts.filter((a) => !a.disabled && !a.limitReached).length
   // 禁用的账号也算：消耗是历史，不随状态消失
   const consumedTotal = accounts.reduce((sum, a) => sum + a.consumedTotal, 0)
   const consumedUnit = quotaUnit(accounts.find((a) => a.quota)?.quota)

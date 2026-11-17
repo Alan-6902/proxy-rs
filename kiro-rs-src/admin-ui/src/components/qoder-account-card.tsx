@@ -1,13 +1,20 @@
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { RefreshCw, Trash2 } from 'lucide-react'
+import { RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
+import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { formatLastUsed } from '@/components/credential-card'
-import { useDeleteQoderAccount, useRefreshQoderAccount, useSetQoderAccountDisabled } from '@/hooks/use-credentials'
+import {
+  useDeleteQoderAccount,
+  useRefreshQoderAccount,
+  useResetQoderAccountLimit,
+  useSetQoderAccountDisabled,
+  useSetQoderAccountLimit,
+} from '@/hooks/use-credentials'
 import { cn, extractErrorMessage } from '@/lib/utils'
 import type { QoderAccount, QoderQuota, QoderQuotaPart } from '@/types/api'
 
@@ -63,6 +70,57 @@ function QuotaRow({ label, part }: { label: string; part: QoderQuotaPart | undef
   )
 }
 
+/** 消耗限额：填上限（留空不限），用量到了反代就不再调度这个账号；清零后从 0 重新计 */
+function SpendLimitRow({ account }: { account: QoderAccount }) {
+  const setLimit = useSetQoderAccountLimit()
+  const reset = useResetQoderAccountLimit()
+  const saved = account.spendLimit === null ? '' : String(account.spendLimit)
+  const [draft, setDraft] = useState(saved)
+  const unit = quotaUnit(account.quota)
+
+  const commit = () => {
+    const text = draft.trim()
+    if (text === saved) return
+    const limit = text === '' ? null : Number(text)
+    if (limit !== null && (!Number.isFinite(limit) || limit < 0)) {
+      toast.error('上限必须是不小于 0 的数字')
+      setDraft(saved)
+      return
+    }
+    setLimit.mutate({ id: account.id, limit }, {
+      onSuccess: () => toast.success(limit === null ? '已取消限额' : `上限已设为 ${formatCredits(limit)} ${unit}`),
+      onError: (e) => { setDraft(saved); toast.error(`设置失败：${extractErrorMessage(e)}`) },
+    })
+  }
+
+  return (
+    <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+      <span className="shrink-0 font-semibold">消耗限额</span>
+      <span className="tabular-nums">{formatCredits(account.limitUsed)} /</span>
+      <Input
+        value={draft}
+        inputMode="decimal"
+        placeholder="不限"
+        aria-label="消耗上限"
+        disabled={setLimit.isPending}
+        className="h-7 w-24 px-2 text-xs tabular-nums"
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
+      />
+      <span className="shrink-0">{unit}</span>
+      <Button size="sm" variant="ghost" className="ml-auto h-7 px-2 text-xs" disabled={reset.isPending}
+        title="把限额用量清零，累计消耗不变"
+        onClick={() => reset.mutate(account.id, {
+          onSuccess: () => toast.success('限额用量已清零'),
+          onError: (e) => toast.error(`清零失败：${extractErrorMessage(e)}`),
+        })}>
+        <RotateCcw className="mr-1 h-3.5 w-3.5" />清零
+      </Button>
+    </div>
+  )
+}
+
 export function QoderAccountCard({ account }: { account: QoderAccount }) {
   const refresh = useRefreshQoderAccount()
   const setDisabled = useSetQoderAccountDisabled()
@@ -72,7 +130,7 @@ export function QoderAccountCard({ account }: { account: QoderAccount }) {
   const exceeded = account.quota?.isQuotaExceeded === true
 
   return (
-    <Card className={cn('credential-card space-y-3 p-4', account.disabled && 'opacity-60')}>
+    <Card className={cn('credential-card space-y-3 p-4', (account.disabled || account.limitReached) && 'opacity-60')}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold" title={title}>{title}</div>
@@ -83,6 +141,7 @@ export function QoderAccountCard({ account }: { account: QoderAccount }) {
             {account.userType && <Badge variant="secondary" className="text-[11px]">{account.userType}</Badge>}
             {account.orgName && <Badge variant="outline" className="text-[11px]">{account.orgName}</Badge>}
             {exceeded && <Badge variant="destructive" className="text-[11px]">额度已用尽</Badge>}
+            {account.limitReached && <Badge variant="destructive" className="text-[11px]">已到消耗限额</Badge>}
           </div>
         </div>
         <Switch
@@ -101,6 +160,8 @@ export function QoderAccountCard({ account }: { account: QoderAccount }) {
         <QuotaRow label="组织资源包" part={account.quota?.orgResourcePackage} />
         {!account.quota && <p className="text-xs text-muted-foreground">还没有额度数据，点「刷新」拉取</p>}
       </div>
+
+      <SpendLimitRow key={account.spendLimit ?? 'none'} account={account} />
 
       {account.lastError && (
         <p className="break-words rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive" role="alert">{account.lastError}</p>

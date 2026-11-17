@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::client::FailureKind;
-use super::consts::ENVELOPE_REOPEN_MAX;
+use super::consts::RETRY_LOG_TAG;
 use super::converter::{ModelMeta, anthropic_to_openai, build_qoder_body, requested_model};
-use super::provider::{QoderError, QoderProvider, QueueBudget};
+use super::provider::{QoderError, QoderProvider, RetryBudget};
 use super::stream::{
     AnthropicWriter, Collected, Delta, EMPTY_RESPONSE_ERROR, Frame, LineDecoder, OpenAiWriter,
     anthropic_error_event, openai_error_chunk,
@@ -266,27 +266,42 @@ fn push_frames(pending: &mut std::collections::VecDeque<Item>, idle: &mut Option
     }
 }
 
-/// 打开上游并等到第一个有效内容：在这之前出错还能整体返回 HTTP 错误，而不是 200 里的错误事件。
-///
-/// 首包之前的失败按分类处理：信封层排队按上游建议等完再重开（与 HTTP 层共用一份预算）；
-/// 瞬时错误（418 / 5xx / 供应商故障）最多重开 `ENVELOPE_REOPEN_MAX` 次，重开照常选号，可能换到别的账号；
-/// 其余（额度、凭证、请求本身有问题、空响应）直接回错。整个打开过程不超过 `OPEN_TIMEOUT_SECS`；
-/// 上游响应后的首包超时由 [`upstream_items`] 以 504 给出。
+/// 打开上游并等到第一个有效内容；本次请求自动重试过时，收尾写一条 `[自动重试]` 汇总日志
 async fn open_and_peek(state: &QoderState, chat: &Value, raw: &Value)
     -> Result<(futures::stream::BoxStream<'static, Item>, Vec<Item>, Settle, ModelMeta), QoderError> {
-    let model = state.provider.resolve_model(&requested_model(chat)).await?;
     let conversation = conversation_id(raw);
-    let task = state.provider.task_for(&conversation, chat);
+    let budget = RetryBudget::new();
+    let result = open_and_peek_inner(state, chat, &conversation, &budget).await;
+    if budget.retries() > 0 {
+        let head = format!("[{RETRY_LOG_TAG}] Qoder 模型 {} 会话 {}：重试 {} 次，耗时 {}s",
+            requested_model(chat), conversation.get(..8).unwrap_or(&conversation), budget.retries(), budget.elapsed_secs());
+        match &result {
+            Ok(_) => tracing::info!("{head}，结果：成功"),
+            Err(e) => tracing::warn!("{head}，结果：失败 HTTP {}（{}）", e.status, e.message),
+        }
+    }
+    result
+}
+
+/// 打开上游并等到第一个有效内容：在这之前出错还能整体返回 HTTP 错误，而不是 200 里的错误事件。
+///
+/// 首包之前的失败按分类处理，可恢复的由反代自己重试（与 HTTP 层共用一份 [`RetryBudget`]）：
+/// 信封层排队按上游建议等完再重开；瞬时错误（418 / 5xx / 供应商故障 / 限流）重开，重开照常选号，
+/// 可能换到别的账号。其余确定的错误（额度、凭证、请求被拒、空响应）直接回错。整个打开过程不超过 `OPEN_TIMEOUT_SECS`；
+/// 上游响应后的首包超时由 [`upstream_items`] 以 504 给出。
+async fn open_and_peek_inner(state: &QoderState, chat: &Value, conversation: &str, budget: &RetryBudget)
+    -> Result<(futures::stream::BoxStream<'static, Item>, Vec<Item>, Settle, ModelMeta), QoderError> {
+    let model = state.provider.resolve_model(&requested_model(chat)).await?;
+    let task = state.provider.task_for(conversation, chat);
     let task_id = task.id.clone();
     let open_deadline = Instant::now() + Duration::from_secs(OPEN_TIMEOUT_SECS);
-    let budget = QueueBudget::new();
-    let mut reopens = 0usize;
+    let mut reopened = false;
     loop {
         let opened = {
             let model_for_body = model.clone();
             let open = state.provider.open_chat(model.clone(), |_account| {
-                build_qoder_body(chat, &model_for_body, &conversation, &task)
-            }, &budget);
+                build_qoder_body(chat, &model_for_body, conversation, &task)
+            }, budget);
             tokio::time::timeout_at(open_deadline, open).await
                 .map_err(|_| QoderError::new(504, OPEN_TIMEOUT_ERROR))??
         };
@@ -311,11 +326,15 @@ async fn open_and_peek(state: &QoderState, chat: &Value, raw: &Value)
         };
         settle.finish(Some(&error));
         match error.kind {
-            // 信封层排队：等完重开，不占重开次数（预算用尽时 wait 直接给出 503）
+            // 信封层排队：等完重开
             Some(FailureKind::Queued) => budget.wait(&error).await?,
-            Some(FailureKind::Unavailable) if reopens < ENVELOPE_REOPEN_MAX => {
-                reopens += 1;
-                tracing::warn!("[Qoder] 账号 #{} 首包前上游瞬时错误，重开第 {reopens} 次：{}", opened.account_id, error.message);
+            // 瞬时错误立即重开（照常选号，可能换号换网关）；同一错误连撞时退避，预算用尽交还调用方
+            Some(FailureKind::Unavailable | FailureKind::RateLimit) => {
+                tracing::warn!("[Qoder] 账号 #{} 首包前上游让重试：{}", opened.account_id, error.message);
+                if reopened {
+                    budget.wait(&error).await?;
+                }
+                reopened = true;
             }
             _ => return Err(error),
         }
@@ -520,6 +539,19 @@ mod tests {
             assert_eq!(response.headers()[header::RETRY_AFTER], "30");
         }
         assert!(anthropic_error(&QoderError::new(502, "x")).headers().get(header::RETRY_AFTER).is_none());
+    }
+
+    #[tokio::test]
+    async fn upstream_response_413_reaches_router_as_502_api_error() {
+        let error = QoderError::from(super::super::client::classify(413, "Error in upstream response"));
+        let response = anthropic_error(&error);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "api_error");
+        assert!(body["error"]["message"].as_str().unwrap().contains("上游 413"));
+        let payload_error = QoderError::from(super::super::client::classify(413, "Payload Too Large"));
+        assert_eq!(anthropic_error(&payload_error).status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

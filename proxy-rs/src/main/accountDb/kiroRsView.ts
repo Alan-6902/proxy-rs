@@ -16,6 +16,14 @@ import { QODER_ADMIN_PARTITION } from '../../shared/qoder'
 /** 日志存储里 kiro-rs 的分类名；日志页按它过滤 */
 export const KIRO_RS_LOG_CATEGORY = 'kiro-rs'
 
+/**
+ * 其它反代子进程里带这些 Tag 的行也记到 kiro-rs 分类，出现在「反代日志」页并可按 Tag 筛选。
+ * 与 kiro-rs-src/src/qoder/consts.rs 的 RETRY_LOG_TAG 一致，改名两边一起改。
+ */
+export const PROXY_LOG_SHARED_TAGS: readonly string[] = ['自动重试']
+/** 消息开头的 `[Tag]`，与日志页的 Tag 筛选同一口径 */
+const MESSAGE_TAG_PATTERN = /^\[([^\]\s]+)\]/
+
 /** Admin 页面自己存登录状态用的 localStorage 键（kiro-rs-src/admin-ui/src/lib/storage.ts） */
 const ADMIN_UI_API_KEY_STORAGE_KEY = 'adminApiKey'
 
@@ -70,7 +78,9 @@ export function logKiroRsLine(
 ): void {
   const { level, message } = parseKiroRsLine(line, stream)
   if (!message) return
-  const text = `[${category}] ${message}`
+  const tag = MESSAGE_TAG_PATTERN.exec(message)?.[1]
+  const target = tag && PROXY_LOG_SHARED_TAGS.includes(tag) ? KIRO_RS_LOG_CATEGORY : category
+  const text = `[${target}] ${message}`
   if (level === 'ERROR') console.error(text)
   else if (level === 'WARN') console.warn(text)
   else console.log(text)

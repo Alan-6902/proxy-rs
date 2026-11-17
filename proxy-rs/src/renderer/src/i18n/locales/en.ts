@@ -62,7 +62,7 @@ const en = {
 
   kiroLogs: {
     description:
-      'Output of the kiro-rs child process: startup, token refresh, quota checks, request errors'
+      'Output of the kiro-rs child process: startup, token refresh, quota checks, request errors; plus Qoder auto-retry summaries'
   },
 
   // Home Page

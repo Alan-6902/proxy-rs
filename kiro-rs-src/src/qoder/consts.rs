@@ -62,10 +62,14 @@ pub const UNAVAILABLE_COOLDOWN_SECS: u64 = 30;
 pub const DEFAULT_QUEUE_RETRY_SECS: u64 = 30;
 pub const QUEUE_WAIT_MIN_SECS: u64 = 1;
 pub const QUEUE_WAIT_MAX_SECS: u64 = 30;
-/// 单次请求在队列里最多等这么久，超过就把排队状态交还客户端（官方插件 4 分钟）
-pub const QUEUE_WAIT_BUDGET_SECS: u64 = 240;
-/// 信封层瞬时错误（418 / 5xx）在吐出首包前最多重开几次上游（qoder2api-hub 同口径）
-pub const ENVELOPE_REOPEN_MAX: usize = 2;
+/// 首包前上游让重试的错误（排队、418 / 5xx / 网络、限流）由反代自己重试，
+/// 一次请求累计最多等这么久；超出才把最后一个错误交还调用方，由它降级到别的服务
+pub const RETRY_BUDGET_SECS: u64 = 120;
+/// 瞬时故障没给建议等待时的退避：1s 起翻倍，封顶这么多秒
+pub const TRANSIENT_BACKOFF_MAX_SECS: u64 = 16;
+/// 自动重试汇总日志的 Tag；proxy-rs 按它把这类日志并进「反代日志」页
+/// （proxy-rs/src/main/accountDb/kiroRsView.ts 的 PROXY_LOG_SHARED_TAGS），改名两边一起改
+pub const RETRY_LOG_TAG: &str = "自动重试";
 
 /// 请求体默认值（与参考客户端一致）
 pub const DEFAULT_MAX_TOKENS: i64 = 32000;

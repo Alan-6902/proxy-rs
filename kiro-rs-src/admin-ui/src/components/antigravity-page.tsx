@@ -5,7 +5,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
 import { AntigravityAccountCard } from '@/components/antigravity-account-card'
 import { AntigravityModelDialog } from '@/components/antigravity-model-dialog'
-import { useAgAccounts } from '@/hooks/use-credentials'
+import { AG_MODEL_CATALOG_KEY, useAgAccounts, useAgModelCatalog, useSetAgAccountOrder } from '@/hooks/use-credentials'
 import { getAgOAuthStatus, refreshAgAccount, startAgOAuth } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
 
@@ -16,33 +16,40 @@ interface AntigravityPageProps {
 /** 登录进度轮询间隔 */
 const OAUTH_POLL_MS = 1500
 
-/** 账号卡片拖动后的顺序（账号 id 列表）存在 localStorage 的键 */
-const CARD_ORDER_STORAGE_KEY = 'ag-account-card-order'
+/** 旧版只保存在浏览器里的拖动顺序；新版首次打开时迁移到后端 */
+const LEGACY_CARD_ORDER_STORAGE_KEY = 'ag-account-card-order'
 
-const loadCardOrder = (): number[] => {
+const legacyAccountOrder = (accounts: { id: number }[]): number[] | null => {
   try {
-    const parsed: unknown = JSON.parse(localStorage.getItem(CARD_ORDER_STORAGE_KEY) ?? '[]')
-    return Array.isArray(parsed) ? parsed.filter((v): v is number => typeof v === 'number') : []
+    const parsed: unknown = JSON.parse(localStorage.getItem(LEGACY_CARD_ORDER_STORAGE_KEY) ?? 'null')
+    if (!Array.isArray(parsed)) return null
+    const available = new Set(accounts.map((account) => account.id))
+    const seen = new Set<number>()
+    const ordered = parsed.filter((id): id is number => typeof id === 'number' && available.has(id) && !seen.has(id) && seen.add(id) === seen)
+    if (ordered.length === 0) return null
+    return [...ordered, ...accounts.map((account) => account.id).filter((id) => !seen.has(id))]
   } catch {
-    return []
+    return null
   }
 }
 
-const saveCardOrder = (ids: number[]) => {
+const clearLegacyAccountOrder = () => {
   try {
-    localStorage.setItem(CARD_ORDER_STORAGE_KEY, JSON.stringify(ids))
+    localStorage.removeItem(LEGACY_CARD_ORDER_STORAGE_KEY)
   } catch {
-    // 存储不可用时只在本次会话内生效
+    // 存储不可用时不影响已保存到后端的顺序
   }
 }
 
 /**
- * Antigravity 独立反代：Google 登录添加账号，独立端口的 /v1 在账号间轮询。
+ * Antigravity 独立反代：Google 登录添加账号，独立端口的 /v1 按拖动顺序选择账号。
  * 登录在系统浏览器里完成，回调由 antigravity-rs 在本机回环地址接收。
  */
 export function AntigravityPage({ onLogout }: AntigravityPageProps) {
   const queryClient = useQueryClient()
   const { data, isLoading, error, refetch, isFetching } = useAgAccounts(true)
+  const { data: catalogData } = useAgModelCatalog(true)
+  const enabledModels = catalogData?.models.filter((m) => m.enabled) ?? []
   const [loggingIn, setLoggingIn] = useState(false)
   const [modelDialogOpen, setModelDialogOpen] = useState(false)
   const [authUrl, setAuthUrl] = useState<string | null>(null)
@@ -104,23 +111,62 @@ export function AntigravityPage({ onLogout }: AntigravityPageProps) {
     null,
   )?.id
 
-  // 卡片顺序只影响展示，存在浏览器本地；新账号排在末尾
-  const [order, setOrder] = useState<number[]>(loadCardOrder)
+  // 拖动期间立即预览，放下时原子保存后端顺序，刷新后仍按同一顺序调度
+  const saveOrder = useSetAgAccountOrder()
+  const [order, setOrder] = useState<number[] | null>(null)
+  const orderRef = useRef<number[] | null>(null)
   const [draggingId, setDraggingId] = useState<number | null>(null)
+  const legacyMigrationStarted = useRef(false)
   const rank = (id: number) => {
-    const i = order.indexOf(id)
+    const i = order?.indexOf(id) ?? -1
     return i === -1 ? Number.MAX_SAFE_INTEGER : i
   }
-  const sortedAccounts = [...accounts].sort((x, y) => rank(x.id) - rank(y.id) || x.id - y.id)
+  const sortedAccounts = [...accounts].sort((x, y) => rank(x.id) - rank(y.id) || x.sortOrder - y.sortOrder || x.id - y.id)
 
-  const moveCard = (id: number, toIndex: number) => {
+  const persistOrder = (ids: number[], migratingLegacy = false) => {
+    if (saveOrder.isPending) return
+    saveOrder.mutate(ids, {
+      onSuccess: () => {
+        if (migratingLegacy) clearLegacyAccountOrder()
+      },
+      onSettled: () => {
+        setOrder(null)
+        orderRef.current = null
+      },
+      onError: (e) => toast.error(`${migratingLegacy ? '旧排序迁移失败' : '排序保存失败'}：${extractErrorMessage(e)}`),
+    })
+  }
+
+  useEffect(() => {
+    if (!data || legacyMigrationStarted.current) return
+    legacyMigrationStarted.current = true
+    const ids = legacyAccountOrder(data.accounts)
+    if (!ids) return
+    const current = [...data.accounts].sort((x, y) => x.sortOrder - y.sortOrder || x.id - y.id).map((account) => account.id)
+    if (ids.every((id, index) => id === current[index])) {
+      clearLegacyAccountOrder()
+      return
+    }
+    setOrder(ids)
+    orderRef.current = ids
+    persistOrder(ids, true)
+  }, [data])
+
+  const moveCard = (id: number, toIndex: number, persist = false) => {
+    if (saveOrder.isPending) return
     const ids = sortedAccounts.map((a) => a.id)
     const from = ids.indexOf(id)
     const to = Math.min(Math.max(toIndex, 0), ids.length - 1)
     if (from === -1 || from === to) return
     ids.splice(to, 0, ...ids.splice(from, 1))
     setOrder(ids)
-    saveCardOrder(ids)
+    orderRef.current = ids
+    if (persist) persistOrder(ids)
+  }
+
+  const handleDragEnd = () => {
+    setDraggingId(null)
+    if (orderRef.current) persistOrder(orderRef.current)
   }
 
   const [refreshingAll, setRefreshingAll] = useState(false)
@@ -140,7 +186,8 @@ export function AntigravityPage({ onLogout }: AntigravityPageProps) {
       }
     }
     setRefreshingAll(false)
-    queryClient.invalidateQueries({ queryKey: ['ag-accounts'] })
+    void queryClient.invalidateQueries({ queryKey: ['ag-accounts'] })
+    void queryClient.invalidateQueries({ queryKey: AG_MODEL_CATALOG_KEY })
     if (failed === 0) toast.success(`已刷新 ${targets.length} 个账号的额度`)
     else toast.error(`${failed}/${targets.length} 个账号刷新失败，详见各账号错误信息`)
   }
@@ -207,6 +254,8 @@ export function AntigravityPage({ onLogout }: AntigravityPageProps) {
           </div>
         </section>
 
+        <p className="mb-3 text-xs text-muted-foreground" role="status">{saveOrder.isPending ? '正在保存顺序...' : '拖动账号调整调用顺序，排在前面的优先使用。'}</p>
+
         {authUrl && (
           <section className="control-deck mb-3 space-y-3 p-4" aria-label="Google 授权">
             <p className="text-sm" role="status">复制下方链接到浏览器，完成 Google 授权后，这里会自动添加账号。</p>
@@ -247,15 +296,17 @@ export function AntigravityPage({ onLogout }: AntigravityPageProps) {
               <AntigravityAccountCard
                 key={a.id}
                 account={a}
+                enabledModels={enabledModels}
                 isCurrent={a.id === currentId}
                 drag={{
                   dragging: draggingId === a.id,
+                  disabled: saveOrder.isPending,
                   onDragStart: () => setDraggingId(a.id),
                   onDragOver: () => {
                     if (draggingId !== null && draggingId !== a.id) moveCard(draggingId, index)
                   },
-                  onDragEnd: () => setDraggingId(null),
-                  onMove: (step) => moveCard(a.id, index + step),
+                  onDragEnd: handleDragEnd,
+                  onMove: (step) => moveCard(a.id, index + step, true),
                 }}
               />
             ))}

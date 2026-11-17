@@ -9,11 +9,12 @@ use axum::{
     http::{Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde::Deserialize;
 use serde_json::json;
 
+use super::models::AgModule;
 use super::provider::AntigravityProvider;
 use crate::admin::types::{AdminErrorResponse, SuccessResponse};
 use crate::common::auth;
@@ -30,6 +31,61 @@ struct SetDisabledRequest {
 }
 
 #[derive(Deserialize)]
+struct SetModuleDisabledRequest {
+    module: AgModule,
+    disabled: bool,
+}
+
+#[derive(Deserialize)]
+struct SetModelDisabledRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
+    disabled: bool,
+}
+
+/// POST /accounts/{id}/models：单独或批量开关模型。
+async fn set_model_disabled(
+    State(state): State<AgAdminState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<SetModelDisabledRequest>,
+) -> Response {
+    let mut targets = payload.models;
+    if let Some(model) = payload.model.filter(|m| !m.trim().is_empty())
+        && !targets.contains(&model)
+    {
+        targets.push(model);
+    }
+    match state.provider.set_models_disabled(id, &targets, payload.disabled) {
+        Ok(true) => Json(SuccessResponse::new("模型开关已保存")).into_response(),
+        Ok(false) => not_found(id),
+        Err(e) if e.to_string().starts_with("模型不在当前目录中") => {
+            (StatusCode::BAD_REQUEST, Json(AdminErrorResponse::api_error(e.to_string()))).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetMetadataRequest {
+    priority: u32,
+    remark: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetDisplayNameRequest {
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetAccountOrderRequest {
+    account_ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetModelsRequest {
     enabled_model_ids: Vec<String>,
@@ -43,7 +99,7 @@ async fn list_models(State(state): State<AgAdminState>) -> Response {
     }
 }
 
-/// PUT /models：保存完整选择，空数组表示全不选；同时按当前目录把勾选的模型分组到账号。
+/// PUT /models：保存完整选择，空数组表示全不选。
 async fn set_models(
     State(state): State<AgAdminState>,
     Json(payload): Json<SetModelsRequest>,
@@ -144,6 +200,46 @@ async fn refresh_account(State(state): State<AgAdminState>, Path(id): Path<i64>)
     }
 }
 
+/// PUT /accounts/{id}/name：只修改自定义显示名称
+async fn set_display_name(
+    State(state): State<AgAdminState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<SetDisplayNameRequest>,
+) -> Response {
+    match state.provider.set_display_name(id, payload.display_name.as_deref()) {
+        Ok(true) => Json(SuccessResponse::new("名称已保存")).into_response(),
+        Ok(false) => not_found(id),
+        Err(e) => internal(e),
+    }
+}
+
+/// PUT /accounts/order：拖动顺序同时作为展示与调度顺序
+async fn set_account_order(
+    State(state): State<AgAdminState>,
+    Json(payload): Json<SetAccountOrderRequest>,
+) -> Response {
+    match state.provider.set_account_order(&payload.account_ids) {
+        Ok(()) => list_accounts(State(state)).await,
+        Err(e) if e.to_string().starts_with("账号列表已变化") => {
+            (StatusCode::CONFLICT, Json(AdminErrorResponse::api_error(e.to_string()))).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+/// PUT /accounts/{id}/metadata：保存优先级与备注，不接触登录资料
+async fn set_metadata(
+    State(state): State<AgAdminState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<SetMetadataRequest>,
+) -> Response {
+    match state.provider.set_metadata(id, payload.priority, payload.remark.as_deref()) {
+        Ok(true) => Json(SuccessResponse::new("优先级与备注已保存")).into_response(),
+        Ok(false) => not_found(id),
+        Err(e) => internal(e),
+    }
+}
+
 /// POST /accounts/{id}/disabled
 async fn set_disabled(
     State(state): State<AgAdminState>,
@@ -152,6 +248,19 @@ async fn set_disabled(
 ) -> Response {
     match state.provider.set_disabled(id, payload.disabled) {
         Ok(true) => Json(SuccessResponse::new(if payload.disabled { "已禁用" } else { "已启用" })).into_response(),
+        Ok(false) => not_found(id),
+        Err(e) => internal(e),
+    }
+}
+
+/// POST /accounts/{id}/modules
+async fn set_module_disabled(
+    State(state): State<AgAdminState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<SetModuleDisabledRequest>,
+) -> Response {
+    match state.provider.set_module_disabled(id, payload.module, payload.disabled) {
+        Ok(true) => Json(SuccessResponse::new(if payload.disabled { "已关闭" } else { "已开启" })).into_response(),
         Ok(false) => not_found(id),
         Err(e) => internal(e),
     }
@@ -178,13 +287,17 @@ async fn delete_account(State(state): State<AgAdminState>, Path(id): Path<i64>) 
 /// 创建 Antigravity 管理路由
 ///
 /// - `GET /models` - 模型目录及勾选状态
-/// - `PUT /models` - 替换模型目录选择，并按账号分组勾选的模型
+/// - `PUT /models` - 替换模型目录选择
 /// - `POST /models/scan` - 扫描各启用账号的模型列表
 /// - `GET /accounts` - 账号列表（不含 token）
 /// - `POST /oauth/start` - 开始 Google 登录，返回授权地址与会话 id
 /// - `GET /oauth/{session}` - 登录进度
 /// - `POST /accounts/{id}/refresh` - 刷新 token、projectId 与额度
+/// - `PUT /accounts/{id}/name` - 保存自定义显示名称
+/// - `PUT /accounts/order` - 保存展示与调度顺序
+/// - `PUT /accounts/{id}/metadata` - 兼容旧版优先级与备注编辑
 /// - `POST /accounts/{id}/disabled` - 启用 / 禁用
+/// - `POST /accounts/{id}/modules` - 单独开关 Claude / Flash / Gemini 模块
 /// - `POST /accounts/{id}/reset` - 失败计数清零并解除冷却
 /// - `DELETE /accounts/{id}` - 删除
 pub fn create_admin_router(admin_api_key: impl Into<String>, provider: Arc<AntigravityProvider>) -> Router {
@@ -193,9 +306,14 @@ pub fn create_admin_router(admin_api_key: impl Into<String>, provider: Arc<Antig
         .route("/models", get(list_models).put(set_models))
         .route("/models/scan", post(scan_models))
         .route("/accounts", get(list_accounts))
+        .route("/accounts/order", put(set_account_order))
         .route("/accounts/{id}", delete(delete_account))
+        .route("/accounts/{id}/name", put(set_display_name))
         .route("/accounts/{id}/refresh", post(refresh_account))
+        .route("/accounts/{id}/metadata", put(set_metadata))
         .route("/accounts/{id}/disabled", post(set_disabled))
+        .route("/accounts/{id}/modules", post(set_module_disabled))
+        .route("/accounts/{id}/models", post(set_model_disabled))
         .route("/accounts/{id}/reset", post(reset_failures))
         .route("/oauth/start", post(start_oauth))
         .route("/oauth/{session}", get(oauth_status))

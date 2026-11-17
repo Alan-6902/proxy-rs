@@ -35,6 +35,8 @@ export interface KiroRsProcessOptions {
   service?: KiroRsService
   /** 健康检查总时长 */
   startTimeoutMs?: number
+  /** Qoder 读取钥匙串时的授权等待上限，超时后不自动重启。 */
+  keychainTimeoutMs?: number
   /** stop 时 SIGTERM 后等待多久再 SIGKILL */
   stopGraceMs?: number
   /** 退避重启的上限 */
@@ -53,6 +55,11 @@ const INITIAL_BACKOFF_MS = 1_000
 const STABLE_RUN_MS = 60_000
 const HEALTH_POLL_MS = 200
 const ADMIN_TIMEOUT_MS = 10_000
+/** 系统授权需要人工操作，独立于普通服务启动超时。 */
+const KEYCHAIN_START_TIMEOUT_MS = 5 * 60_000
+const KEYCHAIN_START_MARKER = '[QoderStartup] keychain-access-start'
+const KEYCHAIN_READY_MARKER = '[QoderStartup] keychain-access-ready'
+const KEYCHAIN_FAILED_MARKER = '[QoderStartup] keychain-access-failed'
 
 export function checkPortFree(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -69,6 +76,12 @@ export class KiroRsProcess {
   private backoffMs = INITIAL_BACKOFF_MS
   private restartTimer: NodeJS.Timeout | null = null
   private startedAt = 0
+  private launchPromise: Promise<void> | null = null
+  private stopPromise: Promise<void> | null = null
+  private startupAbort: AbortController | null = null
+  private startupDeadline = 0
+  private keychainReading = false
+  private suppressRestart = false
 
   constructor(private readonly options: KiroRsProcessOptions) {}
 
@@ -94,35 +107,51 @@ export class KiroRsProcess {
     this.options.onStateChange?.(state, detail)
   }
 
-  /**
-   * 启动并等待就绪。失败时抛错，同时按退避继续重试（端口被 Docker 占着、启动阶段崩溃等
-   * 都可能自行恢复）；主动 stop 会取消重试。
-   */
-  async start(): Promise<void> {
-    this.stopping = false
-    this.setState('starting')
-    try {
-      await this.launch()
-      this.backoffMs = INITIAL_BACKOFF_MS
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.setState('failed', message)
-      if (!this.stopping) this.scheduleRestart(message)
-      throw error
+  /** 启动任务共用一个 Promise；运行中重复调用不再创建子进程。 */
+  start(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise.then(() => this.start())
+    if (this.launchPromise) return this.launchPromise
+    if (this.state === 'running') return Promise.resolve()
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
     }
+    this.stopping = false
+    this.suppressRestart = false
+    this.keychainReading = false
+    this.setState('starting')
+    const pending = this.launch()
+      .catch((error) => {
+        if (!this.stopping) {
+          const message = error instanceof Error ? error.message : String(error)
+          this.setState('failed', message)
+          if (!this.suppressRestart) this.scheduleRestart(message)
+        }
+        throw error
+      })
+      .finally(() => {
+        if (this.launchPromise === pending) this.launchPromise = null
+      })
+    this.launchPromise = pending
+    return pending
   }
 
   private get serviceName(): string {
     return this.options.service ?? 'kiro-rs'
   }
 
-  private async checkHealth(): Promise<void> {
+  private async checkHealth(signal: AbortSignal): Promise<void> {
+    const fetchImpl: AdminFetch = (url, init) =>
+      (this.options.fetchImpl ?? fetch)(url, {
+        ...init,
+        signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal
+      })
     const independent = this.options.service
       ? INDEPENDENT_SERVICES[this.options.service]
       : undefined
     if (independent) {
       const target = this.adminTarget()
-      const response = await (this.options.fetchImpl ?? fetch)(`${target.baseUrl}/service/info`, {
+      const response = await fetchImpl(`${target.baseUrl}/service/info`, {
         headers: { 'x-api-key': target.adminApiKey },
         signal: AbortSignal.timeout(target.timeoutMs)
       })
@@ -136,7 +165,7 @@ export class KiroRsProcess {
       }
       return
     }
-    const info = await fetchStoreInfo(this.adminTarget(), this.options.fetchImpl)
+    const info = await fetchStoreInfo(this.adminTarget(), fetchImpl)
     if (!info.enabled) throw new Error('kiro-rs 未以账号库模式运行')
     if (!this.options.expectedDatabaseId || info.databaseId !== this.options.expectedDatabaseId) {
       throw new Error('kiro-rs 打开的账号库与 proxy 的不是同一个')
@@ -144,62 +173,93 @@ export class KiroRsProcess {
   }
 
   private async launch(): Promise<void> {
-    const { host, port } = this.options
-    if (!(await checkPortFree(host, port))) {
-      throw new Error(`端口 ${host}:${port} 已被占用，不会再启动第二个 ${this.serviceName}`)
-    }
-    const spawnImpl = this.options.spawnImpl ?? spawn
-    const child = spawnImpl(
-      this.options.binary,
-      [
-        '--config',
-        this.options.configPath,
-        (this.options.service && INDEPENDENT_SERVICES[this.options.service]?.dbFlag) ??
-          '--account-db',
-        this.options.dbPath,
-        '--host',
-        host,
-        '--port',
-        String(port),
-        '--exit-on-stdin-eof'
-      ],
-      {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? 'info' }
-      }
-    )
-    this.child = child
-    this.startedAt = Date.now()
-    this.pipeLogs(child)
-
-    const exited = new Promise<string>((resolve) => {
-      child.once('error', (error) => resolve(`启动失败：${error.message}`))
-      child.once('exit', (code, signal) => resolve(`已退出（code=${code}, signal=${signal}）`))
+    const controller = new AbortController()
+    this.startupAbort = controller
+    const cancelled = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {
+        once: true
+      })
     })
-    child.once('exit', () => this.handleExit(child))
-
-    const deadline = Date.now() + (this.options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS)
-    let lastError = ''
-    while (Date.now() < deadline) {
-      const early = await Promise.race([
-        exited,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), HEALTH_POLL_MS))
-      ])
-      if (early !== null) throw new Error(`${this.serviceName} ${early}`)
-      try {
-        await this.checkHealth()
-        this.setState('running')
-        return
-      } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error)
-        if (lastError.includes('不是同一个') || lastError.includes('未以账号库模式')) {
-          child.kill('SIGTERM')
-          throw error
+    void cancelled.catch(() => {})
+    let child: ChildProcess | null = null
+    let ready = false
+    try {
+      const { host, port } = this.options
+      if (!(await checkPortFree(host, port))) {
+        throw new Error(`端口 ${host}:${port} 已被占用，不会再启动第二个 ${this.serviceName}`)
+      }
+      controller.signal.throwIfAborted()
+      const spawnImpl = this.options.spawnImpl ?? spawn
+      child = spawnImpl(
+        this.options.binary,
+        [
+          '--config',
+          this.options.configPath,
+          (this.options.service && INDEPENDENT_SERVICES[this.options.service]?.dbFlag) ??
+            '--account-db',
+          this.options.dbPath,
+          '--host',
+          host,
+          '--port',
+          String(port),
+          '--exit-on-stdin-eof'
+        ],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? 'info' }
+        }
+      )
+      const launched = child
+      this.child = launched
+      this.startedAt = Date.now()
+      this.startupDeadline = Date.now() + (this.options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS)
+      this.pipeLogs(launched)
+      launched.once('error', (error) => {
+        if (!ready) controller.abort(new Error(`${this.serviceName} 启动失败：${error.message}`))
+      })
+      launched.once('exit', (code, signal) => {
+        // 启动期间的失败只由 launch() 的 catch 安排一次重启，包括超时清理导致的退出。
+        if (!ready) {
+          if (this.child === launched) this.child = null
+          controller.abort(
+            new Error(`${this.serviceName} 已退出（code=${code}, signal=${signal}）`)
+          )
+          return
+        }
+        this.handleExit(launched)
+      })
+      let lastError = ''
+      while (Date.now() < this.startupDeadline) {
+        await Promise.race([
+          cancelled,
+          new Promise<void>((resolve) => setTimeout(resolve, HEALTH_POLL_MS))
+        ])
+        try {
+          await Promise.race([cancelled, this.checkHealth(controller.signal)])
+          controller.signal.throwIfAborted()
+          if (this.stopping || this.child !== launched)
+            throw new Error(`${this.serviceName} 启动已取消`)
+          ready = true
+          this.setState('running')
+          return
+        } catch (error) {
+          controller.signal.throwIfAborted()
+          lastError = error instanceof Error ? error.message : String(error)
+          if (lastError.includes('不是同一个') || lastError.includes('未以账号库模式')) throw error
         }
       }
+      if (this.keychainReading) {
+        this.suppressRestart = true
+        throw new Error('Qoder 读取系统钥匙串超时，已停止自动重试；完成系统授权后可重新启动 Qoder')
+      }
+      throw new Error(`${this.serviceName} 启动超时：${lastError}`)
+    } catch (error) {
+      controller.abort(error)
+      if (child) await this.terminate(child)
+      throw error
+    } finally {
+      if (this.startupAbort === controller) this.startupAbort = null
     }
-    child.kill('SIGTERM')
-    throw new Error(`${this.serviceName} 启动超时：${lastError}`)
   }
 
   private pipeLogs(child: ChildProcess): void {
@@ -210,24 +270,43 @@ export class KiroRsProcess {
         buffer += chunk
         const lines = buffer.split('\n')
         buffer = lines.pop() ?? ''
-        for (const line of lines) if (line.trim()) this.options.onLog?.(line, stream)
+        for (const line of lines) {
+          if (!line.trim()) continue
+          this.observeStartup(child, line)
+          this.options.onLog?.(line, stream)
+        }
       })
+    }
+  }
+
+  private observeStartup(child: ChildProcess, line: string): void {
+    if (this.serviceName !== 'qoder-rs' || this.child !== child || this.state !== 'starting') return
+    if (line.includes(KEYCHAIN_START_MARKER) && !this.keychainReading) {
+      this.keychainReading = true
+      this.startupDeadline =
+        Date.now() + (this.options.keychainTimeoutMs ?? KEYCHAIN_START_TIMEOUT_MS)
+      this.setState('starting', '正在读取系统钥匙串；如出现授权窗口，请完成系统授权')
+    } else if (line.includes(KEYCHAIN_READY_MARKER)) {
+      this.keychainReading = false
+      this.startupDeadline = Date.now() + (this.options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS)
+    } else if (line.includes(KEYCHAIN_FAILED_MARKER)) {
+      this.suppressRestart = true
+      this.startupAbort?.abort(
+        new Error('Qoder 读取系统钥匙串失败，已停止自动重试；完成系统授权后可重新启动 Qoder')
+      )
     }
   }
 
   private handleExit(child: ChildProcess): void {
     if (this.child !== child) return
     this.child = null
-    if (this.stopping) {
-      this.setState('stopped')
-      return
-    }
-    if (this.state === 'starting') return // 由 launch() 的调用方报告失败
+    if (this.stopping) return
     if (Date.now() - this.startedAt > STABLE_RUN_MS) this.backoffMs = INITIAL_BACKOFF_MS
     this.scheduleRestart(`${this.serviceName} 意外退出`)
   }
 
   private scheduleRestart(reason: string): void {
+    if (this.stopping || this.restartTimer) return
     const delay = this.backoffMs
     this.backoffMs = Math.min(
       this.backoffMs * 2,
@@ -236,37 +315,47 @@ export class KiroRsProcess {
     this.setState('restarting', `${reason}，${Math.round(delay / 1000)} 秒后重启`)
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null
-      if (this.stopping) return
-      this.setState('starting')
-      this.launch().catch((error) => {
-        if (!this.stopping) {
-          this.scheduleRestart(error instanceof Error ? error.message : String(error))
-        }
-      })
+      if (!this.stopping) void this.start().catch(() => {})
     }, delay)
   }
 
-  /** 主动停止：SIGTERM，超时 SIGKILL。不会触发重启。 */
-  async stop(): Promise<void> {
+  /** 只终止当前托管的确切子进程，等它退出后才允许下一次启动。 */
+  private async terminate(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null || !child.pid) return
+    await new Promise<void>((resolve) => {
+      const finished = (): void => {
+        clearTimeout(timer)
+        child.removeListener('exit', finished)
+        child.removeListener('error', finished)
+        resolve()
+      }
+      const timer = setTimeout(
+        () => child.kill('SIGKILL'),
+        this.options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
+      )
+      child.once('exit', finished)
+      child.once('error', finished)
+      child.kill('SIGTERM')
+    })
+  }
+
+  /** 主动停止会取消启动中的健康检查和全部重启任务。 */
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise
     this.stopping = true
     if (this.restartTimer) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null
     }
-    const child = this.child
-    if (!child || child.exitCode !== null) {
+    this.startupAbort?.abort(new Error(`${this.serviceName} 启动已取消`))
+    const pending = (async () => {
+      await this.launchPromise?.catch(() => {})
+      if (this.child) await this.terminate(this.child)
       this.setState('stopped')
-      return
-    }
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL')
-      }, this.options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS)
-      child.once('exit', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      child.kill('SIGTERM')
+    })().finally(() => {
+      if (this.stopPromise === pending) this.stopPromise = null
     })
+    this.stopPromise = pending
+    return pending
   }
 }

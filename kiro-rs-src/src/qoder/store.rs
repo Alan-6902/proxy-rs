@@ -63,11 +63,17 @@ ALTER TABLE accounts ADD COLUMN consumed_total REAL NOT NULL DEFAULT 0;
 ALTER TABLE accounts ADD COLUMN quota_used_base REAL;
 ";
 
-const MIGRATIONS: [&str; 2] = [MIGRATION_0001, MIGRATION_0002];
+/// v3：消耗限额。`spend_limit` 为空表示不限；限额用量 = `consumed_total - limit_base`，清零即把基线拨到当前累计
+const MIGRATION_0003: &str = "
+ALTER TABLE accounts ADD COLUMN spend_limit REAL;
+ALTER TABLE accounts ADD COLUMN limit_base REAL NOT NULL DEFAULT 0;
+";
+
+const MIGRATIONS: [&str; 3] = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003];
 
 const SELECT_COLUMNS: &str = "id, uid, name, email, pat, access_token, refresh_token, expires_at_ms, \
      user_type, org_id, org_name, disabled, quota_json, quota_updated_ms, last_error, last_used_ms, \
-     success_count, failure_count, consumed_total, quota_used_base";
+     success_count, failure_count, consumed_total, quota_used_base, spend_limit, limit_base";
 
 /// 额度 JSON 里带 `used` 的资源包：个人版是 userQuota / addOnQuota，企业版是 orgResourcePackage
 const QUOTA_PARTS: [&str; 3] = ["userQuota", "addOnQuota", "orgResourcePackage"];
@@ -102,6 +108,27 @@ pub struct QoderAccount {
     pub consumed_total: f64,
     /// 上次额度快照里的本周期已用量；None 表示还没记过
     pub quota_used_base: Option<f64>,
+    /// 消耗上限（与额度同单位）；None 表示不限
+    pub spend_limit: Option<f64>,
+    /// 上次清零时的累计消耗
+    pub limit_base: f64,
+}
+
+impl QoderAccount {
+    /// 上次清零以来的消耗
+    pub fn limit_used(&self) -> f64 {
+        (self.consumed_total - self.limit_base).max(0.0)
+    }
+
+    /// 达到消耗上限：不再参与调度；清零或调高上限后自动恢复
+    pub fn limit_reached(&self) -> bool {
+        self.spend_limit.is_some_and(|limit| self.limit_used() >= limit)
+    }
+
+    /// 可以接请求：没被手动禁用，也没到限额
+    pub fn schedulable(&self) -> bool {
+        !self.disabled && !self.limit_reached()
+    }
 }
 
 /// 管理页给单个模型的配置；字段为空表示用上游默认
@@ -162,6 +189,9 @@ pub struct QoderAccountView {
     pub success_count: i64,
     pub failure_count: i64,
     pub consumed_total: f64,
+    pub spend_limit: Option<f64>,
+    pub limit_used: f64,
+    pub limit_reached: bool,
 }
 
 impl From<&QoderAccount> for QoderAccountView {
@@ -184,6 +214,9 @@ impl From<&QoderAccount> for QoderAccountView {
             success_count: a.success_count,
             failure_count: a.failure_count,
             consumed_total: a.consumed_total,
+            spend_limit: a.spend_limit,
+            limit_used: a.limit_used(),
+            limit_reached: a.limit_reached(),
         }
     }
 }
@@ -275,6 +308,8 @@ fn row_to_account(row: &Row<'_>) -> rusqlite::Result<QoderAccount> {
         failure_count: row.get(17)?,
         consumed_total: row.get(18)?,
         quota_used_base: row.get(19)?,
+        spend_limit: row.get(20)?,
+        limit_base: row.get(21)?,
     })
 }
 
@@ -302,8 +337,23 @@ impl QoderStore {
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             tx.commit()?;
         }
-        let mut secrets = vault.load()?;
-        migrate_plaintext(&mut conn, vault.as_ref(), &mut secrets)?;
+        // 父进程据此延长系统授权等待；完成前仍须通过 Admin 身份检查才能算启动成功。
+        tracing::info!("[QoderStartup] keychain-access-start");
+        let loaded = (|| -> anyhow::Result<SecretMap> {
+            let mut secrets = vault.load()?;
+            migrate_plaintext(&mut conn, vault.as_ref(), &mut secrets)?;
+            Ok(secrets)
+        })();
+        let secrets = match loaded {
+            Ok(secrets) => {
+                tracing::info!("[QoderStartup] keychain-access-ready");
+                secrets
+            }
+            Err(error) => {
+                tracing::error!("[QoderStartup] keychain-access-failed");
+                return Err(error);
+            }
+        };
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
@@ -473,6 +523,22 @@ impl QoderStore {
         self.write(|conn| Ok(conn.execute(
             "UPDATE accounts SET disabled = ?2, updated_ms = ?3 WHERE id = ?1",
             params![id, disabled as i64, now_ms()],
+        )? > 0))
+    }
+
+    /// 设消耗上限；None 取消限额
+    pub fn set_spend_limit(&self, id: i64, limit: Option<f64>) -> anyhow::Result<bool> {
+        self.write(|conn| Ok(conn.execute(
+            "UPDATE accounts SET spend_limit = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id, limit, now_ms()],
+        )? > 0))
+    }
+
+    /// 限额用量清零：基线拨到当前累计消耗，累计本身不动
+    pub fn reset_limit(&self, id: i64) -> anyhow::Result<bool> {
+        self.write(|conn| Ok(conn.execute(
+            "UPDATE accounts SET limit_base = consumed_total, updated_ms = ?2 WHERE id = ?1",
+            params![id, now_ms()],
         )? > 0))
     }
 
@@ -692,6 +758,43 @@ mod tests {
         let a = store.get(id).unwrap().unwrap();
         assert_eq!((a.consumed_total, a.quota_used_base), (545.0, Some(45.0)));
         assert_eq!(serde_json::to_value(QoderAccountView::from(&a)).unwrap()["consumedTotal"], 545.0);
+        drop(store);
+        trash(&dir);
+    }
+
+    /// 到限额就不可调度；清零或调高上限后恢复，手动禁用状态不受影响
+    #[test]
+    fn spend_limit_blocks_until_reset() {
+        let dir = temp_dir();
+        let store = QoderStore::open_or_create(&dir.join("q.sqlite3"), mem()).unwrap();
+        let id = store.upsert(&sample("u1", "pt-x")).unwrap();
+        let get = |store: &QoderStore| store.get(id).unwrap().unwrap();
+        store.update_quota(id, &serde_json::json!({"userQuota": {"used": 80.0}})).unwrap();
+        assert!(get(&store).schedulable());
+        store.set_spend_limit(id, Some(100.0)).unwrap();
+        assert!(!get(&store).limit_reached());
+        store.update_quota(id, &serde_json::json!({"userQuota": {"used": 100.0}})).unwrap();
+        let a = get(&store);
+        assert!(a.limit_reached() && !a.schedulable() && !a.disabled);
+        let view = serde_json::to_value(QoderAccountView::from(&a)).unwrap();
+        assert_eq!((view["spendLimit"].as_f64(), view["limitUsed"].as_f64(), view["limitReached"].as_bool()),
+            (Some(100.0), Some(100.0), Some(true)));
+        // 调高上限：自动恢复
+        store.set_spend_limit(id, Some(150.0)).unwrap();
+        assert!(get(&store).schedulable());
+        store.set_spend_limit(id, Some(100.0)).unwrap();
+        // 清零：累计消耗不变，限额用量从 0 算起
+        store.reset_limit(id).unwrap();
+        let a = get(&store);
+        assert_eq!((a.consumed_total, a.limit_used()), (100.0, 0.0));
+        assert!(a.schedulable());
+        store.update_quota(id, &serde_json::json!({"userQuota": {"used": 130.0}})).unwrap();
+        assert_eq!(get(&store).limit_used(), 30.0);
+        // 取消限额
+        store.set_spend_limit(id, None).unwrap();
+        store.update_quota(id, &serde_json::json!({"userQuota": {"used": 900.0}})).unwrap();
+        assert!(get(&store).schedulable());
+        assert!(!store.set_spend_limit(id + 99, Some(1.0)).unwrap());
         drop(store);
         trash(&dir);
     }

@@ -30,6 +30,26 @@ describe('parseKiroRsLine', () => {
     }
   })
 
+  it('Qoder 的 [自动重试] 汇总并进反代日志（kiro-rs 分类），其它 Qoder 行不动', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      logKiroRsLine('[2026-11-07T15:00:00Z] [INFO] [自动重试] Qoder 模型 m 会话 abcd1234：重试 3 次，耗时 6s，结果：成功', 'stdout', 'qoder-rs')
+      logKiroRsLine('[2026-11-07T15:00:00Z] [WARN] [自动重试] Qoder 模型 m 会话 abcd1234：重试 10 次，耗时 20s，结果：失败 HTTP 503（x）', 'stdout', 'qoder-rs')
+      logKiroRsLine('[2026-11-07T15:00:00Z] [INFO] [Qoder] /v1/messages model: m', 'stdout', 'qoder-rs')
+      expect(log.mock.calls).toEqual([
+        ['[kiro-rs] [自动重试] Qoder 模型 m 会话 abcd1234：重试 3 次，耗时 6s，结果：成功'],
+        ['[qoder-rs] [Qoder] /v1/messages model: m']
+      ])
+      expect(warn.mock.calls).toEqual([
+        ['[kiro-rs] [自动重试] Qoder 模型 m 会话 abcd1234：重试 10 次，耗时 20s，结果：失败 HTTP 503（x）']
+      ])
+    } finally {
+      log.mockRestore()
+      warn.mockRestore()
+    }
+  })
+
   it('当前格式：去掉时间戳与级别，保留 [Tag] 消息', () => {
     const line =
       '[2026-09-10T09:36:01.649Z] \x1b[34m[INFO]\x1b[0m [POST] /v1/messages?beta=true 200 (3318ms)'

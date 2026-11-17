@@ -1,10 +1,11 @@
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { CircleHelp, Crown, GripVertical, Leaf, RefreshCw, RotateCcw, Sparkles, Trash2 } from 'lucide-react'
+import { Check, CircleHelp, Crown, GripVertical, Leaf, Pencil, RefreshCw, RotateCcw, Sparkles, Trash2, X } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
+import { Input } from '@/components/ui/input'
 import {
   Dialog,
   DialogContent,
@@ -19,14 +20,21 @@ import {
   useRefreshAgAccount,
   useResetAgAccountFailures,
   useSetAgAccountDisabled,
+  useSetAgAccountModelDisabled,
+  useSetAgAccountDisplayName,
 } from '@/hooks/use-credentials'
 import { cn, extractErrorMessage } from '@/lib/utils'
-import type { AgAccount } from '@/types/api'
-import { quotaRows, type QuotaRow } from '@/lib/antigravity-quota'
+import type { AgAccount, AgCatalogModel } from '@/types/api'
+import { quotaRows, type QuotaRow, type QuotaWindow } from '@/lib/antigravity-quota'
 
 /** 与 Kiro 卡片一致：剩余低于 20% 标红，低于 50% 标黄 */
 const CRITICAL_REMAINING_FRACTION = 0.2
 const WARNING_REMAINING_FRACTION = 0.5
+const FULL_PERCENT = 100
+
+/** 有扣减（< 1）时向上封顶到 99%，避免 0.99992 四舍五入成 100% 掩盖已开始计费与重置时刻 */
+const formatRemainingPercent = (fraction: number) =>
+  fraction >= 1 ? FULL_PERCENT : Math.min(FULL_PERCENT - 1, Math.round(fraction * FULL_PERCENT))
 
 const fillTone = (fraction: number) =>
   fraction <= CRITICAL_REMAINING_FRACTION ? 'usage-fill--critical' : fraction <= WARNING_REMAINING_FRACTION ? 'usage-fill--warning' : ''
@@ -42,42 +50,108 @@ const pad2 = (n: number) => String(n).padStart(2, '0')
 
 const agoFromMs = (ms: number | null) => formatLastUsed(ms ? new Date(ms).toISOString() : null)
 
-/** 「4h 43m (11/03 23:04)」：距重置的剩余时长 + 重置时刻 */
-const formatReset = (value: string) => {
+/** 「4h 43m (11/03 23:04)」：距重置的剩余时长 + 重置时刻；已过重置点时显示待刷新而非 0h 0m */
+const formatReset = (value: string, nowMs = Date.now()) => {
   const at = new Date(value)
   if (Number.isNaN(at.getTime())) return null
-  const mins = Math.max(0, Math.round((at.getTime() - Date.now()) / 60_000))
+  const stamp = `${pad2(at.getMonth() + 1)}/${pad2(at.getDate())} ${pad2(at.getHours())}:${pad2(at.getMinutes())}`
+  const diffMs = at.getTime() - nowMs
+  if (diffMs <= 0) return `待刷新 (${stamp})`
+  const mins = Math.max(1, Math.round(diffMs / 60_000))
   const d = Math.floor(mins / 1440)
   const h = Math.floor((mins % 1440) / 60)
   const m = mins % 60
   const left = d > 0 ? `${d}d ${h}h` : `${h}h ${m}m`
-  return `${left} (${pad2(at.getMonth() + 1)}/${pad2(at.getDate())} ${pad2(at.getHours())}:${pad2(at.getMinutes())})`
+  return `${left} (${stamp})`
 }
 
-function QuotaBar({ row }: { row: QuotaRow }) {
-  const fraction = row.fraction === null ? null : Math.min(Math.max(row.fraction, 0), 1)
-  const reset = row.resetTime && fraction !== null && fraction < 1 ? formatReset(row.resetTime) : null
+interface QuotaWindowLineProps {
+  window: QuotaWindow
+  enabled: boolean
+  poolLabel: string
+}
+
+function QuotaWindowLine({ window, enabled, poolLabel }: QuotaWindowLineProps) {
+  const { label } = window
+  const fraction = window.fraction === null ? null : Math.min(Math.max(window.fraction, 0), 1)
+  const percent = fraction === null ? null : formatRemainingPercent(fraction)
+  const reset = enabled && fraction !== null && fraction < 1 && window.resetTime
+    ? formatReset(window.resetTime)
+    : null
   return (
-    <div className="min-w-0">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="truncate text-[11px] font-semibold text-muted-foreground" title={row.label}>{row.label}</span>
-        <strong className={cn('shrink-0 text-xs tabular-nums', fraction === null ? 'text-muted-foreground' : textTone(fraction))}>
-          {fraction === null ? '—' : `${Math.round(fraction * 100)}%`}
+    <div className="space-y-0.5">
+      <div className="flex items-baseline justify-between gap-1.5 text-[10px] leading-tight">
+        <span className="min-w-0 truncate tabular-nums text-muted-foreground" title={reset ? `${label} 重置：${reset}` : label}>
+          <span className="font-semibold text-foreground/80">{label}</span>
+          {reset && <span className="ml-1">{reset}</span>}
+        </span>
+        <strong className={cn('shrink-0 text-[11px] tabular-nums', !enabled || fraction === null ? 'text-muted-foreground' : textTone(fraction))}>
+          {percent === null ? '—' : `${percent}%`}
         </strong>
       </div>
       <div
-        className="usage-track mt-1"
+        className="usage-track"
         role="progressbar"
-        aria-label={`${row.label} 剩余额度`}
+        aria-label={`${poolLabel} ${label} 剩余额度`}
         aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={fraction === null ? undefined : Math.round(fraction * 100)}
+        aria-valuemax={FULL_PERCENT}
+        aria-valuenow={percent ?? undefined}
       >
         {fraction !== null && fraction > 0 && (
-          <div className={cn('usage-fill', fillTone(fraction))} style={{ width: `${fraction * 100}%` }} />
+          <div className={cn('usage-fill', fillTone(fraction))} style={{ width: `${fraction * FULL_PERCENT}%` }} />
         )}
       </div>
-      <div className="mt-0.5 h-3.5 truncate text-[10px] tabular-nums text-muted-foreground">{reset}</div>
+    </div>
+  )
+}
+
+interface QuotaBarProps {
+  row: QuotaRow
+  /** 同池只展示一份额度；同款模型合并为一个开关 */
+  modelEnabled: (modelIds: string[]) => boolean
+  pending: boolean
+  onToggle: (modelIds: string[], enabled: boolean) => void
+}
+
+function QuotaBar({ row, modelEnabled, pending, onToggle }: QuotaBarProps) {
+  const enabled = row.models.some((model) => modelEnabled(model.modelIds))
+  return (
+    <div className="min-w-0 space-y-2" aria-label={`${row.label}共享额度池`}>
+      <div className="flex items-center justify-between gap-1.5">
+        <span className="text-xs font-semibold text-foreground/90">{row.label}</span>
+        <span className="text-[10px] text-muted-foreground">{enabled ? '共享额度' : '全部已关'}</span>
+      </div>
+      <div className={cn('space-y-1.5', !enabled && 'opacity-40')}>
+        {row.windows.map((window) => (
+          <QuotaWindowLine key={window.label} window={window} enabled={enabled} poolLabel={row.label} />
+        ))}
+      </div>
+      <div className="space-y-1 border-t border-border/60 pt-1.5" aria-label={`${row.label}模型开关`}>
+        {row.models.map((model) => {
+          const active = modelEnabled(model.modelIds)
+          return (
+            <div key={model.id} className="flex min-h-8 items-center justify-between gap-2">
+              <span className="min-w-0 break-words text-xs text-foreground/90" title={model.modelIds.join('、')}>
+                <span>{model.label}</span>
+                {model.modeLabels.length > 0 && (
+                  <span className="ml-1.5 text-[11px] text-muted-foreground">{model.modeLabels.join(' · ')}</span>
+                )}
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {!active && <span className="text-[10px] text-muted-foreground">已关</span>}
+                <Switch
+                  size="sm"
+                  checked={active}
+                  onCheckedChange={(checked) => onToggle(model.modelIds, checked)}
+                  disabled={pending}
+                  title={active ? `关闭后此账号不再接 ${model.label}` : `开启后此账号重新接 ${model.label}`}
+                  aria-label={`${active ? '关闭' : '开启'} ${model.label}`}
+                />
+              </div>
+            </div>
+          )
+        })}
+      </div>
     </div>
   )
 }
@@ -110,6 +184,7 @@ function SubscriptionBadge({ tier }: { tier: string | null }) {
 
 export interface DragHandlers {
   dragging: boolean
+  disabled?: boolean
   onDragStart: () => void
   onDragOver: () => void
   onDragEnd: () => void
@@ -119,17 +194,31 @@ export interface DragHandlers {
 
 interface AntigravityAccountCardProps {
   account: AgAccount
+  enabledModels: AgCatalogModel[]
   isCurrent: boolean
   drag: DragHandlers
 }
 
-export function AntigravityAccountCard({ account, isCurrent, drag }: AntigravityAccountCardProps) {
+export function AntigravityAccountCard({ account, enabledModels, isCurrent, drag }: AntigravityAccountCardProps) {
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
+  const [editingName, setEditingName] = useState(false)
+  const [nameValue, setNameValue] = useState('')
+  const [nameError, setNameError] = useState<string | null>(null)
+  const setDisplayName = useSetAgAccountDisplayName()
+  const nameInputId = `ag-name-${account.id}`
+  const title = account.displayName?.trim() ? `${account.displayName.trim()}（${account.email}）` : account.email
   const refresh = useRefreshAgAccount()
   const setDisabled = useSetAgAccountDisabled()
+  const setModelDisabled = useSetAgAccountModelDisabled()
   const resetFailures = useResetAgAccountFailures()
   const remove = useDeleteAgAccount()
-  const rows = quotaRows(account)
+  const rows = quotaRows(account, enabledModels)
+  const singleModelEnabled = (id: string) => {
+    const model = enabledModels.find((entry) => entry.id === id)
+    return !(account.disabledModels ?? []).includes(model?.upstreamModelId ?? id)
+      && !(model?.module && account.disabledModules.includes(model.module))
+  }
+  const modelEnabled = (modelIds: string[]) => modelIds.some(singleModelEnabled)
 
   const handleRefresh = () => {
     refresh.mutate(account.id, {
@@ -152,6 +241,13 @@ export function AntigravityAccountCard({ account, isCurrent, drag }: Antigravity
     )
   }
 
+  const handleModelToggle = (models: string[], enabled: boolean) => {
+    setModelDisabled.mutate(
+      { id: account.id, models, disabled: !enabled },
+      { onError: (e) => toast.error(`操作失败：${extractErrorMessage(e)}`) },
+    )
+  }
+
   const handleDelete = () => {
     remove.mutate(account.id, {
       onSuccess: () => {
@@ -162,13 +258,35 @@ export function AntigravityAccountCard({ account, isCurrent, drag }: Antigravity
     })
   }
 
+  const handleEditName = () => {
+    setNameValue(account.displayName ?? '')
+    setNameError(null)
+    setEditingName(true)
+  }
+
+  const handleSaveName = () => {
+    if (setDisplayName.isPending) return
+    setNameError(null)
+    setDisplayName.mutate(
+      { id: account.id, displayName: nameValue.trim() || null },
+      {
+        onSuccess: () => setEditingName(false),
+        onError: (e) => setNameError(`保存失败：${extractErrorMessage(e)}`),
+      },
+    )
+  }
+
   const hasFailures = account.failureCount > 0 || account.refreshFailureCount > 0
 
   return (
     <>
       <Card
-        draggable
+        draggable={!editingName && !drag.disabled}
         onDragStart={(e) => {
+          if ((e.target as HTMLElement).closest('button:not([data-drag-handle]), input, textarea')) {
+            e.preventDefault()
+            return
+          }
           e.dataTransfer.effectAllowed = 'move'
           drag.onDragStart()
         }}
@@ -192,6 +310,8 @@ export function AntigravityAccountCard({ account, isCurrent, drag }: Antigravity
               className="mt-0.5 shrink-0 cursor-grab rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
               aria-label={`拖动排序 ${account.email}，也可用方向键移动`}
               title="拖动排序"
+              data-drag-handle
+              disabled={drag.disabled}
               onKeyDown={(e) => {
                 const step = e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : 0
                 if (step === 0) return
@@ -207,7 +327,30 @@ export function AntigravityAccountCard({ account, isCurrent, drag }: Antigravity
                 {isCurrent && <Badge variant="success" className="rounded-full" title="最近一次请求用的账号">最近使用</Badge>}
                 {account.disabled && <Badge variant="destructive" className="rounded-full">已禁用</Badge>}
               </div>
-              <h2 className="mt-1.5 truncate text-[15px] font-semibold tracking-tight" title={account.email}>{account.email}</h2>
+              {editingName ? (
+                <form className="mt-1.5 space-y-1" onSubmit={(event) => { event.preventDefault(); handleSaveName() }}>
+                  <label htmlFor={nameInputId} className="sr-only">自定义名称</label>
+                  <div className="flex items-center gap-1">
+                    <Input id={nameInputId} autoFocus value={nameValue} onChange={(event) => setNameValue(event.target.value)} placeholder="自定义名称，留空显示邮箱" disabled={setDisplayName.isPending} className="h-8 min-w-0 text-sm" aria-describedby={nameError ? `${nameInputId}-error` : undefined} onKeyDown={(event) => {
+                      if (event.key === 'Escape' && !setDisplayName.isPending) { event.preventDefault(); setEditingName(false) }
+                    }} />
+                    <Button type="submit" size="icon" variant="ghost" className="h-8 w-8 shrink-0" disabled={setDisplayName.isPending} aria-label="保存名称" title="保存名称">
+                      {setDisplayName.isPending ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                    </Button>
+                    <Button type="button" size="icon" variant="ghost" className="h-8 w-8 shrink-0" disabled={setDisplayName.isPending} onClick={() => setEditingName(false)} aria-label="取消修改名称" title="取消">
+                      <X className="h-4 w-4" />
+                    </Button>
+                  </div>
+                  {nameError && <p id={`${nameInputId}-error`} role="alert" className="text-xs text-destructive">{nameError}</p>}
+                </form>
+              ) : (
+                <div className="mt-1.5 flex min-w-0 items-center gap-1">
+                  <h2 className="min-w-0 truncate text-[15px] font-semibold tracking-tight" title={title}>{title}</h2>
+                  <Button type="button" size="icon" variant="ghost" className="h-7 w-7 shrink-0 rounded-md text-muted-foreground hover:text-foreground" onClick={handleEditName} aria-label={`修改 ${account.email} 的名称`} title="修改名称">
+                    <Pencil className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              )}
               <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">
                 <Badge variant="secondary" className="rounded-full font-semibold">Google</Badge>
                 {account.name && <Badge variant="outline" className="max-w-[10rem] rounded-full"><span className="truncate">{account.name}</span></Badge>}
@@ -233,9 +376,17 @@ export function AntigravityAccountCard({ account, isCurrent, drag }: Antigravity
 
           <section className="ag-quota" aria-label="账号额度">
             {rows.length === 0 ? (
-              <div className="text-[11px] text-muted-foreground">暂无额度数据，点刷新拉取</div>
+              <div className="text-xs text-muted-foreground">{enabledModels.length === 0 ? '未勾选模型，请在模型目录中选择' : account.quota ? '此账号暂无已勾选模型的额度，点刷新更新' : '暂无额度数据，点刷新拉取'}</div>
             ) : (
-              rows.map((r) => <QuotaBar key={r.key} row={r} />)
+              rows.map((r) => (
+                <QuotaBar
+                  key={r.key}
+                  row={r}
+                  modelEnabled={modelEnabled}
+                  pending={setModelDisabled.isPending}
+                  onToggle={handleModelToggle}
+                />
+              ))
             )}
           </section>
 

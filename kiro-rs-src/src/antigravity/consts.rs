@@ -106,7 +106,7 @@ pub const ACCOUNT_SWITCH_JITTER_MS: u64 = 300;
 /// 换端点前等待：基础值 + 随机抖动（毫秒）
 pub const ENDPOINT_SWITCH_DELAY_MS: u64 = 500;
 pub const ENDPOINT_SWITCH_JITTER_MS: u64 = 500;
-/// 会话粘性：同一会话固定在上次成功的账号上，闲置超过该时长解绑
+/// 会话成功记录的过期时间；账号选择严格按拖动顺序，不读取该记录
 pub const STICKY_SESSION_TTL_SECS: u64 = 60 * 60;
 /// 会话绑定表最多保留多少条
 pub const STICKY_SESSION_MAX: usize = 4096;

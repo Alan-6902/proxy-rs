@@ -13,10 +13,10 @@ use serde_json::Value;
 use super::client::{self, FailureKind, UpstreamError};
 use super::consts::{
     API_TIMEOUT_SECS, AUTH_COOLDOWN_SECS, AUTO_MODEL, CATALOG_TTL_SECS, DEFAULT_CONTEXT_WINDOW,
-    DEFAULT_MAX_OUTPUT, DEFAULT_QUEUE_RETRY_SECS, GATEWAYS, MAX_ACCOUNT_ATTEMPTS, PAT_PREFIX, QUEUE_WAIT_BUDGET_SECS,
+    DEFAULT_MAX_OUTPUT, DEFAULT_QUEUE_RETRY_SECS, GATEWAYS, MAX_ACCOUNT_ATTEMPTS, PAT_PREFIX,
     QUEUE_WAIT_MAX_SECS, QUEUE_WAIT_MIN_SECS, QUOTA_COOLDOWN_SECS, QUOTA_REFRESH_SECS, QUOTA_SETTLE_DELAY_SECS,
-    RATE_LIMIT_COOLDOWN_SECS, STREAM_READ_IDLE_SECS, TOKEN_CHECK_SECS, TOKEN_REFRESH_SKEW_MS,
-    UNAVAILABLE_COOLDOWN_SECS,
+    RATE_LIMIT_COOLDOWN_SECS, RETRY_BUDGET_SECS, STREAM_READ_IDLE_SECS, TOKEN_CHECK_SECS, TOKEN_REFRESH_SKEW_MS,
+    TRANSIENT_BACKOFF_MAX_SECS, UNAVAILABLE_COOLDOWN_SECS,
 };
 use super::converter::ModelMeta;
 use super::cosy::{Identity, Session};
@@ -29,7 +29,7 @@ const COUNTS_FLUSH_SECS: u64 = 30;
 const LAST_USED_FLUSH_SECS: u64 = 60;
 /// 目录拉取失败后，这段时间内不再重试，直接用旧目录或报错
 const CATALOG_RETRY_BACKOFF_SECS: u64 = 60;
-const NO_ACCOUNT_ERROR: &str = "没有可用的 Qoder 账号（全部禁用、冷却中或未添加）";
+const NO_ACCOUNT_ERROR: &str = "没有可用的 Qoder 账号（全部禁用、到消耗限额、冷却中或未添加）";
 /// 思考强度的规范顺序（与官方 CLI 一致）；目录里出现的按这个顺序展示
 const EFFORT_ORDER: [&str; 7] = ["none", "low", "medium", "high", "xhigh", "max", "ultracode"];
 /// 目录条目里列出思考强度的字段名（官方 CLI 依次查找）
@@ -73,38 +73,71 @@ pub fn queue_wait(retry_after_secs: Option<u64>) -> Duration {
     Duration::from_secs(retry_after_secs.unwrap_or(DEFAULT_QUEUE_RETRY_SECS).clamp(QUEUE_WAIT_MIN_SECS, QUEUE_WAIT_MAX_SECS))
 }
 
-/// 一次请求的排队预算：HTTP 层（[`QoderProvider::open_chat`]）与信封层（首包前）的排队等待共用
-pub struct QueueBudget {
+/// 一次请求的自动重试预算：HTTP 层（[`QoderProvider::open_chat`]）与信封层（首包前）共用。
+/// 上游让重试的错误在 `RETRY_BUDGET_SECS` 内由反代自己等、自己重发，调用方看不到
+pub struct RetryBudget {
     started: Instant,
     deadline: Instant,
+    retries: AtomicUsize,
 }
 
-impl Default for QueueBudget {
+impl Default for RetryBudget {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl QueueBudget {
+impl RetryBudget {
     pub fn new() -> Self {
-        let started = Instant::now();
-        Self { started, deadline: started + Duration::from_secs(QUEUE_WAIT_BUDGET_SECS) }
+        Self::with_budget(Duration::from_secs(RETRY_BUDGET_SECS))
     }
 
-    /// 按上游建议等待后返回 Ok，调用方同号重发；预算不够时不再等，
-    /// 返回 503 + Retry-After 让客户端自己退避（排队不是账号问题，不冷却）
-    pub async fn wait(&self, e: &QoderError) -> Result<(), QoderError> {
-        let wait = queue_wait(e.retry_after_secs);
-        if Instant::now() + wait > self.deadline {
-            return Err(QoderError {
-                status: 503,
-                message: format!("{}；本次已在队列等待约 {}s，不再等待", e.message, self.started.elapsed().as_secs()),
-                kind: e.kind,
-                retry_after_secs: Some(wait.as_secs()),
-            });
+    fn with_budget(budget: Duration) -> Self {
+        let started = Instant::now();
+        Self { started, deadline: started + budget, retries: AtomicUsize::new(0) }
+    }
+
+    /// 实际等过的次数
+    pub fn retries(&self) -> usize {
+        self.retries.load(Ordering::Relaxed)
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    /// 这个错误该等多久再试：排队按上游建议（钳在官方插件口径内）；其余按上游建议，没给就指数退避
+    fn delay_for(&self, e: &QoderError) -> Duration {
+        if e.kind == Some(FailureKind::Queued) {
+            return queue_wait(e.retry_after_secs);
         }
-        tracing::info!("Qoder 上游排队，{}s 后同号重试：{}", wait.as_secs(), e.message);
-        tokio::time::sleep(wait).await;
+        let backoff = 1u64.checked_shl(self.retries() as u32).unwrap_or(u64::MAX).min(TRANSIENT_BACKOFF_MAX_SECS);
+        Duration::from_secs(e.retry_after_secs.unwrap_or(backoff).max(1))
+    }
+
+    /// 按错误类型等待后返回 Ok，调用方重发
+    pub async fn wait(&self, e: &QoderError) -> Result<(), QoderError> {
+        self.wait_for(e, self.delay_for(e)).await
+    }
+
+    /// 等 `delay` 后返回 Ok；等完会超出预算时不再等，把错误交还调用方：
+    /// 排队给 503 + Retry-After（不是账号问题），其余保留原状态码，消息里写明已重试多久
+    pub async fn wait_for(&self, e: &QoderError, delay: Duration) -> Result<(), QoderError> {
+        if Instant::now() + delay > self.deadline {
+            let mut out = e.clone();
+            if self.retries() > 0 {
+                out.message = format!("{}；已自动重试 {} 次（约 {}s）仍未恢复", e.message, self.retries(), self.elapsed_secs());
+            }
+            if e.kind == Some(FailureKind::Queued) {
+                out.status = 503;
+                out.retry_after_secs = Some(delay.as_secs());
+            }
+            return Err(out);
+        }
+        let attempt = self.retries.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!("Qoder 上游让重试，{}s 后第 {attempt} 次重试（预算 {RETRY_BUDGET_SECS}s，已用 {}s）：{}",
+            delay.as_secs(), self.elapsed_secs(), e.message);
+        tokio::time::sleep(delay).await;
         Ok(())
     }
 }
@@ -428,7 +461,7 @@ fn cooldown_for(kind: FailureKind, retry_after_secs: Option<u64>) -> Duration {
     Duration::from_secs(match kind {
         FailureKind::Quota => QUOTA_COOLDOWN_SECS,
         FailureKind::Auth => AUTH_COOLDOWN_SECS,
-        // 排队本不该冷却账号（见 QueueBudget）；真走到这里也只按上游建议的时长
+        // 排队本不该冷却账号（见 RetryBudget）；真走到这里也只按上游建议的时长
         FailureKind::RateLimit | FailureKind::Queued => retry_after_secs.unwrap_or(RATE_LIMIT_COOLDOWN_SECS),
         _ => UNAVAILABLE_COOLDOWN_SECS,
     })
@@ -583,6 +616,28 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
         Ok(changed)
     }
 
+    /// 设消耗上限（None 取消）；上限调高到已用之上时账号自动恢复调度
+    pub fn set_spend_limit(&self, id: i64, limit: Option<f64>) -> Result<QoderAccountView, QoderError> {
+        if limit.is_some_and(|l| !l.is_finite() || l < 0.0) {
+            return Err(QoderError::new(400, "消耗上限必须是不小于 0 的数字"));
+        }
+        if !self.store.set_spend_limit(id, limit).map_err(|e| QoderError::new(500, e.to_string()))? {
+            return Err(QoderError::new(404, format!("账号不存在: {id}")));
+        }
+        self.invalidate_catalog();
+        self.view(id)
+    }
+
+    /// 限额用量清零，账号恢复调度
+    pub fn reset_limit(&self, id: i64) -> Result<QoderAccountView, QoderError> {
+        if !self.store.reset_limit(id).map_err(|e| QoderError::new(500, e.to_string()))? {
+            return Err(QoderError::new(404, format!("账号不存在: {id}")));
+        }
+        tracing::info!("Qoder 账号 #{id} 消耗限额已清零");
+        self.invalidate_catalog();
+        self.view(id)
+    }
+
     pub fn delete(&self, id: i64) -> anyhow::Result<bool> {
         self.sessions.lock().remove(&id);
         self.cooldowns.lock().remove(&id);
@@ -599,11 +654,18 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
         }
     }
 
-    /// 用现有 token 拉一次额度并入库（累计消耗在 store 里顺带更新）
+    /// 用现有 token 拉一次额度并入库（累计消耗在 store 里顺带更新）；刚到消耗限额时记一条日志
     async fn refresh_quota(&self, account: &QoderAccount) -> Result<(), QoderError> {
         let token = self.ensure_token(account, false).await?;
         let quota = client::fetch_quota(&self.api_client, &token).await?;
-        self.store.update_quota(account.id, &quota).map_err(|e| QoderError::new(500, e.to_string()))
+        self.store.update_quota(account.id, &quota).map_err(|e| QoderError::new(500, e.to_string()))?;
+        if !account.limit_reached()
+            && let Ok(Some(now)) = self.store.get(account.id)
+            && now.limit_reached() {
+            tracing::warn!("Qoder 账号 #{} 已到消耗限额（{:.0} / {:.0}），停止调度，清零或调高上限后恢复",
+                account.id, now.limit_used(), now.spend_limit.unwrap_or_default());
+        }
+        Ok(())
     }
 
     /// 请求结束后延时拉额度，让累计消耗跟上实际用量；延时窗口内结束的请求只拉一次。
@@ -705,7 +767,7 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
         let now = Instant::now();
         let cooldowns = self.cooldowns.lock();
         let mut list: Vec<Arc<QoderAccount>> = accounts.iter()
-            .filter(|a| !a.disabled && !tried.contains(&a.id))
+            .filter(|a| a.schedulable() && !tried.contains(&a.id))
             .filter(|a| cooldowns.get(&a.id).is_none_or(|until| *until <= now))
             .cloned()
             .collect();
@@ -886,9 +948,47 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
         Err(QoderError::new(400, format!("Qoder 模型目录里没有 {wanted}")))
     }
 
-    /// 选号发起推理：认证失败先强制续期重试同号，限流 / 额度 / 网络换号，网络错误先换网关；
-    /// 上游排队在 `budget` 内等完同号同网关重发，不算账号失败
-    pub async fn open_chat(&self, model: ModelMeta, build: impl Fn(&QoderAccount) -> Value, budget: &QueueBudget)
+    /// 选号发起推理，上游让重试的错误在 `budget` 内自己处理，调用方只看到成功或确定的错误：
+    /// - 一轮内：认证失败先强制续期重试同号；网络 / 5xx 换网关再换号；限流 / 额度冷却后换号；
+    ///   排队是模型级信号，等完在原号原网关重发
+    /// - 一轮都失败且只剩可恢复的错误（网络 / 5xx、限流、账号都在短冷却中）：等一会儿再来一轮
+    /// - 请求拒绝、客户端版本过低、额度耗尽、凭证失效等确定的错误直接返回
+    pub async fn open_chat(&self, model: ModelMeta, build: impl Fn(&QoderAccount) -> Value, budget: &RetryBudget)
+        -> Result<OpenedChat, QoderError> {
+        loop {
+            let e = match self.open_round(&model, &build, budget).await {
+                Ok(opened) => return Ok(opened),
+                Err(e) => e,
+            };
+            let delay = match e.kind {
+                Some(FailureKind::Unavailable) => budget.delay_for(&e),
+                // 限流 / 账号都在冷却：等最早的账号冷却结束；这期间冷却时长超出预算时 wait_for 直接交还
+                Some(FailureKind::RateLimit) | None if e.status == 429 || e.message == NO_ACCOUNT_ERROR => {
+                    match self.next_ready() {
+                        Some(d) => d,
+                        None => return Err(e),
+                    }
+                }
+                _ => return Err(e),
+            };
+            budget.wait_for(&e, delay).await?;
+        }
+    }
+
+    /// 最早一个冷却中的可用账号还要多久恢复；没有冷却中的可用账号时为 None
+    fn next_ready(&self) -> Option<Duration> {
+        let accounts = self.store.snapshot().ok()?;
+        let now = Instant::now();
+        let cooldowns = self.cooldowns.lock();
+        accounts.iter()
+            .filter(|a| a.schedulable())
+            .filter_map(|a| cooldowns.get(&a.id).filter(|until| **until > now).map(|until| *until - now))
+            .min()
+            .map(|d| d.max(Duration::from_secs(1)))
+    }
+
+    /// 把每个可用账号、每个网关试一遍
+    async fn open_round(&self, model: &ModelMeta, build: &impl Fn(&QoderAccount) -> Value, budget: &RetryBudget)
         -> Result<OpenedChat, QoderError> {
         let mut tried = Vec::new();
         let mut last = QoderError::new(503, NO_ACCOUNT_ERROR);
@@ -911,7 +1011,7 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
                         Ok(response) => {
                             self.note_gateway(gw, i);
                             self.touch_used_throttled(account.id);
-                            return Ok(OpenedChat { response, account_id: account.id, model });
+                            return Ok(OpenedChat { response, account_id: account.id, model: model.clone() });
                         }
                         Err(e) if e.kind == FailureKind::Auth && !forced => {
                             forced = true;
@@ -929,8 +1029,8 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
                             last = e.into();
                             continue 'gateways;
                         }
+                        // 请求拒绝 / 客户端版本过低与账号无关：直接交还客户端，不计账号失败、不冷却
                         Err(e) if matches!(e.kind, FailureKind::InvalidRequest | FailureKind::ClientTooOld) => {
-                            self.store.record(account.id, false);
                             return Err(e.into());
                         }
                         Err(e) => {
@@ -948,10 +1048,10 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
     }
 
     /// 生成结束后记账；空响应或流内错误按失败计，额度 / 限流类错误顺带冷却；随后延时拉一次额度。
-    /// 排队是模型级信号：既不算这个账号失败，也不冷却，额度也没动
+    /// 排队、请求拒绝、客户端版本过低均非账号问题：既不算这个账号失败，也不冷却，额度也没动
     pub fn finish(self: &Arc<Self>, account_id: i64, error: Option<&QoderError>) {
         let kind = error.and_then(|e| e.kind);
-        if kind == Some(FailureKind::Queued) {
+        if matches!(kind, Some(FailureKind::Queued | FailureKind::InvalidRequest | FailureKind::ClientTooOld)) {
             return;
         }
         self.store.record(account_id, error.is_none());
@@ -1130,22 +1230,41 @@ mod tests {
         assert_eq!(queue_wait(Some(0)).as_secs(), QUEUE_WAIT_MIN_SECS);
         assert_eq!(queue_wait(Some(600)).as_secs(), QUEUE_WAIT_MAX_SECS);
         let queued = QoderError { status: 503, message: "排队".into(), kind: Some(FailureKind::Queued), retry_after_secs: Some(5) };
-        // 预算已尽：不睡、直接把排队状态交还客户端，并带上 Retry-After
+        // 预算不够等这一次：不睡、直接把排队状态交还调用方，并带上 Retry-After
         let now = Instant::now();
-        let spent = QueueBudget { started: now, deadline: now };
+        let spent = RetryBudget::with_budget(Duration::from_secs(3));
         let e = spent.wait(&queued).await.unwrap_err();
         assert_eq!((e.status, e.kind, e.retry_after_secs), (503, Some(FailureKind::Queued), Some(5)));
-        assert!(e.message.contains("不再等待"));
         assert!(now.elapsed() < Duration::from_secs(1));
-        // 预算充足：按上游建议睡完返回 Ok
-        let fresh = QueueBudget::new();
+        // 预算够：按上游建议睡完返回 Ok；之后再撞就超出预算，消息里写明已重试多久
         let short = QoderError { retry_after_secs: Some(1), ..queued.clone() };
         let started = Instant::now();
-        fresh.wait(&short).await.unwrap();
+        let budget = RetryBudget::with_budget(Duration::from_millis(1500));
+        budget.wait(&short).await.unwrap();
         assert!(started.elapsed() >= Duration::from_secs(1));
+        let e = budget.wait(&short).await.unwrap_err();
+        assert!(e.message.contains("已自动重试 1 次"));
+        assert_eq!(budget.retries(), 1);
     }
 
-    /// 排队既不记失败也不冷却；额度错误两者都做
+    /// 瞬时错误没给建议等待时按 1、2、4… 秒退避，封顶 TRANSIENT_BACKOFF_MAX_SECS；
+    /// 交还调用方时保留原状态码（不是排队，不改成 503）
+    #[tokio::test]
+    async fn transient_errors_back_off_and_keep_status_when_budget_runs_out() {
+        let net = QoderError { status: 502, message: "网络错误".into(), kind: Some(FailureKind::Unavailable), retry_after_secs: None };
+        let budget = RetryBudget::with_budget(Duration::from_secs(RETRY_BUDGET_SECS));
+        assert_eq!(budget.delay_for(&net).as_secs(), 1);
+        budget.retries.store(3, Ordering::Relaxed);
+        assert_eq!(budget.delay_for(&net).as_secs(), 8);
+        budget.retries.store(40, Ordering::Relaxed);
+        assert_eq!(budget.delay_for(&net).as_secs(), TRANSIENT_BACKOFF_MAX_SECS);
+        let limited = QoderError { status: 429, kind: Some(FailureKind::RateLimit), retry_after_secs: Some(7), ..net.clone() };
+        assert_eq!(budget.delay_for(&limited).as_secs(), 7);
+        let e = RetryBudget::with_budget(Duration::ZERO).wait(&net).await.unwrap_err();
+        assert_eq!((e.status, e.kind), (502, Some(FailureKind::Unavailable)));
+    }
+
+    /// 排队与请求拒绝既不记失败也不冷却；额度错误两者都做
     #[test]
     fn finish_ignores_queue_but_cools_quota() {
         let (dir, p) = temp_provider();
@@ -1155,6 +1274,7 @@ mod tests {
             expires_at_ms: 1, user_type: None, org_id: None, org_name: None,
         }).unwrap();
         p.finish(id, Some(&QoderError { status: 503, message: "q".into(), kind: Some(FailureKind::Queued), retry_after_secs: Some(30) }));
+        p.finish(id, Some(&QoderError { status: 400, message: "rej".into(), kind: Some(FailureKind::InvalidRequest), retry_after_secs: None }));
         let a = p.store.get(id).unwrap().unwrap();
         assert_eq!((a.success_count, a.failure_count), (0, 0));
         assert!(!p.cooldowns.lock().contains_key(&id));

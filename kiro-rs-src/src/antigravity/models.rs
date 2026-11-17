@@ -3,13 +3,17 @@
 //! 客户端传来的 Anthropic 模型名映射到 Antigravity 上游模型 id；
 //! Gemini 模型名原样透传（只处理少数已知别名）。
 
+use serde::{Deserialize, Serialize};
+
 use super::consts::{DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_THINKING_BUDGET};
 
 pub const CLAUDE_OPUS: &str = "claude-opus-4-6-thinking";
 pub const CLAUDE_SONNET: &str = "claude-sonnet-4-6";
+pub const CLAUDE_OPUS_5_5_MAX: &str = "claude-opus-5-5-max";
 pub const CLAUDE_OPUS_5_5_HIGH: &str = "claude-opus-5-5-high";
 pub const CLAUDE_OPUS_5_5_MEDIUM: &str = "claude-opus-5-5-medium";
 pub const CLAUDE_OPUS_5_5_LOW: &str = "claude-opus-5-5-low";
+pub const CLAUDE_SONNET_5_5_MAX: &str = "claude-sonnet-5-5-max";
 pub const CLAUDE_SONNET_5_5_HIGH: &str = "claude-sonnet-5-5-high";
 pub const CLAUDE_SONNET_5_5_MEDIUM: &str = "claude-sonnet-5-5-medium";
 pub const CLAUDE_SONNET_5_5_LOW: &str = "claude-sonnet-5-5-low";
@@ -17,18 +21,26 @@ const CLAUDE_OPUS_5_5_BASE: &str = "claude-opus-5-5";
 const CLAUDE_SONNET_5_5_BASE: &str = "claude-sonnet-5-5";
 const GEMINI_PRO_AGENT: &str = "gemini-pro-agent";
 const GEMINI_ARGON: &str = "gemini-4-argon";
+const GEMINI_CARBON: &str = "gemini-4-carbon";
+const GEMINI_HYDROGEN: &str = "gemini-4-hydrogen";
+const GEMINI_FLASH_3_8: &str = "gemini-3.8-flash";
+pub const GEMINI_ARGON_MAX_OUTPUT_TOKENS: i32 = 65_536;
+pub const GEMINI_CARBON_MAX_OUTPUT_TOKENS: i32 = 262_144;
 pub const THINKING_LEVEL_LOW: &str = "LOW";
 pub const THINKING_LEVEL_MEDIUM: &str = "MEDIUM";
 pub const THINKING_LEVEL_HIGH: &str = "HIGH";
+pub const THINKING_LEVEL_EXTRA_HIGH: &str = "EXTRA_HIGH";
 const CLAUDE_PREFIX: &str = "claude-";
 /// 上游不对外提供的内部模型前缀（编辑器补全 / tab 补全）
 const INTERNAL_MODEL_PREFIXES: &[&str] = &["chat_", "tab_"];
 
 /// 账号目录为空时的兜底模型：(模型 id, 展示名)
 pub const PUBLIC_MODELS: &[(&str, &str)] = &[
+    (CLAUDE_OPUS_5_5_MAX, "Claude Opus 5.5 (Max)"),
     (CLAUDE_OPUS_5_5_HIGH, "Claude Opus 5.5 (High)"),
     (CLAUDE_OPUS_5_5_MEDIUM, "Claude Opus 5.5 (Medium)"),
     (CLAUDE_OPUS_5_5_LOW, "Claude Opus 5.5 (Low)"),
+    (CLAUDE_SONNET_5_5_MAX, "Claude Sonnet 5.5 (Max)"),
     (CLAUDE_SONNET_5_5_HIGH, "Claude Sonnet 5.5 (High)"),
     (CLAUDE_SONNET_5_5_MEDIUM, "Claude Sonnet 5.5 (Medium)"),
     (CLAUDE_SONNET_5_5_LOW, "Claude Sonnet 5.5 (Low)"),
@@ -53,6 +65,12 @@ const GPT_OSS_CONTEXT_WINDOW: i32 = 131_072;
 /// 没有上游容量且不属于已知模型族时，不猜测上下文上限。
 const UNKNOWN_CONTEXT_WINDOW: i32 = 0;
 
+/// 官方客户端已预置、但上游可能暂未对账号单独下发的 Max 档位：(公开 id, 未开放时回退 id, 展示名)
+pub const SYNTHETIC_MAX_MODELS: &[(&str, &str, &str)] = &[
+    (CLAUDE_OPUS_5_5_MAX, CLAUDE_OPUS_5_5_HIGH, "Claude Opus 5.5 (Max)"),
+    (CLAUDE_SONNET_5_5_MAX, CLAUDE_SONNET_5_5_HIGH, "Claude Sonnet 5.5 (Max)"),
+];
+
 /// 已知别名：(客户端模型名, 上游模型 id)
 const ALIASES: &[(&str, &str)] = &[
     ("gemini-3.1-pro-high", GEMINI_PRO_AGENT),
@@ -60,9 +78,11 @@ const ALIASES: &[(&str, &str)] = &[
     ("gemini-3.1-pro-preview", GEMINI_PRO_AGENT),
     ("gemini-3-pro-high", GEMINI_PRO_AGENT),
     ("gemini-3-flash-preview", "gemini-3-flash"),
+    ("claude-opus-5.5-max", CLAUDE_OPUS_5_5_MAX),
     ("claude-opus-5.5-high", CLAUDE_OPUS_5_5_HIGH),
     ("claude-opus-5.5-medium", CLAUDE_OPUS_5_5_MEDIUM),
     ("claude-opus-5.5-low", CLAUDE_OPUS_5_5_LOW),
+    ("claude-sonnet-5.5-max", CLAUDE_SONNET_5_5_MAX),
     ("claude-sonnet-5.5-high", CLAUDE_SONNET_5_5_HIGH),
     ("claude-sonnet-5.5-medium", CLAUDE_SONNET_5_5_MEDIUM),
     ("claude-sonnet-5.5-low", CLAUDE_SONNET_5_5_LOW),
@@ -145,9 +165,11 @@ pub fn map_model_with_effort(input: &str, effort_level: Option<&str>) -> String 
             return match (is_opus, effort_level) {
                 (true, Some(THINKING_LEVEL_LOW)) => CLAUDE_OPUS_5_5_LOW,
                 (true, Some(THINKING_LEVEL_MEDIUM)) => CLAUDE_OPUS_5_5_MEDIUM,
+                (true, Some(THINKING_LEVEL_EXTRA_HIGH)) => CLAUDE_OPUS_5_5_MAX,
                 (true, _) => CLAUDE_OPUS_5_5_HIGH,
                 (false, Some(THINKING_LEVEL_LOW)) => CLAUDE_SONNET_5_5_LOW,
                 (false, Some(THINKING_LEVEL_MEDIUM)) => CLAUDE_SONNET_5_5_MEDIUM,
+                (false, Some(THINKING_LEVEL_EXTRA_HIGH)) => CLAUDE_SONNET_5_5_MAX,
                 (false, _) => CLAUDE_SONNET_5_5_HIGH,
             }
             .to_string();
@@ -173,8 +195,18 @@ pub fn claude_5_5_tier(model: &str) -> Option<&'static str> {
         "-low" => Some(THINKING_LEVEL_LOW),
         "-medium" => Some(THINKING_LEVEL_MEDIUM),
         "-high" => Some(THINKING_LEVEL_HIGH),
+        "-max" => Some(THINKING_LEVEL_EXTRA_HIGH),
         _ => None,
     }
+}
+
+/// 当上游暂未对账号下发合成 Max 档位时，回退到对应的 High 档位。
+pub fn fallback_tier_model(model: &str) -> Option<&'static str> {
+    let normalized = model.trim().to_lowercase();
+    SYNTHETIC_MAX_MODELS
+        .iter()
+        .find(|(id, _, _)| *id == normalized)
+        .map(|(_, fallback, _)| *fallback)
 }
 
 /// 新后端 aicode.googleapis.com/v1alpha 优先的模型（Claude 5.5 系列仅在新后端开放）
@@ -191,26 +223,122 @@ fn spec(model: &str) -> Option<(i32, i32)> {
 }
 
 pub fn max_output_tokens(model: &str) -> i32 {
+    if is_carbon(model) {
+        return GEMINI_CARBON_MAX_OUTPUT_TOKENS;
+    }
     if uses_thinking_level(model) {
-        return 65_536;
+        return GEMINI_ARGON_MAX_OUTPUT_TOKENS;
     }
     spec(model).map_or(DEFAULT_MAX_OUTPUT_TOKENS, |(out, _)| out)
 }
 
-/// 只声明已核实的等级型家族，不能把未来 Gemini 型号一概套入。
-pub fn uses_thinking_level(model: &str) -> bool {
+fn is_carbon(model: &str) -> bool {
     let m = model.to_lowercase();
-    m == GEMINI_ARGON || argon_tier(&m).is_some()
+    m == GEMINI_CARBON
+        || m.strip_prefix(GEMINI_CARBON)
+            .is_some_and(|s| matches!(s, "-low" | "-medium" | "-high"))
 }
 
-pub fn argon_tier(model: &str) -> Option<&'static str> {
+/// 只声明已核实的等级型家族，未知或旧版 Gemini 仍沿用原有控制方式。
+pub fn uses_thinking_level(model: &str) -> bool {
     let m = model.to_lowercase();
-    match m.strip_prefix(GEMINI_ARGON)? {
+    m == GEMINI_ARGON || m == GEMINI_CARBON || m == GEMINI_HYDROGEN || gemini_tier(&m).is_some()
+}
+
+/// 模型是否支持 EXTRA_HIGH 推理等级（Gemini 4 Hydrogen、未锁低档的 Claude 5.5 及显式 -max）。
+pub fn supports_extra_high_level(model: &str) -> bool {
+    let raw = model.trim().to_lowercase();
+    if is_claude_5_5(&raw) {
+        return matches!(claude_5_5_tier(&raw), None | Some(THINKING_LEVEL_EXTRA_HIGH));
+    }
+    let m = map_model(&raw).to_lowercase();
+    m == GEMINI_HYDROGEN || m.starts_with(&format!("{GEMINI_HYDROGEN}-"))
+}
+
+/// 已知模型的固定推理档位；3.8 Flash 的未分档与 tiered 别名按上游 HIGH 档处理。
+pub fn gemini_tier(model: &str) -> Option<&'static str> {
+    let m = map_model(model).to_lowercase();
+    if m == GEMINI_FLASH_3_8 || m == format!("{GEMINI_FLASH_3_8}-tiered") {
+        return Some(THINKING_LEVEL_HIGH);
+    }
+    if let Some("-xhigh") = m.strip_prefix(GEMINI_HYDROGEN) {
+        return Some(THINKING_LEVEL_EXTRA_HIGH);
+    }
+    let suffix = m
+        .strip_prefix(GEMINI_ARGON)
+        .or_else(|| m.strip_prefix(GEMINI_CARBON))
+        .or_else(|| m.strip_prefix(GEMINI_HYDROGEN))
+        .or_else(|| m.strip_prefix(GEMINI_FLASH_3_8))?;
+    match suffix {
         "-low" => Some(THINKING_LEVEL_LOW),
         "-medium" => Some(THINKING_LEVEL_MEDIUM),
         "-high" => Some(THINKING_LEVEL_HIGH),
         _ => None,
     }
+}
+
+
+/// 对外公布的推理等级，按强度排序；只从实际模型档位生成能力列表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+}
+
+/// 只合并明确的强度后缀，保留 lite、image、thinking 等模型身份。
+pub fn split_reasoning_variant(model: &str) -> (&str, Option<ReasoningEffort>) {
+    if let Some((base, suffix)) = model.rsplit_once('-')
+        && let Some(effort) = ReasoningEffort::parse(suffix)
+    {
+        return (base, Some(effort));
+    }
+    (model, None)
+}
+
+pub fn base_display_name(id: &str, display_name: &str) -> String {
+    let (base, effort) = split_reasoning_variant(id);
+    if effort.is_none() {
+        return display_name.to_string();
+    }
+    if display_name == id {
+        return base.to_string();
+    }
+    if let Some((name, suffix)) = display_name.rsplit_once(" (")
+        && suffix.strip_suffix(')').and_then(ReasoningEffort::parse).is_some()
+    {
+        return name.to_string();
+    }
+    display_name.to_string()
+}
+
+
+/// 具体路由型号的固定档位；未声明固定档位时不推测额外能力。
+pub fn fixed_reasoning_effort(model: &str) -> Option<ReasoningEffort> {
+    let mapped = map_model(model);
+    split_reasoning_variant(&mapped).1.or_else(|| match gemini_tier(&mapped) {
+        Some(THINKING_LEVEL_LOW) => Some(ReasoningEffort::Low),
+        Some(THINKING_LEVEL_MEDIUM) => Some(ReasoningEffort::Medium),
+        Some(THINKING_LEVEL_HIGH) => Some(ReasoningEffort::High),
+        Some(THINKING_LEVEL_EXTRA_HIGH) => Some(ReasoningEffort::XHigh),
+        _ => None,
+    })
 }
 
 pub fn default_thinking_budget(model: &str) -> i32 {
@@ -219,6 +347,31 @@ pub fn default_thinking_budget(model: &str) -> i32 {
 
 pub fn is_claude(model: &str) -> bool {
     model.to_lowercase().contains("claude")
+}
+
+/// 账号卡片上可单独开关的模块，与管理页三条额度一一对应
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgModule {
+    /// Claude 与共用同一份额度的 GPT
+    Claude,
+    Flash,
+    /// Flash 以外的 Gemini（含 Argon / Carbon）
+    Gemini,
+}
+
+/// 上游模型 id 属于哪个模块；不认识的模型不受模块开关影响
+pub fn module_of(model: &str) -> Option<AgModule> {
+    let m = model.to_lowercase();
+    if is_claude(&m) || m.starts_with("gpt") {
+        Some(AgModule::Claude)
+    } else if is_flash(&m) {
+        Some(AgModule::Flash)
+    } else if is_gemini(&m) {
+        Some(AgModule::Gemini)
+    } else {
+        None
+    }
 }
 
 pub fn is_gemini(model: &str) -> bool {
@@ -324,15 +477,64 @@ mod tests {
     }
 
     #[test]
-    fn argon_capabilities_do_not_leak_to_unknown_models() {
+    fn gemini_4_capabilities_do_not_leak_to_unknown_models() {
         for model in ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low"] {
             assert!(uses_thinking_level(model));
             assert!(supports_thinking(model));
             assert!(thinking_by_default(model));
             assert!(keeps_thinking_without_signature(model));
-            assert_eq!(max_output_tokens(model), 65_536);
+            assert_eq!(max_output_tokens(model), GEMINI_ARGON_MAX_OUTPUT_TOKENS);
         }
-        for model in [CLAUDE_OPUS, CLAUDE_OPUS_5_5_HIGH, "gemini-3.8-flash-high", "gemini-4-unknown", "gemini-4-argon-preview"] {
+        for model in ["gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low"] {
+            assert!(uses_thinking_level(model));
+            assert!(supports_thinking(model));
+            assert!(thinking_by_default(model));
+            assert!(keeps_thinking_without_signature(model));
+            assert_eq!(max_output_tokens(model), GEMINI_CARBON_MAX_OUTPUT_TOKENS);
+            assert_eq!(module_of(model), Some(AgModule::Gemini));
+        }
+        for model in ["gemini-4-hydrogen", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"] {
+            assert!(uses_thinking_level(model));
+            assert!(supports_thinking(model));
+            assert!(thinking_by_default(model));
+            assert!(keeps_thinking_without_signature(model));
+            assert_eq!(max_output_tokens(model), GEMINI_ARGON_MAX_OUTPUT_TOKENS);
+            assert_eq!(module_of(model), Some(AgModule::Gemini));
+        }
+        assert_eq!(gemini_tier("gemini-4-hydrogen-xhigh"), Some(THINKING_LEVEL_EXTRA_HIGH));
+        assert_eq!(claude_5_5_tier(CLAUDE_OPUS_5_5_MAX), Some(THINKING_LEVEL_EXTRA_HIGH));
+        assert_eq!(fallback_tier_model(CLAUDE_OPUS_5_5_MAX), Some(CLAUDE_OPUS_5_5_HIGH));
+        for model in [CLAUDE_OPUS, CLAUDE_OPUS_5_5_HIGH, "gemini-3.7-flash-high", "gemini-4-unknown", "gemini-4-argon-preview", "gemini-4-carbon-disabled", "gemini-4-hydrogen-preview"] {
+            assert!(!uses_thinking_level(model));
+        }
+    }
+
+
+    #[test]
+    fn reasoning_variants_follow_exact_model_suffixes() {
+        assert_eq!(split_reasoning_variant("gemini-4-hydrogen-xhigh"),
+            ("gemini-4-hydrogen", Some(ReasoningEffort::XHigh)));
+        assert_eq!(split_reasoning_variant(CLAUDE_OPUS_5_5_MAX),
+            (CLAUDE_OPUS_5_5_BASE, Some(ReasoningEffort::Max)));
+        for model in ["gemini-3.5-flash-lite", "gemini-2.5-flash-thinking"] {
+            assert_eq!(split_reasoning_variant(model), (model, None));
+        }
+        assert_eq!(base_display_name("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"), "Gemini 4 Hydrogen");
+        assert_eq!(base_display_name("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-xhigh"), "gemini-4-hydrogen");
+        assert_eq!(serde_json::to_value(ReasoningEffort::XHigh).unwrap(), "xhigh");
+    }
+
+    #[test]
+    fn flash_3_8_level_capabilities_are_limited_to_known_variants() {
+        for model in [
+            "gemini-3.8-flash", "gemini-3.8-flash-high", "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-low", "gemini-3.8-flash-tiered",
+        ] {
+            let mapped = map_model(model);
+            assert!(uses_thinking_level(&mapped), "{model}");
+            assert_eq!(max_output_tokens(&mapped), 65536);
+        }
+        for model in ["gemini-3.7-flash-high", "gemini-3.8-flash-preview", "gemini-3.9-flash-high"] {
             assert!(!uses_thinking_level(model));
         }
     }

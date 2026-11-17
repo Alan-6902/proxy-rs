@@ -30,15 +30,39 @@ enum BlockKind {
 #[derive(Default)]
 pub struct SseDecoder {
     buf: Vec<u8>,
+    bytes: usize,
+    data_lines: usize,
+    json_frames: usize,
+    non_data_lines: usize,
 }
 
 impl SseDecoder {
+    fn decode_line(&mut self, line: &[u8]) -> Result<Option<Value>, &'static str> {
+        let text = std::str::from_utf8(line).map_err(|_| INVALID_STREAM_ERROR)?.trim();
+        if text.starts_with(DATA_PREFIX) {
+            self.data_lines += 1;
+        } else if !text.is_empty() && !text.starts_with(':') {
+            // SSE 的 event/id/retry 和未知字段允许忽略；只统计，不记录内容。
+            self.non_data_lines += 1;
+        }
+        let value = parse_line(line)?;
+        self.json_frames += usize::from(value.is_some());
+        Ok(value)
+    }
+
+    pub fn log_shape(&self, request_id: &str, attempt: usize) {
+        tracing::info!(request_id, attempt, response_bytes = self.bytes,
+            data_lines = self.data_lines, json_frames = self.json_frames,
+            non_data_lines = self.non_data_lines, pending_bytes = self.buf.len(),
+            "Antigravity 上游流形状");
+    }
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Value>, &'static str> {
+        self.bytes += chunk.len();
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            if let Some(v) = parse_line(&line)? {
+            if let Some(v) = self.decode_line(&line)? {
                 out.push(v);
             }
         }
@@ -48,7 +72,11 @@ impl SseDecoder {
     /// 流结束时处理最后一行（可能没有换行符）
     pub fn finish(&mut self) -> Result<Option<Value>, &'static str> {
         let line = std::mem::take(&mut self.buf);
-        parse_line(&line)
+        let value = self.decode_line(&line)?;
+        if self.data_lines == 0 && self.non_data_lines > 0 {
+            return Err(INVALID_STREAM_ERROR);
+        }
+        Ok(value)
     }
 }
 
@@ -76,23 +104,53 @@ struct Usage {
     cached: i64,
 }
 
+/// 只记录固定字段的存在性和计数，不保留上游正文、错误详情或任意键名。
+#[derive(Debug, Default)]
+struct ResponseShape {
+    frames: usize,
+    candidates: usize,
+    parts: usize,
+    unrecognized_parts: usize,
+    wrapped: bool,
+    usage: bool,
+    feedback: bool,
+    finish_message: bool,
+}
+
+fn diagnostic_reason(reason: &str) -> &'static str {
+    match reason {
+        "STOP" => "STOP",
+        "MAX_TOKENS" => "MAX_TOKENS",
+        "SAFETY" => "SAFETY",
+        "RECITATION" => "RECITATION",
+        "BLOCKLIST" => "BLOCKLIST",
+        "PROHIBITED_CONTENT" => "PROHIBITED_CONTENT",
+        "SPII" => "SPII",
+        "MALFORMED_FUNCTION_CALL" => "MALFORMED_FUNCTION_CALL",
+        "UNEXPECTED_TOOL_CALL" => "UNEXPECTED_TOOL_CALL",
+        "LANGUAGE" => "LANGUAGE",
+        _ => "OTHER",
+    }
+}
+
 pub struct StreamState {
     message_id: String,
     model: String,
     started: bool,
     block_index: usize,
     block: BlockKind,
-    /// 当前 thinking 块结束时要发出的签名
-    pending_signature: Option<String>,
-    /// 空文本 part 携带的签名，等下一个块或流结束时发出
-    trailing_signature: Option<String>,
-    last_signature: Option<String>,
+    /// 原始签名与回复只留在内部；客户端只收到无签名 thinking。
+    signature_context: Option<signatures::SignatureContext>,
+    replay_parts: Vec<Value>,
     used_tool: bool,
     has_text: bool,
     saw_thinking: bool,
     upstream_error: bool,
     finish_reason: Option<String>,
     usage: Usage,
+    completed_usage: Usage,
+    prompt_block: Option<&'static str>,
+    shape: ResponseShape,
 }
 
 impl StreamState {
@@ -104,24 +162,41 @@ impl StreamState {
             started: false,
             block_index: 0,
             block: BlockKind::None,
-            pending_signature: None,
-            trailing_signature: None,
-            last_signature: None,
+            signature_context: None,
+            replay_parts: Vec::new(),
             used_tool: false,
             has_text: false,
             saw_thinking: false,
             upstream_error: false,
             finish_reason: None,
             usage: Usage::default(),
+            completed_usage: Usage::default(),
+            prompt_block: None,
+            shape: ResponseShape::default(),
+        }
+    }
+
+    pub fn with_signature_context(mut self, context: Option<signatures::SignatureContext>) -> Self {
+        self.signature_context = context;
+        self
+    }
+
+    fn total_usage(&self) -> Usage {
+        Usage {
+            input: self.completed_usage.input.saturating_add(self.usage.input),
+            output: self.completed_usage.output.saturating_add(self.usage.output),
+            thinking: self.completed_usage.thinking.saturating_add(self.usage.thinking),
+            cached: self.completed_usage.cached.saturating_add(self.usage.cached),
         }
     }
 
     fn usage_json(&self) -> Value {
+        let usage = self.total_usage();
         json!({
-            "input_tokens": (self.usage.input - self.usage.cached).max(0),
-            "output_tokens": self.usage.output + self.usage.thinking,
-            "output_tokens_details": { "thinking_tokens": self.usage.thinking },
-            "cache_read_input_tokens": self.usage.cached,
+            "input_tokens": (usage.input - usage.cached).max(0),
+            "output_tokens": usage.output.saturating_add(usage.thinking),
+            "output_tokens_details": { "thinking_tokens": usage.thinking },
+            "cache_read_input_tokens": usage.cached,
             "cache_creation_input_tokens": 0,
         })
     }
@@ -152,6 +227,15 @@ impl StreamState {
     /// 处理一个上游响应块
     pub fn process(&mut self, chunk: &Value) -> Vec<SseEvent> {
         let resp = unwrap_response(chunk);
+        self.shape.frames += 1;
+        self.shape.wrapped |= chunk.get("response").is_some();
+        self.shape.usage |= resp.get("usageMetadata").is_some();
+        self.shape.feedback |= resp.get("promptFeedback").is_some();
+        self.shape.candidates += resp.get("candidates").and_then(Value::as_array).map_or(0, Vec::len);
+        if let Some(reason) = resp.pointer("/promptFeedback/blockReason").and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty() && *reason != "BLOCK_REASON_UNSPECIFIED") {
+            self.prompt_block = Some(diagnostic_reason(reason));
+        }
         if resp.get("error").is_some() || chunk.get("error").is_some() {
             self.upstream_error = true;
         }
@@ -170,8 +254,14 @@ impl StreamState {
         }
         let mut events = self.message_start();
         let candidate = &resp["candidates"][0];
+        self.shape.finish_message |= candidate.get("finishMessage").is_some();
         if let Some(parts) = candidate["content"]["parts"].as_array() {
+            self.shape.parts += parts.len();
             for part in parts {
+                if part.get("text").is_none() && part.get("functionCall").is_none()
+                    && part.get("thoughtSignature").is_none() && part.get("thought_signature").is_none() {
+                    self.shape.unrecognized_parts += 1;
+                }
                 events.extend(self.process_part(part));
             }
         }
@@ -202,34 +292,13 @@ impl StreamState {
         if self.block == BlockKind::None {
             return Vec::new();
         }
-        let mut events = Vec::new();
-        if self.block == BlockKind::Thinking
-            && let Some(sig) = self.pending_signature.take() {
-                events.push(self.delta(json!({ "type": "signature_delta", "signature": sig })));
-            }
-        events.push(SseEvent::new(
+        let events = vec![SseEvent::new(
             "content_block_stop",
             json!({ "type": "content_block_stop", "index": self.block_index }),
-        ));
+        )];
         self.block_index += 1;
         self.block = BlockKind::None;
         events
-    }
-
-    /// 只携带签名的空 thinking 块：让客户端下一轮把签名回传
-    fn signature_carrier(&mut self, sig: String) -> Vec<SseEvent> {
-        let mut events = self.start_block(BlockKind::Thinking, json!({ "type": "thinking", "thinking": "" }));
-        events.push(self.delta(json!({ "type": "thinking_delta", "thinking": "" })));
-        self.pending_signature = Some(sig);
-        events.extend(self.end_block());
-        events
-    }
-
-    fn flush_trailing(&mut self) -> Vec<SseEvent> {
-        match self.trailing_signature.take() {
-            Some(sig) => self.signature_carrier(sig),
-            None => Vec::new(),
-        }
     }
 
     fn process_part(&mut self, part: &Value) -> Vec<SseEvent> {
@@ -239,55 +308,58 @@ impl StreamState {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some(sig) = &signature {
-            self.last_signature = Some(sig.clone());
-        }
-
         if let Some(fc) = part.get("functionCall") {
-            let mut events = self.flush_trailing();
-            events.extend(self.function_call(fc, signature));
-            return events;
+            return self.function_call(fc, signature);
         }
         let Some(text) = part.get("text").and_then(Value::as_str) else {
             return Vec::new();
         };
-        if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
+        let thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+        // 无签名分片累计到签名帧为止；已签名 part 不能再合并或改写。
+        if let Some(previous) = self.replay_parts.last_mut().filter(|previous| {
+            previous.get("text").is_some() && (previous["thought"] == true) == thought
+                && previous.get("thoughtSignature").is_none()
+        }) {
+            let joined = format!("{}{}", previous["text"].as_str().unwrap_or_default(), text);
+            previous["text"] = json!(joined);
+            if let Some(sig) = &signature {
+                previous["thoughtSignature"] = json!(sig);
+            }
+        } else if !text.is_empty() || signature.is_some() {
+            let mut saved = json!({ "text": text });
+            if thought {
+                saved["thought"] = json!(true);
+            }
+            if let Some(sig) = &signature {
+                saved["thoughtSignature"] = json!(sig);
+            }
+            self.replay_parts.push(saved);
+        }
+        if thought {
             self.thinking(text, signature)
         } else {
             self.text(text, signature)
         }
     }
 
-    fn thinking(&mut self, text: &str, signature: Option<String>) -> Vec<SseEvent> {
-        let mut events = self.flush_trailing();
-        if text.is_empty() && signature.is_none() {
-            return events;
+    fn thinking(&mut self, text: &str, _signature: Option<String>) -> Vec<SseEvent> {
+        if text.is_empty() {
+            return Vec::new();
         }
+        let mut events = Vec::new();
         if self.block != BlockKind::Thinking {
-            events.extend(self.start_block(BlockKind::Thinking, json!({ "type": "thinking", "thinking": "" })));
+            events.extend(self.start_block(BlockKind::Thinking, json!({ "type": "thinking", "thinking": "", "signature": "" })));
         }
-        if !text.is_empty() {
-            self.saw_thinking = true;
-            events.push(self.delta(json!({ "type": "thinking_delta", "thinking": text })));
-        }
-        if signature.is_some() {
-            self.pending_signature = signature;
-        }
+        self.saw_thinking = true;
+        events.push(self.delta(json!({ "type": "thinking_delta", "thinking": text })));
         events
     }
 
-    fn text(&mut self, text: &str, signature: Option<String>) -> Vec<SseEvent> {
+    fn text(&mut self, text: &str, _signature: Option<String>) -> Vec<SseEvent> {
         if text.is_empty() {
-            if signature.is_some() {
-                self.trailing_signature = signature;
-            }
             return Vec::new();
         }
-        let mut events = self.flush_trailing();
-        if let Some(sig) = signature {
-            // 签名放在正文前的空 thinking 块里，正文保持纯文本
-            events.extend(self.signature_carrier(sig));
-        }
+        let mut events = Vec::new();
         if self.block != BlockKind::Text {
             events.extend(self.start_block(BlockKind::Text, json!({ "type": "text", "text": "" })));
         }
@@ -312,15 +384,18 @@ impl StreamState {
                 let hex = uuid::Uuid::new_v4().simple().to_string();
                 format!("toolu_{}", &hex[..24])
             });
-        // 客户端不会回传 tool_use 上的签名，先记下来等下一轮回放
-        if let Some(sig) = signature.as_ref().or(self.last_signature.as_ref()) {
-            signatures::remember(&id, sig);
+        let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+        let signature = signature.or_else(|| self.replay_parts.iter().rev()
+            .find_map(|part| part.get("thoughtSignature").and_then(Value::as_str).map(str::to_string)));
+        let mut saved = json!({ "functionCall": { "name": name, "args": args, "id": id } });
+        if let Some(sig) = signature {
+            saved["thoughtSignature"] = json!(sig);
         }
+        self.replay_parts.push(saved);
         let mut events = self.start_block(
             BlockKind::Tool,
             json!({ "type": "tool_use", "id": id, "name": name, "input": {} }),
         );
-        let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
         events.push(self.delta(json!({ "type": "input_json_delta", "partial_json": args.to_string() })));
         events.extend(self.end_block());
         events
@@ -340,16 +415,21 @@ impl StreamState {
 
     /// 续跑段接在同一条消息后面：上一段的结束原因作废，等新一段自己给
     pub fn begin_continuation(&mut self) {
+        self.completed_usage = self.total_usage();
+        self.usage = Usage::default();
+        self.saw_thinking = false;
         self.finish_reason = None;
+        // 续跑改变了生成输入，不把两段回复的签名缓存为同一个原始前缀。
+        self.signature_context = None;
     }
 
-    /// 上游正常结束，但只有思考、没有正文或工具调用：可以续跑一次
+    /// 只有明确正常结束的思考段才能续跑；截断、拦截和额度耗尽不能当成正常结束。
     pub fn thinking_only(&self) -> bool {
         (self.saw_thinking || self.usage.thinking > 0)
             && !self.has_content()
             && !self.upstream_error
-            // 输出额度已经用完：续跑大概率再撞上限，直接按失败返回
-            && self.finish_reason.as_deref() != Some(FINISH_MAX_TOKENS)
+            && self.prompt_block.is_none()
+            && self.finish_reason.as_deref() == Some(FINISH_STOP)
     }
 
     pub fn thinking_tokens(&self) -> i64 {
@@ -357,10 +437,13 @@ impl StreamState {
     }
 
     pub fn log_outcome(&self, error: Option<&str>) {
+        let usage = self.total_usage();
         tracing::info!(
             request_id = %self.message_id, model = %self.model,
-            candidate_tokens = self.usage.output, thinking_tokens = self.usage.thinking,
-            finish_reason = ?self.finish_reason, has_content = self.has_content(), error,
+            candidate_tokens = usage.output, thinking_tokens = usage.thinking,
+            finish_reason = ?self.finish_reason.as_deref().map(diagnostic_reason),
+            prompt_block = ?self.prompt_block, shape = ?self.shape,
+            has_content = self.has_content(), error,
             "Antigravity 生成结束"
         );
     }
@@ -370,16 +453,22 @@ impl StreamState {
         if self.upstream_error {
             return Err("上游返回生成错误");
         }
-        if !self.has_content() {
-            return Err(EMPTY_RESPONSE_ERROR);
+        if self.prompt_block.is_some() {
+            return Err("上游拦截了生成请求");
+        }
+        if self.finish_reason.is_none() {
+            return Err("上游缺少生成结束标记，响应可能已截断");
         }
         if !matches!(self.finish_reason.as_deref(), Some(FINISH_STOP | FINISH_MAX_TOKENS)) {
             return Err("上游未正常结束生成，响应可能不完整");
         }
+        if !self.has_content() {
+            return Err(EMPTY_RESPONSE_ERROR);
+        }
         let mut events = self.message_start();
-        // 收尾时的尾随签名后面已无块：不再补空 thinking 块，避免客户端把它当成最后一条消息、读不到正文。
-        // 文本上的签名上游不做校验，丢弃不影响下一轮。
-        self.trailing_signature = None;
+        if let Some(context) = self.signature_context.take() {
+            context.remember(&self.replay_parts);
+        }
         events.extend(self.end_block());
         let stop_reason = if self.used_tool {
             STOP_TOOL_USE
@@ -488,7 +577,8 @@ mod tests {
         assert_eq!(events.last().unwrap().event, "message_stop");
         let content = msg["content"].as_array().unwrap();
         assert_eq!(content.len(), 2);
-        assert_eq!(content[0], json!({ "type": "thinking", "thinking": "hmm", "signature": "sig-abcdefghijk" }));
+        assert_eq!(content[0], json!({ "type": "thinking", "thinking": "hmm", "signature": "" }));
+        assert!(!events.iter().any(|event| event.data["delta"]["type"] == "signature_delta"));
         assert_eq!(content[1], json!({ "type": "text", "text": "Hello" }));
         assert_eq!(msg["stop_reason"], "end_turn");
         assert_eq!(msg["usage"]["input_tokens"], 60);
@@ -506,7 +596,8 @@ mod tests {
         assert_eq!(block["id"], "call_9");
         assert_eq!(block["input"], json!({ "p": "a" }));
         assert_eq!(msg["stop_reason"], "tool_use");
-        assert_eq!(signatures::lookup("call_9").as_deref(), Some("sig-tool-0123456"));
+        assert!(block.get("signature").is_none());
+        assert!(block.get("thoughtSignature").is_none());
     }
 
     #[test]
@@ -514,9 +605,7 @@ mod tests {
         let (_, msg) = run(&[json!({ "response": { "candidates": [{ "content": { "parts": [
             { "text": "answer", "thoughtSignature": "sig-text-0123456" }
         ]}, "finishReason": "MAX_TOKENS" }]}})]);
-        assert_eq!(msg["content"][0]["type"], "thinking");
-        assert_eq!(msg["content"][0]["signature"], "sig-text-0123456");
-        assert_eq!(msg["content"][1]["text"], "answer");
+        assert_eq!(msg["content"], json!([{ "type": "text", "text": "answer" }]));
         assert_eq!(msg["stop_reason"], "max_tokens");
     }
 
@@ -540,8 +629,7 @@ mod tests {
             { "functionCall": { "name": "read", "args": {}, "id": "call_trailing" } }
         ]}, "finishReason": "STOP" }]}})]);
         let types: Vec<_> = msg["content"].as_array().unwrap().iter().map(|b| b["type"].clone()).collect();
-        assert_eq!(types, [json!("text"), json!("thinking"), json!("tool_use")]);
-        assert_eq!(msg["content"][1]["signature"], "sig-trailing-0123456");
+        assert_eq!(types, [json!("text"), json!("tool_use")]);
     }
 
     #[test]
@@ -576,8 +664,231 @@ mod tests {
     }
 
     #[test]
+    fn decoder_distinguishes_non_sse_empty_and_valid_streams() {
+        for body in [b"{\"error\":\"secret\"}".as_slice(), b"<html>secret</html>\n"] {
+            let mut decoder = SseDecoder::default();
+            assert!(decoder.feed(body).unwrap().is_empty());
+            assert_eq!(decoder.finish(), Err(INVALID_STREAM_ERROR));
+            assert_eq!(decoder.bytes, body.len());
+            assert_eq!(decoder.json_frames, 0);
+            assert!(decoder.non_data_lines > 0);
+        }
+        let mut decoder = SseDecoder::default();
+        decoder.feed(b": keepalive\n\n").unwrap();
+        assert_eq!(decoder.finish(), Ok(None));
+        assert_eq!(decoder.non_data_lines, 0);
+        let mut decoder = SseDecoder::default();
+        decoder.feed(b"event: message\nid: 1\nretry: 100\ndata: {\"candidates\":[]}").unwrap();
+        assert!(decoder.finish().unwrap().is_some());
+        assert_eq!(decoder.json_frames, 1);
+        assert_eq!(decoder.data_lines, 1);
+    }
+
+    #[test]
+    fn blocked_and_truncated_responses_are_distinct_and_never_continue() {
+        let mut blocked = StreamState::new("model");
+        blocked.process(&json!({ "promptFeedback": { "blockReason": "SAFETY", "blockReasonMessage": "secret" } }));
+        assert_eq!(blocked.finish().unwrap_err(), "上游拦截了生成请求");
+        assert_eq!(blocked.prompt_block, Some("SAFETY"));
+        assert!(!blocked.thinking_only());
+        for reason in [None, Some("SAFETY"), Some("MAX_TOKENS"), Some("untrusted secret")] {
+            let mut state = StreamState::new("model");
+            let mut candidate = json!({ "content": { "parts": [{ "thought": true, "text": "secret" }] } });
+            if let Some(reason) = reason { candidate["finishReason"] = json!(reason); }
+            state.process(&json!({ "candidates": [candidate] }));
+            assert!(!state.thinking_only());
+            assert!(state.finish().is_err());
+        }
+        assert_eq!(diagnostic_reason("untrusted secret"), "OTHER");
+    }
+
+    #[test]
+    fn continuation_usage_accumulates_without_recounting_partial_frames() {
+        let mut state = StreamState::new("model");
+        state.process(&json!({ "candidates": [{ "finishReason": "STOP" }],
+            "usageMetadata": { "promptTokenCount": 100, "cachedContentTokenCount": 40, "thoughtsTokenCount": 30 } }));
+        assert!(state.thinking_only());
+        state.begin_continuation();
+        // 新段尚未输出不能借用上一段的思考状态再续跑。
+        state.process(&json!({ "candidates": [{ "finishReason": "STOP" }] }));
+        assert!(!state.thinking_only());
+        state.process(&json!({ "usageMetadata": { "promptTokenCount": 100, "thoughtsTokenCount": 5 } }));
+        state.process(&json!({ "usageMetadata": { "thoughtsTokenCount": 8 } }));
+        state.process(&json!({ "candidates": [{ "content": { "parts": [{ "text": "answer" }] }, "finishReason": "STOP" }],
+            "usageMetadata": { "candidatesTokenCount": 7, "cachedContentTokenCount": 50 } }));
+        let usage = state.usage_json();
+        assert_eq!(usage["input_tokens"], 110);
+        assert_eq!(usage["cache_read_input_tokens"], 90);
+        assert_eq!(usage["output_tokens"], 45);
+        assert_eq!(usage["output_tokens_details"]["thinking_tokens"], 38);
+    }
+
+    #[test]
     fn malformed_sse_is_reported() {
         let mut decoder = SseDecoder::default();
         assert!(decoder.feed(b"data: {broken}\n").is_err());
+    }
+
+    #[test]
+    fn private_signatures_roundtrip_thinking_text_and_parallel_tools() {
+        use crate::anthropic::types::MessagesRequest;
+        use super::super::converter;
+
+        for model in ["claude-opus-5-5-high", "gemini-4-carbon-high"] {
+            let body = json!({
+                "model": model, "max_tokens": 128000, "thinking": { "type": "adaptive" },
+                "metadata": { "user_id": format!("user_test_session_roundtrip-{model}") },
+                "messages": [{ "role": "user", "content": "read two files" }],
+            });
+            let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
+            let mut initial = converter::convert(&request, &body);
+            let context = signatures::prepare(&mut initial.envelope, &initial.model, 41, initial.session_key.as_deref());
+            let mut st = StreamState::new(model).with_signature_context(context);
+            let mut events = Vec::new();
+            for part in [
+                json!({ "text": "think", "thought": true }),
+                json!({ "text": "ing", "thought": true, "thoughtSignature": "sig-private-thinking" }),
+                json!({ "text": "read " }),
+                json!({ "text": "files", "thoughtSignature": "sig-private-text" }),
+                json!({ "functionCall": { "name": "read", "args": { "p": "a" }, "id": format!("call-a-{model}") },
+                    "thoughtSignature": "sig-private-tool-a" }),
+                json!({ "functionCall": { "name": "read", "args": { "p": "b" }, "id": format!("call-b-{model}") },
+                    "thoughtSignature": "sig-private-tool-b" }),
+            ] {
+                events.extend(st.process(&json!({ "candidates": [{ "content": { "parts": [part] } }] })));
+            }
+            events.extend(st.process(&json!({ "candidates": [{ "finishReason": "STOP" }] })));
+            events.extend(st.finish().unwrap());
+            let response = aggregate(&events);
+            assert!(!serde_json::to_string(&events.iter().map(|event| &event.data).collect::<Vec<_>>()).unwrap().contains("sig-private"));
+            assert_eq!(response["content"][0]["thinking"], "thinking");
+            assert_eq!(response["content"][1]["text"], "read files");
+
+            // Magpie 转到别的上游再回来时可剥掉无签名 thinking；正文和工具调用仍可定位回复。
+            let public: Vec<Value> = response["content"].as_array().unwrap().iter()
+                .filter(|block| block["type"] != "thinking").cloned().collect();
+            let mut next_body = body.clone();
+            next_body["messages"].as_array_mut().unwrap().extend([
+                json!({ "role": "assistant", "content": public }),
+                json!({ "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": format!("call-a-{model}"), "content": "a" },
+                    { "type": "tool_result", "tool_use_id": format!("call-b-{model}"), "content": "b" }
+                ] }),
+            ]);
+            let next_request: MessagesRequest = serde_json::from_value(next_body.clone()).unwrap();
+            let mut next = converter::convert(&next_request, &next_body);
+            let next_context = signatures::prepare(&mut next.envelope, &next.model, 41, next.session_key.as_deref());
+            let restored = &next.envelope["request"]["contents"][1]["parts"];
+            assert_eq!(restored[0]["thoughtSignature"], "sig-private-thinking");
+            assert_eq!(restored[1]["thoughtSignature"], "sig-private-text");
+            assert_eq!(restored[2]["thoughtSignature"], "sig-private-tool-a");
+            assert_eq!(restored[3]["thoughtSignature"], "sig-private-tool-b");
+            assert_eq!(next.envelope["request"]["contents"][2]["parts"].as_array().unwrap().len(), 2);
+
+            // 继续第二次工具循环，验证签名恢复后的前缀仍然稳定。
+            let mut next_st = StreamState::new(model).with_signature_context(next_context);
+            let mut second_events = next_st.process(&json!({ "candidates": [{ "content": { "parts": [
+                { "functionCall": { "name": "read", "args": { "p": "c" }, "id": format!("call-c-{model}") },
+                    "thoughtSignature": "sig-private-tool-c" }
+            ] }, "finishReason": "STOP" }] }));
+            second_events.extend(next_st.finish().unwrap());
+            next_body["messages"].as_array_mut().unwrap().push(json!({ "role": "assistant", "content": aggregate(&second_events)["content"] }));
+            let final_request: MessagesRequest = serde_json::from_value(next_body.clone()).unwrap();
+            let mut final_out = converter::convert(&final_request, &next_body);
+            signatures::prepare(&mut final_out.envelope, &final_out.model, 41, final_out.session_key.as_deref());
+            let last = final_out.envelope["request"]["contents"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["parts"][0]["thoughtSignature"], "sig-private-tool-c");
+        }
+    }
+
+    #[test]
+    fn private_text_signature_and_failed_reply_are_not_exposed() {
+        let mut envelope = json!({ "request": { "contents": [{ "role": "user", "parts": [{ "text": "text-only-test" }] }] } });
+        let context = signatures::prepare(&mut envelope, "model", 51, Some("meta:text-only-test"));
+        let mut st = StreamState::new("model").with_signature_context(context);
+        let mut events = st.process(&json!({ "candidates": [{ "content": { "parts": [
+            { "text": "answer", "thoughtSignature": "sig-private-plain-text" }
+        ] }, "finishReason": "STOP" }] }));
+        events.extend(st.finish().unwrap());
+        assert_eq!(aggregate(&events)["content"], json!([{ "type": "text", "text": "answer" }]));
+        envelope["request"]["contents"].as_array_mut().unwrap().push(json!({ "role": "model", "parts": [{ "text": "answer" }] }));
+        signatures::prepare(&mut envelope, "model", 51, Some("meta:text-only-test"));
+        assert_eq!(envelope["request"]["contents"][1]["parts"][0]["thoughtSignature"], "sig-private-plain-text");
+
+        for continuation in [false, true] {
+            let session = format!("meta:failed-reply-{continuation}");
+            let mut envelope = json!({ "request": { "contents": [{ "role": "user", "parts": [{ "text": "failed" }] }] } });
+            let context = signatures::prepare(&mut envelope, "model", 52, Some(&session));
+            let mut st = StreamState::new("model").with_signature_context(context);
+            st.process(&json!({ "candidates": [{ "content": { "parts": [{ "text": "partial", "thoughtSignature": "sig-private-failed" }] } }] }));
+            if continuation {
+                st.begin_continuation();
+                st.process(&json!({ "candidates": [{ "finishReason": "STOP" }] }));
+                assert!(st.finish().is_ok());
+            } else {
+                assert!(st.finish().is_err());
+            }
+            envelope["request"]["contents"].as_array_mut().unwrap().push(json!({ "role": "model", "parts": [{ "text": "partial" }] }));
+            signatures::prepare(&mut envelope, "model", 52, Some(&session));
+            assert!(envelope["request"]["contents"][1]["parts"][0].get("thoughtSignature").is_none());
+        }
+    }
+
+    #[test]
+    fn private_replay_preserves_separately_signed_parts_and_text_whitespace() {
+        use crate::anthropic::types::MessagesRequest;
+        use super::super::converter;
+
+        // Claude 上游只认一个 thinking 块：两个独立签名的 thought 回放前合并，保留最后签名；
+        // 文本分片和签名载体原样保留。
+        for (case, model, parts, expected) in [
+            ("separate-signatures-claude", "claude-opus-5-5-high", vec![
+                json!({ "text": "a", "thought": true, "thoughtSignature": "sig-private-thought-a" }),
+                json!({ "text": "b", "thought": true, "thoughtSignature": "sig-private-thought-b" }),
+                json!({ "text": "answer ", "thoughtSignature": "sig-private-text-a" }),
+                json!({ "text": "here", "thoughtSignature": "sig-private-text-b" }),
+            ], vec![
+                json!({ "text": "ab", "thought": true, "thoughtSignature": "sig-private-thought-b" }),
+                json!({ "text": "answer ", "thoughtSignature": "sig-private-text-a" }),
+                json!({ "text": "here", "thoughtSignature": "sig-private-text-b" }),
+            ]),
+            ("separate-signatures-gemini", "gemini-4-carbon-high", vec![
+                json!({ "text": "a", "thought": true, "thoughtSignature": "sig-private-thought-a" }),
+                json!({ "text": "b", "thought": true, "thoughtSignature": "sig-private-thought-b" }),
+                json!({ "text": "answer ", "thoughtSignature": "sig-private-text-a" }),
+                json!({ "text": "here", "thoughtSignature": "sig-private-text-b" }),
+            ], vec![
+                json!({ "text": "a", "thought": true, "thoughtSignature": "sig-private-thought-a" }),
+                json!({ "text": "b", "thought": true, "thoughtSignature": "sig-private-thought-b" }),
+                json!({ "text": "answer ", "thoughtSignature": "sig-private-text-a" }),
+                json!({ "text": "here", "thoughtSignature": "sig-private-text-b" }),
+            ]),
+            ("whitespace-between-blocks", "claude-opus-5-5-high", vec![
+                json!({ "text": "a ", "thoughtSignature": "sig-private-text-before" }),
+                json!({ "text": "hmm", "thought": true, "thoughtSignature": "sig-private-middle-thought" }),
+                json!({ "text": " b", "thoughtSignature": "sig-private-text-after" }),
+            ], vec![
+                json!({ "text": "hmm", "thought": true, "thoughtSignature": "sig-private-middle-thought" }),
+                json!({ "text": "a ", "thoughtSignature": "sig-private-text-before" }),
+                json!({ "text": " b", "thoughtSignature": "sig-private-text-after" }),
+            ]),
+        ] {
+            let mut body = json!({
+                "model": model, "max_tokens": 128000, "thinking": { "type": "adaptive" },
+                "metadata": { "user_id": format!("user_test_session_{case}") },
+                "messages": [{ "role": "user", "content": case }],
+            });
+            let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
+            let mut initial = converter::convert(&request, &body);
+            let context = signatures::prepare(&mut initial.envelope, &initial.model, 71, initial.session_key.as_deref());
+            let mut st = StreamState::new(model).with_signature_context(context);
+            let mut events = st.process(&json!({ "candidates": [{ "content": { "parts": parts }, "finishReason": "STOP" }] }));
+            events.extend(st.finish().unwrap());
+            body["messages"].as_array_mut().unwrap().push(json!({ "role": "assistant", "content": aggregate(&events)["content"] }));
+            let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
+            let mut next = converter::convert(&request, &body);
+            signatures::prepare(&mut next.envelope, &next.model, 71, next.session_key.as_deref());
+            assert_eq!(next.envelope["request"]["contents"][1]["parts"], json!(expected), "{case}");
+        }
     }
 }

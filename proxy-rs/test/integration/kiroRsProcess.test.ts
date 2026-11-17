@@ -1,7 +1,10 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { realpathSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { resolve } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { PassThrough } from 'node:stream'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   KiroRsProcess,
   checkPortFree,
@@ -62,7 +65,153 @@ function make(
   return proc
 }
 
+function controlled(
+  port: number,
+  options: Partial<ConstructorParameters<typeof KiroRsProcess>[0]> = {}
+) {
+  const children: ChildProcess[] = []
+  const states: KiroRsState[] = []
+  const spawnImpl = vi.fn(() => {
+    const child = Object.assign(new EventEmitter(), {
+      pid: children.length + 1000,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: vi.fn((signal: NodeJS.Signals) => {
+        setImmediate(() => {
+          Object.assign(child, { signalCode: signal })
+          child.emit('exit', null, signal)
+        })
+        return true
+      })
+    }) as unknown as ChildProcess
+    children.push(child)
+    return child
+  })
+  const proc = new KiroRsProcess({
+    binary: process.execPath,
+    configPath: 'config.json',
+    dbPath: FAKE,
+    service: 'qoder-rs',
+    host: '127.0.0.1',
+    port,
+    adminApiKey: 'admin-key',
+    startTimeoutMs: 400,
+    stopGraceMs: 100,
+    onStateChange: (state) => states.push(state),
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ service: 'qoder', databasePath: realpathSync(FAKE) })),
+    ...options,
+    spawnImpl: spawnImpl as unknown as typeof spawn
+  })
+  processes.push(proc)
+  return { proc, spawnImpl, states, children }
+}
+
 describe('KiroRsProcess', () => {
+  it('并发启动只创建一个子进程，运行中再次启动不重复创建', async () => {
+    const { proc, spawnImpl } = controlled(await freePort())
+    await Promise.all([proc.start(), proc.start(), proc.start()])
+    await proc.start()
+    expect(spawnImpl).toHaveBeenCalledTimes(1)
+    expect(proc.currentState).toBe('running')
+  })
+
+  it('启动超时和随后的退出只安排一次重启', async () => {
+    const { proc, states } = controlled(await freePort(), {
+      fetchImpl: async () => {
+        throw new Error('尚未就绪')
+      }
+    })
+    await expect(proc.start()).rejects.toThrow(/启动超时/)
+    await waitFor(() => states.includes('restarting'))
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(states.filter((state) => state === 'restarting')).toHaveLength(1)
+  })
+
+  it('停止后迟到的健康检查成功不会把状态改回运行中', async () => {
+    let complete!: (response: Response) => void
+    const fetchImpl = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          complete = resolve
+        })
+    )
+    const { proc, spawnImpl } = controlled(await freePort(), { fetchImpl })
+    const started = proc.start().catch(() => {})
+    await waitFor(() => fetchImpl.mock.calls.length > 0)
+    await proc.stop()
+    complete(new Response(JSON.stringify({ service: 'qoder', databasePath: realpathSync(FAKE) })))
+    await started
+    expect(proc.currentState).toBe('stopped')
+    expect(spawnImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('等待钥匙串授权超过普通启动时限时保留同一个进程', async () => {
+    let ready = false
+    const { proc, spawnImpl, children } = controlled(await freePort(), {
+      fetchImpl: async () => {
+        if (!ready) throw new Error('尚未授权')
+        return new Response(JSON.stringify({ service: 'qoder', databasePath: realpathSync(FAKE) }))
+      }
+    })
+    const started = proc.start()
+    await waitFor(() => children.length === 1)
+    children[0].stdout!.emit('data', '[QoderStartup] keychain-access-start\n')
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    expect(children[0].kill).not.toHaveBeenCalled()
+    children[0].stdout!.emit('data', '[QoderStartup] keychain-access-ready\n')
+    ready = true
+    await started
+    expect(spawnImpl).toHaveBeenCalledTimes(1)
+    expect(proc.currentState).toBe('running')
+  })
+
+  it('钥匙串等待超时后不再自动创建授权请求', async () => {
+    const { proc, states, children } = controlled(await freePort(), {
+      keychainTimeoutMs: 300,
+      fetchImpl: async () => {
+        throw new Error('尚未授权')
+      }
+    })
+    const rejected = expect(proc.start()).rejects.toThrow(/钥匙串超时/)
+    await waitFor(() => children.length === 1)
+    children[0].stdout!.emit('data', '[QoderStartup] keychain-access-start\n')
+    await rejected
+    expect(proc.currentState).toBe('failed')
+    expect(states).not.toContain('restarting')
+    expect(children[0].kill).toHaveBeenCalledTimes(1)
+  })
+
+  it('停止发生在端口检查期间也不会再创建子进程', async () => {
+    const { proc, spawnImpl } = controlled(await freePort())
+    const started = proc.start().catch(() => {})
+    await proc.stop()
+    await started
+    expect(spawnImpl).not.toHaveBeenCalled()
+    expect(proc.currentState).toBe('stopped')
+  })
+
+  it('钥匙串读取失败后停止自动重启，等待用户主动重试', async () => {
+    const { proc, states, children } = controlled(await freePort(), {
+      fetchImpl: async () => {
+        throw new Error('尚未就绪')
+      }
+    })
+    const started = proc.start()
+    const rejected = expect(started).rejects.toThrow(/钥匙串/)
+    await waitFor(() => children.length === 1)
+    children[0].stdout!.emit('data', '[QoderStartup] keychain-access-start\n')
+    children[0].stdout!.emit('data', '[QoderStartup] keychain-access-failed\n')
+    Object.assign(children[0], { exitCode: 1 })
+    children[0].emit('exit', 1, null)
+    await rejected
+    expect(proc.currentState).toBe('failed')
+    expect(states).not.toContain('restarting')
+  })
+
   it('两个服务分别健康检查，停止 AG 不影响 Kiro', async () => {
     const kiro = make(await freePort())
     const ag = make(await freePort(), { antigravity: true })

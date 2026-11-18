@@ -34,7 +34,14 @@ const REAUTH_REQUIRED: &str = "refresh token 已失效，请重新登录";
 const BANNED_PREFIX: &str = "上游判定账号违反条款，已自动停用";
 /// 人工验证不会自愈：账号退出选号，等用户在浏览器完成验证后点「刷新」恢复
 const VALIDATION_REQUIRED_PREFIX: &str = "上游要求人工验证，已暂停该账号；在浏览器完成验证后点「刷新」恢复";
-const FORBIDDEN_PREFIX: &str = "上游拒绝访问（403），账号暂停 30 分钟";
+const FORBIDDEN_PREFIX: &str = "上游拒绝访问（403），账号暂停";
+const TIER_MISMATCH_PREFIX: &str = "上游档位与请求不符（403），已改用实际档位";
+
+/// 冷却时长的中文描述：整分钟按分钟写，否则按秒
+fn describe_secs(secs: f64) -> String {
+    let secs = secs.round() as u64;
+    if secs >= 60 && secs % 60 == 0 { format!("{} 分钟", secs / 60) } else { format!("{secs} 秒") }
+}
 
 /// 需要用户动手才能恢复的错误状态（重新登录 / 完成人工验证），期间不参与选号
 fn needs_manual_action(last_error: Option<&str>) -> bool {
@@ -141,6 +148,8 @@ pub struct AntigravityProvider {
     /// 账号 → 冷却到期时刻；403 这类账号级问题，所有模型一起停
     account_cooldowns: Mutex<HashMap<i64, Instant>>,
     failure_streaks: Mutex<HashMap<(i64, String), FailureStreak>>,
+    /// 账号 → (连续 403 次数, 最近一次)；用于 403 阶梯冷却，成功即清零
+    forbidden_streaks: Mutex<HashMap<i64, (usize, Instant)>>,
     /// 会话指纹 → (账号, 最近使用)；同一会话尽量固定在一个账号上
     sticky_sessions: Mutex<HashMap<String, (i64, Instant)>>,
     /// 账号 → 上次把 last_used_ms 写进库的时刻
@@ -177,6 +186,7 @@ impl AntigravityProvider {
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
             failure_streaks: Mutex::new(HashMap::new()),
+            forbidden_streaks: Mutex::new(HashMap::new()),
             sticky_sessions: Mutex::new(HashMap::new()),
             last_used_flushed: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
@@ -471,6 +481,28 @@ impl AntigravityProvider {
 
     fn clear_failures(&self, id: i64, model: &str) {
         self.failure_streaks.lock().remove(&(id, model.to_string()));
+        self.forbidden_streaks.lock().remove(&id);
+    }
+
+    /// 其它 403 的冷却秒数：按该账号连续 403 次数阶梯递增，久未再犯从第一档算
+    fn forbidden_cooldown(&self, id: i64) -> f64 {
+        let now = Instant::now();
+        let mut streaks = self.forbidden_streaks.lock();
+        let (count, last) = streaks.entry(id).or_insert((0, now));
+        if now.duration_since(*last) > Duration::from_secs(FAILURE_COUNT_TTL_SECS) {
+            *count = 0;
+        }
+        let step = *count;
+        *count += 1;
+        *last = now;
+        ladder_secs(FORBIDDEN_COOLDOWN_SECS, step)
+    }
+
+    /// 其它 403：账号级阶梯冷却，返回写进错误状态的提示
+    fn forbidden_with_cooldown(&self, id: i64, detail: &UpstreamError) -> String {
+        let secs = self.forbidden_cooldown(id);
+        self.cool_down_account(id, secs);
+        format!("{FORBIDDEN_PREFIX} {}：{detail}", describe_secs(secs))
     }
 
     /// 403：封号直接停用；要求人工验证的账号退出选号并把验证地址写进错误（不会自愈，冷却没有意义）；
@@ -488,10 +520,17 @@ impl AntigravityProvider {
                 Some(url) => format!("{VALIDATION_REQUIRED_PREFIX}；验证地址：{url}"),
                 None => format!("{VALIDATION_REQUIRED_PREFIX}：{detail}"),
             },
-            ForbiddenKind::Other => {
-                self.cool_down_account(account.id, FORBIDDEN_COOLDOWN_SECS);
-                format!("{FORBIDDEN_PREFIX}：{detail}")
-            }
+            ForbiddenKind::TierMismatch => match client::resolved_tier(&detail.body) {
+                // 写回实际档位后下次请求即带正确的 userTier，不冷却
+                Some(tier) => {
+                    if let Err(e) = self.store.update_project(account.id, None, Some(&tier)) {
+                        tracing::warn!("更新 Antigravity 账号 #{} 档位失败: {e}", account.id);
+                    }
+                    format!("{TIER_MISMATCH_PREFIX} {tier}：{detail}")
+                }
+                None => self.forbidden_with_cooldown(account.id, detail),
+            },
+            ForbiddenKind::Other => self.forbidden_with_cooldown(account.id, detail),
         };
         tracing::warn!("Antigravity 账号 #{}（{}）{message}", account.id, account.email);
         if let Err(e) = self.store.set_error(account.id, Some(&message)) {
@@ -988,6 +1027,7 @@ impl AntigravityProvider {
         self.cooldowns.lock().retain(|(aid, _), _| *aid != id);
         self.account_cooldowns.lock().remove(&id);
         self.failure_streaks.lock().retain(|(aid, _), _| *aid != id);
+        self.forbidden_streaks.lock().remove(&id);
     }
 
     pub fn oauth_status(&self, session_id: &str) -> Option<OAuthSessionView> {
@@ -1577,6 +1617,32 @@ mod tests {
         p.handle_forbidden(&accounts[0], &UpstreamError { status: 403, body: "permission denied".into() });
         assert!(p.is_cooling(ids[0], "m"));
         assert!(p.is_cooling(ids[0], "other-model"));
+        assert!(p.store.get(ids[0]).unwrap().unwrap().last_error.unwrap().contains("暂停 1 分钟"));
+    }
+
+    #[test]
+    fn forbidden_cooldown_escalates_and_resets_on_success() {
+        let (_db, p, ids) = provider_with_accounts(&["a@x"]);
+        let id = ids[0];
+        assert_eq!(p.forbidden_cooldown(id), 60.0);
+        assert_eq!(p.forbidden_cooldown(id), 300.0);
+        assert_eq!(p.forbidden_cooldown(id), 1800.0);
+        assert_eq!(p.forbidden_cooldown(id), 1800.0);
+        p.clear_failures(id, "m");
+        assert_eq!(p.forbidden_cooldown(id), 60.0);
+    }
+
+    #[test]
+    fn tier_mismatch_rewrites_tier_without_cooldown() {
+        let (_db, p, ids) = provider_with_accounts(&["a@x"]);
+        p.store.update_project(ids[0], Some("p"), Some("g1-ultra-tier")).unwrap();
+        let accounts = p.store.list().unwrap();
+        let body = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"USER_TIER_NOT_ENTITLED","domain":"aicode.googleapis.com","metadata":{"claimed_tier":"g1-ultra-tier","resolved_tier":"g1-ultra-lite-tier"}}]}}"#;
+        p.handle_forbidden(&accounts[0], &UpstreamError { status: 403, body: body.into() });
+        let a = p.store.get(ids[0]).unwrap().unwrap();
+        assert_eq!(a.tier.as_deref(), Some("g1-ultra-lite-tier"));
+        assert!(!p.is_cooling(ids[0], "m"));
+        assert_eq!(p.candidates("m", None).unwrap()[0].id, ids[0]);
     }
 
     #[test]

@@ -759,6 +759,8 @@ pub enum ForbiddenKind {
     ValidationRequired,
     /// 账号因违反条款被停用，只能人工处理
     Banned,
+    /// 请求声明的 userTier 与账号实际档位不符（`USER_TIER_NOT_ENTITLED`），改正档位即可
+    TierMismatch,
     Other,
 }
 
@@ -766,6 +768,7 @@ const REASON_QUOTA_EXHAUSTED: &str = "QUOTA_EXHAUSTED";
 const REASON_RATE_LIMIT: &str = "RATE_LIMIT_EXCEEDED";
 const REASON_CAPACITY: &str = "MODEL_CAPACITY_EXHAUSTED";
 const REASON_VALIDATION_REQUIRED: &str = "VALIDATION_REQUIRED";
+const REASON_TIER_NOT_ENTITLED: &str = "USER_TIER_NOT_ENTITLED";
 const QUOTA_FAILURE_TYPE: &str = "google.rpc.QuotaFailure";
 const STATUS_RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
 
@@ -838,9 +841,23 @@ pub fn classify_forbidden(body: &str) -> ForbiddenKind {
         ForbiddenKind::ValidationRequired
     } else if text.contains("terms of service") || text.contains("has been disabled") {
         ForbiddenKind::Banned
+    } else if markers.iter().any(|m| m.contains(REASON_TIER_NOT_ENTITLED)) {
+        ForbiddenKind::TierMismatch
     } else {
         ForbiddenKind::Other
     }
+}
+
+/// `USER_TIER_NOT_ENTITLED` 里上游给出的账号实际档位（`details[].metadata.resolved_tier`）
+pub fn resolved_tier(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    v["error"]["details"].as_array()?.iter().find_map(|d| {
+        d["metadata"]["resolved_tier"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// 人工验证地址的字段名：403 的 `details[].metadata` 与 loadCodeAssist 的 `ineligibleTiers[]` 里都见过

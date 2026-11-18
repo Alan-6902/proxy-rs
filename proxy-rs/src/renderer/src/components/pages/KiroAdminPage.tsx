@@ -81,7 +81,7 @@ export function KiroAdminPage({
           {provider === 'antigravity'
             ? isEn
               ? 'Antigravity Proxy'
-              : 'Antigravity 反代'
+              : 'Agy 反代'
             : provider === 'qoder'
               ? isEn
                 ? 'Qoder Proxy'

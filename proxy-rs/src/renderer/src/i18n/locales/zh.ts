@@ -52,7 +52,7 @@ const zh = {
     serena: 'Serena',
     configSync: '配置同步',
     kiroAdmin: 'Kiro 反代',
-    antigravityAdmin: 'Antigravity 反代',
+    antigravityAdmin: 'Agy 反代',
     qoderAdmin: 'Qoder 反代',
     kiroLogs: '反代日志',
     logs: '系统日志',

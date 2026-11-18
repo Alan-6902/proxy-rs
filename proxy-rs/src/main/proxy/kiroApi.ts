@@ -177,7 +177,7 @@ function recordEndpointFailure(account: ProxyAccount, endpoint: KiroEndpoint): v
 }
 
 // Kiro 版本号（跟随官方 IDE 更新）
-const KIRO_VERSION = '0.12.155'
+const KIRO_VERSION = '1.4.215'
 const AWS_SDK_VERSION = '1.0.34'
 const AWS_STREAMING_API_VERSION = '1.0.34'
 
@@ -2822,7 +2822,7 @@ export interface SubscriptionListResponse {
 }
 
 // 订阅请求专用 User-Agent（匹配 Kiro IDE 实际报文格式）
-const KIRO_SUBSCRIPTION_VERSION = '0.12.155'
+const KIRO_SUBSCRIPTION_VERSION = '1.4.215'
 
 function getSubscriptionUserAgent(): string {
   return `aws-sdk-js/1.0.0 ua/2.1 os/win32#10.0.19043 lang/js md/nodejs#22.22.0 api/codewhispererruntime#1.0.0 m/N,E KiroIDE-${KIRO_SUBSCRIPTION_VERSION}`

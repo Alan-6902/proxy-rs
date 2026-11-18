@@ -58,6 +58,7 @@ pub const AICODE_GENERATE_BASE_URLS: &[&str] = &[
 pub const DEFAULT_USER_TIER: &str = "free-tier";
 pub const TIER_ID_PRO: &str = "g1-pro-tier";
 pub const TIER_ID_ULTRA: &str = "g1-ultra-tier";
+pub const TIER_ID_ULTRA_LITE: &str = "g1-ultra-lite-tier";
 pub const STREAM_GENERATE_PATH: &str = ":streamGenerateContent?alt=sse";
 pub const IDE_TYPE: &str = "ANTIGRAVITY";
 /// 信封里的 `userAgent` 字段：官方客户端固定填这个值，不是 HTTP 头里的完整 UA

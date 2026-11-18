@@ -12,7 +12,7 @@ use super::consts::{
     AICODE_FETCH_CONFIG_URLS, AICODE_FETCH_LICENSES_URLS, AICODE_FETCH_QUOTA_URLS,
     DEFAULT_USER_TIER, FETCH_MODELS_URLS, HUB_MANIFEST_URL, HUB_MANIFEST_USER_AGENT, IDE_TYPE,
     LOAD_CODE_ASSIST_URLS, MIN_CLIENT_VERSION, OAUTH_AUTH_URL, OAUTH_SCOPES, OAUTH_TOKEN_URL,
-    QUOTA_SUMMARY_URLS, TIER_ID_PRO, TIER_ID_ULTRA, USERINFO_URL,
+    QUOTA_SUMMARY_URLS, TIER_ID_PRO, TIER_ID_ULTRA, TIER_ID_ULTRA_LITE, USERINFO_URL,
 };
 use crate::model::config::Config;
 
@@ -338,7 +338,12 @@ pub fn normalize_user_tier(tier: Option<&str>) -> String {
         return DEFAULT_USER_TIER.to_string();
     };
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("ultra") {
+    // 已是上游档位 id（如 g1-ultra-lite-tier）时原样透传，避免把子档位抹成满血 Ultra
+    if lower.starts_with("g1-") && lower.ends_with("-tier") {
+        lower
+    } else if lower.contains("ultra") && lower.contains("lite") {
+        TIER_ID_ULTRA_LITE.to_string()
+    } else if lower.contains("ultra") {
         TIER_ID_ULTRA.to_string()
     } else if lower.contains("pro") {
         TIER_ID_PRO.to_string()
@@ -1179,5 +1184,8 @@ mod tests {
         assert_eq!(normalize_user_tier(Some("Google AI Ultra")), "g1-ultra-tier");
         assert_eq!(normalize_user_tier(Some("Google AI Pro")), "g1-pro-tier");
         assert_eq!(normalize_user_tier(None), "free-tier");
+        assert_eq!(normalize_user_tier(Some("g1-ultra-lite-tier")), "g1-ultra-lite-tier");
+        assert_eq!(normalize_user_tier(Some("g1-ultra-tier")), "g1-ultra-tier");
+        assert_eq!(normalize_user_tier(Some("Google AI Ultra Lite")), "g1-ultra-lite-tier");
     }
 }

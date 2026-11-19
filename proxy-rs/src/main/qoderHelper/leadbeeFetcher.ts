@@ -79,6 +79,93 @@ export async function fetchLeadbeeMails(input: FetchLeadbeeInput): Promise<Qoder
 
   let lastError = '取件服务无响应'
 
+  // 1. 优先尝试飞宇接码接口 (https://fyui.top/api/fetch)
+  try {
+    const fyuiPayload = {
+      email,
+      clientId,
+      refreshToken,
+      mode: 'mixed',
+      mailbox: 'both',
+      top: 10,
+      tenant: 'consumers',
+      endpoint: 'mail-new',
+      timeout: 40,
+      includeBody: false,
+      returnRefreshToken: true
+    }
+
+    const fyuiRes = await fetch('https://fyui.top/api/fetch', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        origin: 'https://fyui.top',
+        referer: 'https://fyui.top/',
+        'user-agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
+      },
+      body: JSON.stringify(fyuiPayload),
+      signal: AbortSignal.timeout(20_000)
+    })
+
+    if (fyuiRes.ok) {
+      const fyuiData = (await fyuiRes.json()) as any
+      if (fyuiData && fyuiData.ok) {
+        if (fyuiData.new_refresh_token && fyuiData.new_refresh_token !== refreshToken && input.accountId) {
+          updateAccountRecord(input.accountId, { refreshToken: fyuiData.new_refresh_token })
+        }
+
+        const rawMsgs = Array.isArray(fyuiData.messages) ? fyuiData.messages : []
+        const parsed: QoderFetchedMessage[] = []
+        let latestOtp: string | undefined
+
+        // 优先检查接口解析出的 codes 列表
+        if (Array.isArray(fyuiData.codes) && fyuiData.codes.length > 0) {
+          for (const c of fyuiData.codes) {
+            if (c.code) {
+              const otp = extractOtpFromText(c.code)
+              if (otp) {
+                latestOtp = otp
+                break
+              }
+            }
+          }
+        }
+
+        for (const m of rawMsgs) {
+          const subject = m.subject || ''
+          const body = m.preview || m.content || ''
+          const otp = extractOtpFromText(`${subject} ${body}`)
+          if (!latestOtp && otp) latestOtp = otp
+
+          let fromStr = ''
+          if (typeof m.from === 'string') fromStr = m.from
+          else if (m.from?.address) fromStr = `${m.from.name || ''} <${m.from.address}>`.trim()
+
+          parsed.push({
+            id: String(m.index || m.id || ''),
+            from: fromStr,
+            subject,
+            date: m.time || '',
+            body,
+            otp
+          })
+        }
+
+        return {
+          success: true,
+          messages: parsed,
+          newRefreshToken: fyuiData.new_refresh_token,
+          latestOtp
+        }
+      }
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err)
+  }
+
+  // 2. 尝试 Leadbee 接口
   for (const endpoint of endpoints) {
     try {
       const res = await fetch(endpoint, {

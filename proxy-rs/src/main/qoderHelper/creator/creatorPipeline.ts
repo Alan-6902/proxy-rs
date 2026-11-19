@@ -407,47 +407,29 @@ export class QoderCreatorPipeline {
       ])
       await page.waitForTimeout(3500)
 
-      // 阿里云验证码先做环境探测：判定是真人就收起成「Click to verify」按钮，
-      // 点一下直接过；判定可疑才展开拼图。无头环境停在收起态，必须先点按钮再看结果。
+      // 阿里云的行为校验会拒绝一切自动化拖动，所以拼图展开后默认交给用户手动拖。
+      // 只有显式关闭 manualCaptcha 时才回退到自动求解。
       this.status.currentStep = '正在等待人机校验'
       this.notifyProgress()
 
-      const humanCheck = page.getByText('we need to be sure you are human')
+      const humanCheck = page.getByText(/we need to be sure you are human|请完成人机验证/)
       const captchaAppeared = await humanCheck
         .waitFor({ timeout: 20000 })
         .then(() => true)
         .catch(() => false)
 
       if (captchaAppeared) {
-        await page.getByRole('button', { name: 'Click to verify' }).click({ timeout: 5000 })
-        this.log('已点击 Click to verify，等待校验结果')
-
-        const outcome = await page
-          .waitForFunction(
-            () => {
-              const img = document.querySelector('#aliyunCaptcha-img') as HTMLImageElement | null
-              if (img && img.complete && img.naturalWidth > 0) return 'puzzle'
-              const text = document.body ? document.body.innerText : ''
-              if (!text.includes('we need to be sure you are human')) return 'passed'
-              return false
-            },
-            undefined,
-            { timeout: 20000 }
-          )
-          .then(async (handle) => (await handle.jsonValue()) as string)
-          .catch(() => 'timeout')
-
-        if (outcome === 'puzzle') {
-          this.status.currentStep = '正在纯前端 Canvas 识别并拖拽滑块'
-          this.notifyProgress()
+        const manual = options.manualCaptcha !== false
+        if (manual) {
+          const passed = await this.waitForManualCaptcha(page)
+          if (!passed) {
+            return { success: false, error: '等待手动拖动滑块超时' }
+          }
+        } else {
           const solved = await solveSliderLocal(page, 5, (msg) => this.log(msg))
           if (!solved) {
             return { success: false, error: '阿里云滑块验证未能通过' }
           }
-        } else if (outcome === 'timeout') {
-          return { success: false, error: '人机校验无响应：点击后既未通过也未出现拼图' }
-        } else {
-          this.log('人机校验点击后直接通过')
         }
       }
 
@@ -581,6 +563,35 @@ export class QoderCreatorPipeline {
     }
 
     return null
+  }
+
+  /**
+   * 把浏览器留在前台，等用户手动拖完滑块。
+   * 自动化轨迹过不了阿里云的行为校验，只有真实的手可以。
+   */
+  private async waitForManualCaptcha(page: Page, maxWaitSec = 180): Promise<boolean> {
+    await page.bringToFront().catch(() => {})
+    this.log('等待你手动拖动滑块，拖完后流水线会自动继续')
+
+    const deadline = Date.now() + maxWaitSec * 1000
+    while (Date.now() < deadline) {
+      const left = Math.round((deadline - Date.now()) / 1000)
+      this.status.currentStep = `请在浏览器里拖动滑块（剩余 ${left}s）`
+      this.notifyProgress()
+
+      const passed = await page
+        .evaluate(() => {
+          const text = document.body ? document.body.innerText : ''
+          return !text.includes('请完成人机验证') && !text.includes('we need to be sure you are human')
+        })
+        .catch(() => false)
+      if (passed) {
+        this.log('人机验证已通过')
+        return true
+      }
+      await page.waitForTimeout(1000)
+    }
+    return false
   }
 
   private async clickAny(page: Page, selectors: string[]): Promise<boolean> {

@@ -146,6 +146,11 @@ export interface QoderCreatorStartOptions {
   autoSyncToPool: boolean
   /** 自定义 Chromium 路径（可选） */
   browserExecutablePath?: string
+  /**
+   * 人机验证交给人工完成。自动化拖动过不了阿里云的行为校验，
+   * 打开后流水线会把浏览器窗口留在前台，等用户手动拖完滑块再继续。
+   */
+  manualCaptcha?: boolean
 }
 
 export interface QoderCreatorTaskStatus {

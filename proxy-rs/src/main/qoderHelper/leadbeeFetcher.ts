@@ -152,6 +152,76 @@ export async function fetchLeadbeeMails(input: FetchLeadbeeInput): Promise<Qoder
     }
   }
 
+  // 3. 兜底方案：直连微软官方 OAuth2 & Microsoft Graph API
+  try {
+    const tokenRes = await fetch('https://login.microsoftonline.com/common/oauth2/v2.0/token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: new URLSearchParams({
+        client_id: clientId,
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        scope: 'https://graph.microsoft.com/Mail.Read offline_access'
+      }),
+      signal: AbortSignal.timeout(15_000)
+    })
+
+    if (tokenRes.ok) {
+      const tokenData = (await tokenRes.json()) as any
+      const accessToken = tokenData.access_token
+      const newRt = tokenData.refresh_token
+      if (newRt && newRt !== refreshToken && input.accountId) {
+        updateAccountRecord(input.accountId, { refreshToken: newRt })
+      }
+
+      if (accessToken) {
+        const mailRes = await fetch(
+          'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$top=5&$orderby=receivedDateTime%20desc',
+          {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              Accept: 'application/json'
+            },
+            signal: AbortSignal.timeout(15_000)
+          }
+        )
+
+        if (mailRes.ok) {
+          const mailData = (await mailRes.json()) as any
+          const list = Array.isArray(mailData.value) ? mailData.value : []
+          const parsed: QoderFetchedMessage[] = []
+          let latestOtp: string | undefined
+
+          for (const m of list) {
+            const subject = m.subject || ''
+            const body = m.body?.content || m.bodyPreview || ''
+            const otp = extractOtpFromText(`${subject} ${body}`)
+            if (!latestOtp && otp) latestOtp = otp
+            parsed.push({
+              id: m.id,
+              from: m.from?.emailAddress?.address || '',
+              subject,
+              date: m.receivedDateTime,
+              body,
+              otp
+            })
+          }
+
+          return {
+            success: true,
+            messages: parsed,
+            newRefreshToken: newRt,
+            latestOtp
+          }
+        }
+      }
+    }
+  } catch (err) {
+    lastError = `直连微软 Graph 失败: ${err instanceof Error ? err.message : String(err)}`
+  }
+
   return {
     success: false,
     messages: [],

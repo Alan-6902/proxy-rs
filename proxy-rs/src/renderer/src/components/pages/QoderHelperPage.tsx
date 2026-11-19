@@ -41,6 +41,7 @@ import type {
   QoderProxyTestResult,
   QoderFetchMailResult
 } from '../../../../shared/qoderHelper'
+import type { CommonSmtpView } from '../../../../shared/commonSmtp'
 
 interface QoderHelperPageProps {
   onNavigateToAdmin?: () => void
@@ -71,8 +72,10 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
   const [testingProxy, setTestingProxy] = useState(false)
   const [proxyResult, setProxyResult] = useState<QoderProxyTestResult | null>(null)
 
-  // 邮件测试
+  // 邮件测试与公共 SMTP 配置
   const [sendingTestEmail, setSendingTestEmail] = useState(false)
+  const [commonSmtp, setCommonSmtp] = useState<CommonSmtpView | null>(null)
+  const [showCustomSmtp, setShowCustomSmtp] = useState(false)
 
   // 在线取件与验证码功能栏
   const [fetcherOpen, setFetcherOpen] = useState(false)
@@ -92,10 +95,11 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
   const loadAllData = useCallback(async () => {
     try {
       setLoading(true)
-      const [cfgRes, listRes, statsRes] = await Promise.all([
+      const [cfgRes, listRes, statsRes, smtpRes] = await Promise.all([
         window.api.qoderHelperGetConfig(),
         window.api.qoderHelperListAccounts(),
-        window.api.qoderHelperGetProxyStats()
+        window.api.qoderHelperGetProxyStats(),
+        window.api.commonSmtpGetView()
       ])
 
       if (cfgRes.success && cfgRes.data) setConfig(cfgRes.data)
@@ -104,6 +108,7 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
         setSummary(listRes.data.summary)
       }
       if (statsRes.success && statsRes.data) setStats(statsRes.data)
+      if (smtpRes.success && smtpRes.data) setCommonSmtp(smtpRes.data)
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
@@ -237,16 +242,20 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
     }
   }
 
-  // 测试发信
+  // 测试发信（优先使用公共 SMTP 发送）
   const handleTestEmail = async () => {
     setSendingTestEmail(true)
     setErrorMsg('')
     try {
-      const res = await window.api.qoderHelperTestEmail(config?.alertRecipient)
-      if (res.success) {
-        setNotice(`测试邮件已成功发送至 ${config?.alertRecipient || '1059857233@qq.com'}`)
+      const recipient = config?.alertRecipient || '1059857233@qq.com'
+      const override = showCustomSmtp && config?.smtp?.host ? config.smtp : undefined
+      const res = await window.api.commonSmtpSendTestEmail(recipient, override)
+      if (!res.success) {
+        setErrorMsg(res.error)
       } else {
-        setErrorMsg(res.error || '发送测试邮件失败，请检查 SMTP 账号密码')
+        setNotice(
+          `测试邮件已通过【${res.data?.source || '公共 SMTP 配置'}】成功发送至 ${recipient}！`
+        )
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err))
@@ -804,13 +813,13 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
           <CardHeader className="py-3.5 px-4 border-b border-border/50">
             <CardTitle className="text-sm font-semibold flex items-center gap-2">
               <Send className="h-4 w-4 text-primary" />
-              邮件告警与通知 (Nodemailer)
+              邮件告警与通知 (共享 SMTP)
             </CardTitle>
             <CardDescription className="text-xs mt-0.5">
-              库存低于 10 个或代理失效时自动告警
+              自动复用任务管理中的公共 SMTP 配置，在库存不足或代理失效时告警
             </CardDescription>
           </CardHeader>
-          <CardContent className="p-4 space-y-3 flex-1">
+          <CardContent className="p-4 space-y-3.5 flex-1">
             <div className="space-y-1">
               <label className="text-xs font-medium text-muted-foreground">接收告警邮箱</label>
               <Input
@@ -828,7 +837,7 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
               />
             </div>
 
-            <div className="flex items-center justify-between py-1">
+            <div className="flex items-center justify-between py-0.5">
               <span className="text-xs text-muted-foreground">待处理邮箱 &lt; 10 时发送告警</span>
               <Switch
                 checked={config?.alertOnLowEmailStock ?? true}
@@ -836,78 +845,128 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
               />
             </div>
 
-            {/* SMTP 折叠详情 */}
-            <div className="grid grid-cols-2 gap-2 pt-1">
-              <div className="space-y-1">
-                <label className="text-[11px] text-muted-foreground">SMTP 服务器</label>
-                <Input
-                  placeholder="smtp.qq.com"
-                  value={config?.smtp.host || ''}
-                  onChange={(e) =>
-                    setConfig((prev) =>
-                      prev ? { ...prev, smtp: { ...prev.smtp, host: e.target.value } } : null
-                    )
-                  }
-                  onBlur={() => handleSaveConfig({ smtp: config?.smtp })}
-                  className="text-xs"
-                />
+            {/* 公共发信配置状态卡片 */}
+            <div
+              className={`rounded-lg border p-2.5 text-xs space-y-1 ${
+                commonSmtp?.configured
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                  : 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-medium">
+                {commonSmtp?.configured ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                )}
+                <span>
+                  {commonSmtp?.configured
+                    ? `已自动关联公共 SMTP（${commonSmtp.source || '任务管理'}）`
+                    : '未检测到任务管理中的 SMTP 配置'}
+                </span>
               </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-muted-foreground">发件邮箱</label>
-                <Input
-                  placeholder="sender@qq.com"
-                  value={config?.smtp.from || ''}
-                  onChange={(e) =>
-                    setConfig((prev) =>
-                      prev ? { ...prev, smtp: { ...prev.smtp, from: e.target.value } } : null
+              {commonSmtp?.configured ? (
+                <div className="text-[11px] text-muted-foreground font-mono space-y-0.5">
+                  <div>
+                    服务器: {commonSmtp.host}:{commonSmtp.port} ({commonSmtp.secure ? 'SSL' : 'TLS'}
                     )
-                  }
-                  onBlur={() => handleSaveConfig({ smtp: config?.smtp })}
-                  className="text-xs"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-muted-foreground">SMTP 账号</label>
-                <Input
-                  placeholder="用户名"
-                  value={config?.smtp.username || ''}
-                  onChange={(e) =>
-                    setConfig((prev) =>
-                      prev ? { ...prev, smtp: { ...prev.smtp, username: e.target.value } } : null
-                    )
-                  }
-                  onBlur={() => handleSaveConfig({ smtp: config?.smtp })}
-                  className="text-xs"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-muted-foreground">SMTP 密码/授权码</label>
-                <Input
-                  type="password"
-                  placeholder="密码"
-                  value={config?.smtp.password || ''}
-                  onChange={(e) =>
-                    setConfig((prev) =>
-                      prev ? { ...prev, smtp: { ...prev.smtp, password: e.target.value } } : null
-                    )
-                  }
-                  onBlur={() => handleSaveConfig({ smtp: config?.smtp })}
-                  className="text-xs"
-                />
-              </div>
+                  </div>
+                  <div>
+                    发件人: {commonSmtp.from} ({commonSmtp.username})
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[11px] text-muted-foreground">
+                  前往「任务管理」配置任意任务的 SMTP，即可在此全局共享并自动生效。
+                </div>
+              )}
             </div>
 
-            <div className="pt-2 flex justify-end">
+            {/* 发送测试邮件与自定义覆盖开关 */}
+            <div className="pt-1 flex items-center justify-between">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 text-xs text-muted-foreground px-2"
+                onClick={() => setShowCustomSmtp(!showCustomSmtp)}
+              >
+                {showCustomSmtp ? '收起自定义设置' : '自定义覆盖 SMTP (可选)'}
+              </Button>
               <Button
                 size="sm"
                 variant="outline"
                 onClick={handleTestEmail}
-                disabled={sendingTestEmail || !config?.smtp.host.trim()}
+                disabled={
+                  sendingTestEmail || (!commonSmtp?.configured && !config?.smtp.host.trim())
+                }
               >
                 {sendingTestEmail ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : null}
                 发送测试邮件
               </Button>
             </div>
+
+            {/* 自定义覆盖表单 */}
+            {showCustomSmtp && (
+              <div className="grid grid-cols-2 gap-2 pt-2 border-t border-border/40">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted-foreground">自定义 SMTP 服务器</label>
+                  <Input
+                    placeholder="smtp.qq.com"
+                    value={config?.smtp.host || ''}
+                    onChange={(e) =>
+                      setConfig((prev) =>
+                        prev ? { ...prev, smtp: { ...prev.smtp, host: e.target.value } } : null
+                      )
+                    }
+                    onBlur={() => handleSaveConfig({ smtp: config?.smtp })}
+                    className="text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted-foreground">发件邮箱</label>
+                  <Input
+                    placeholder="sender@qq.com"
+                    value={config?.smtp.from || ''}
+                    onChange={(e) =>
+                      setConfig((prev) =>
+                        prev ? { ...prev, smtp: { ...prev.smtp, from: e.target.value } } : null
+                      )
+                    }
+                    onBlur={() => handleSaveConfig({ smtp: config?.smtp })}
+                    className="text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted-foreground">SMTP 账号</label>
+                  <Input
+                    placeholder="用户名"
+                    value={config?.smtp.username || ''}
+                    onChange={(e) =>
+                      setConfig((prev) =>
+                        prev ? { ...prev, smtp: { ...prev.smtp, username: e.target.value } } : null
+                      )
+                    }
+                    onBlur={() => handleSaveConfig({ smtp: config?.smtp })}
+                    className="text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted-foreground">SMTP 密码/授权码</label>
+                  <Input
+                    type="password"
+                    placeholder="密码"
+                    value={config?.smtp.password || ''}
+                    onChange={(e) =>
+                      setConfig((prev) =>
+                        prev ? { ...prev, smtp: { ...prev.smtp, password: e.target.value } } : null
+                      )
+                    }
+                    onBlur={() => handleSaveConfig({ smtp: config?.smtp })}
+                    className="text-xs"
+                  />
+                </div>
+              </div>
+            )}
           </CardContent>
         </Card>
       </div>

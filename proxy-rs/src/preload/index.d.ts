@@ -15,6 +15,7 @@ import type {
   QoderProxyTestResult,
   QoderFetchMailResult
 } from '../shared/qoderHelper'
+import type { CommonSmtpConfig, CommonSmtpView } from '../shared/commonSmtp'
 
 export interface AccountData {
   accounts: Record<string, unknown>
@@ -745,6 +746,14 @@ export interface KiroApi {
     refreshToken: string
     folder?: string
   }) => Promise<IpcResult<QoderFetchMailResult>>
+
+  // 公共 SMTP 邮件服务
+  commonSmtpGetView: () => Promise<IpcResult<CommonSmtpView>>
+  commonSmtpSaveConfig: (config: CommonSmtpConfig) => Promise<IpcResult<CommonSmtpView>>
+  commonSmtpSendTestEmail: (
+    to: string,
+    overrideSmtp?: CommonSmtpConfig
+  ) => Promise<IpcResult<{ success: boolean; source?: string }>>
 }
 
 declare global {

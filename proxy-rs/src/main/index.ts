@@ -101,6 +101,7 @@ import {
   sendKskAutomationStatus
 } from './kskAutomation/ipc-handlers'
 import { registerQoderHelperIpcHandlers } from './qoderHelper'
+import { registerCommonSmtpIpcHandlers } from './commonSmtp'
 import type { KskLivenessOptions, ProviderKskCredential } from '../shared/kskAutomation'
 import {
   readRemoteCredentials,
@@ -3189,6 +3190,9 @@ app.whenReady().then(async () => {
   registerQoderHelperIpcHandlers({
     getQoderTarget: () => qoderAdminTarget()
   })
+
+  // ============ 全局公共 SMTP 邮件发信服务 IPC ============
+  registerCommonSmtpIpcHandlers()
 
   // ============ 托盘相关 IPC ============
 

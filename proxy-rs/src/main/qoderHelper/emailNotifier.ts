@@ -1,5 +1,5 @@
-import nodemailer from 'nodemailer'
 import { loadQoderHelperData, saveQoderHelperData } from './configStore'
+import { sendEmailWithCommonSmtp } from '../commonSmtp'
 import type { QoderHelperConfig } from '../../shared/qoderHelper'
 
 const ONE_HOUR_MS = 60 * 60 * 1000
@@ -10,37 +10,12 @@ export async function sendEmailDirectly(
   subject: string,
   text: string
 ): Promise<{ success: boolean; error?: string }> {
-  if (!smtp.host.trim() || !smtp.from.trim() || !to.trim()) {
-    return { success: false, error: 'SMTP 服务器、发件人或收件邮箱未完整配置' }
-  }
-
-  const transporter = nodemailer.createTransport({
-    host: smtp.host.trim(),
-    port: smtp.port,
-    secure: smtp.secure,
-    requireTLS: !smtp.secure,
-    auth: smtp.username.trim()
-      ? { user: smtp.username.trim(), pass: smtp.password || '' }
-      : undefined,
-    connectionTimeout: 15_000,
-    greetingTimeout: 15_000,
-    socketTimeout: 30_000
+  return sendEmailWithCommonSmtp({
+    to,
+    subject,
+    text,
+    overrideSmtp: smtp.host?.trim() ? smtp : undefined
   })
-
-  try {
-    await transporter.sendMail({
-      from: smtp.from.trim(),
-      to: to.trim(),
-      subject,
-      text
-    })
-    return { success: true }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return { success: false, error: msg }
-  } finally {
-    transporter.close()
-  }
 }
 
 export async function checkLowStockAlert(

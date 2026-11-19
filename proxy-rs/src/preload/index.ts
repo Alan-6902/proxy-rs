@@ -12,6 +12,11 @@ import {
   type QoderProxyTestResult,
   type QoderFetchMailResult
 } from '../shared/qoderHelper'
+import {
+  COMMON_SMTP_CHANNEL,
+  type CommonSmtpConfig,
+  type CommonSmtpView
+} from '../shared/commonSmtp'
 import type {
   AccountData,
   KiroApi,
@@ -928,7 +933,20 @@ const api: KiroApi = {
     refreshToken: string
     folder?: string
   }): Promise<IpcResult<QoderFetchMailResult>> =>
-    ipcRenderer.invoke(QODER_HELPER_CHANNEL.fetchMails, input)
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.fetchMails, input),
+
+  // ============ 公共 SMTP 邮件配置与发信服务 ============
+  commonSmtpGetView: (): Promise<IpcResult<CommonSmtpView>> =>
+    ipcRenderer.invoke(COMMON_SMTP_CHANNEL.getView),
+
+  commonSmtpSaveConfig: (config: CommonSmtpConfig): Promise<IpcResult<CommonSmtpView>> =>
+    ipcRenderer.invoke(COMMON_SMTP_CHANNEL.saveConfig, config),
+
+  commonSmtpSendTestEmail: (
+    to: string,
+    overrideSmtp?: CommonSmtpConfig
+  ): Promise<IpcResult<{ success: boolean; source?: string }>> =>
+    ipcRenderer.invoke(COMMON_SMTP_CHANNEL.sendTestEmail, to, overrideSmtp)
 }
 
 // Use `contextBridge` APIs to expose Electron APIs to

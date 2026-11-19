@@ -9,7 +9,8 @@ export const QODER_HELPER_CHANNEL = {
   syncAllPendingToPool: 'qoder-helper:sync-all-pending-to-pool',
   testProxy: 'qoder-helper:test-proxy',
   testEmail: 'qoder-helper:test-email',
-  getProxyStats: 'qoder-helper:get-proxy-stats'
+  getProxyStats: 'qoder-helper:get-proxy-stats',
+  fetchMails: 'qoder-helper:fetch-mails'
 } as const
 
 export interface QoderHelperConfig {
@@ -74,6 +75,23 @@ export interface QoderProxyStats {
   expiringCredits: number
   totalAccounts: number
   availableAccounts: number
+}
+
+export interface QoderFetchedMessage {
+  id?: string
+  from?: string
+  subject?: string
+  date?: string
+  body?: string
+  otp?: string
+}
+
+export interface QoderFetchMailResult {
+  success: boolean
+  messages: QoderFetchedMessage[]
+  newRefreshToken?: string
+  latestOtp?: string
+  error?: string
 }
 
 export const DEFAULT_QODER_HELPER_CONFIG: QoderHelperConfig = {

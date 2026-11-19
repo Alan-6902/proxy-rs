@@ -12,7 +12,8 @@ import type {
   QoderHelperSummary,
   QoderImportedAccount,
   QoderProxyStats,
-  QoderProxyTestResult
+  QoderProxyTestResult,
+  QoderFetchMailResult
 } from '../shared/qoderHelper'
 
 export interface AccountData {
@@ -737,6 +738,13 @@ export interface KiroApi {
   qoderHelperTestProxy: (proxyUrl?: string) => Promise<IpcResult<QoderProxyTestResult>>
   qoderHelperTestEmail: (recipient?: string) => Promise<IpcResult<boolean>>
   qoderHelperGetProxyStats: () => Promise<IpcResult<QoderProxyStats>>
+  qoderHelperFetchMails: (input: {
+    accountId?: string
+    email: string
+    clientId: string
+    refreshToken: string
+    folder?: string
+  }) => Promise<IpcResult<QoderFetchMailResult>>
 }
 
 declare global {

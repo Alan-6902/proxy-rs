@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { parseAccountLine } from '../../src/main/qoderHelper/configStore'
 import { normalizeProxyUrl } from '../../src/main/qoderHelper/proxyTester'
+import { extractOtpFromText } from '../../src/main/qoderHelper/leadbeeFetcher'
 
 describe('Qoder 助手账号解析与代理测试', () => {
   it('正确解析四段发货格式：邮箱----密码----clientId----refreshToken', () => {
@@ -54,5 +55,13 @@ describe('Qoder 助手账号解析与代理测试', () => {
   it('normalizeProxyUrl 保留已有 http/https 协议前缀', () => {
     const raw = 'http://user:pass@127.0.0.1:8080'
     expect(normalizeProxyUrl(raw)).toBe(raw)
+  })
+
+  it('extractOtpFromText 能准确识别不同格式的 6 位数字验证码', () => {
+    expect(extractOtpFromText('Your verification code is 482910')).toBe('482910')
+    expect(extractOtpFromText('[Qoder] 验证码：938102，有效期 10 分钟')).toBe('938102')
+    expect(extractOtpFromText('Please enter OTP: 102948 to complete login')).toBe('102948')
+    expect(extractOtpFromText('No codes here')).toBeUndefined()
+    expect(extractOtpFromText('')).toBeUndefined()
   })
 })

@@ -5,7 +5,8 @@ import {
   type QoderHelperSummary,
   type QoderImportedAccount,
   type QoderProxyStats,
-  type QoderProxyTestResult
+  type QoderProxyTestResult,
+  type QoderFetchMailResult
 } from '../../shared/qoderHelper'
 import type { IpcResult } from '../../shared/ipcResult'
 import type { KiroRsAdminTarget } from '../accountDb/adminApi'
@@ -19,6 +20,7 @@ import {
 import { checkLowStockAlert, checkProxyFailureAlert, sendEmailDirectly } from './emailNotifier'
 import { testProxyConnection } from './proxyTester'
 import { fetchQoderProxyStats, syncAccountToQoderPool } from './proxySync'
+import { fetchLeadbeeMails, type FetchLeadbeeInput } from './leadbeeFetcher'
 
 export interface QoderHelperIpcDeps {
   getQoderTarget: () => KiroRsAdminTarget | null
@@ -264,6 +266,22 @@ export function registerQoderHelperIpcHandlers(deps: QoderHelperIpcDeps): void {
           return { success: false, error: res.error || '无法获取 Qoder 反代统计' }
         }
         return { success: true, data: res.stats }
+      } catch (err) {
+        return { success: false, error: String(err) }
+      }
+    }
+  )
+
+  // 在线取件与提取验证码 (Leadbee / Graph)
+  ipcMain.handle(
+    QODER_HELPER_CHANNEL.fetchMails,
+    async (_event, input: FetchLeadbeeInput): Promise<IpcResult<QoderFetchMailResult>> => {
+      try {
+        const res = await fetchLeadbeeMails(input)
+        if (!res.success) {
+          return { success: false, error: res.error || '取件失败' }
+        }
+        return { success: true, data: res }
       } catch (err) {
         return { success: false, error: String(err) }
       }

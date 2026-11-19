@@ -1,0 +1,160 @@
+import { updateAccountRecord } from './configStore'
+import type { QoderFetchedMessage, QoderFetchMailResult } from '../../shared/qoderHelper'
+
+const HEADERS = {
+  'Content-Type': 'application/json',
+  Origin: 'https://mail.leadbee.cn',
+  Referer: 'https://mail.leadbee.cn/',
+  'User-Agent':
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+}
+
+/** 从邮件主题或正文中提取 6 位验证码 */
+export function extractOtpFromText(text?: string): string | undefined {
+  if (!text) return undefined
+
+  // 1. 优先匹配带提示词的验证码，如 "验证码 123456" 或 "code is 123456"
+  const keywordMatch = /(?:验证码|校验码|动态码|code|otp|passcode)[^\d]{0,10}(\d{6})\b/i.exec(text)
+  if (keywordMatch) return keywordMatch[1]
+
+  // 2. 匹配通用的 6 位连续纯数字
+  const matches = text.match(/\b\d{6}\b/g)
+  if (matches && matches.length > 0) {
+    return matches[0]
+  }
+
+  return undefined
+}
+
+export interface FetchLeadbeeInput {
+  accountId?: string
+  email: string
+  clientId: string
+  refreshToken: string
+  folder?: string
+}
+
+interface RawLeadbeeResponse {
+  success: boolean
+  messages?: Array<{
+    id?: string
+    from?: string | { emailAddress?: { address?: string; name?: string } }
+    subject?: string
+    date?: string
+    receivedDateTime?: string
+    body?: string | { content?: string }
+    bodyPreview?: string
+  }>
+  refreshToken?: string
+  error?: {
+    code?: string
+    message?: string
+  }
+}
+
+export async function fetchLeadbeeMails(input: FetchLeadbeeInput): Promise<QoderFetchMailResult> {
+  const email = input.email.trim()
+  const clientId = input.clientId.trim()
+  const refreshToken = input.refreshToken.trim()
+  const folder = input.folder || 'inbox'
+
+  if (!email || !clientId || !refreshToken) {
+    return {
+      success: false,
+      messages: [],
+      error: '邮箱、clientId 与 refreshToken 不能为空'
+    }
+  }
+
+  const payload = {
+    email,
+    clientId,
+    refreshToken,
+    folder,
+    limit: 10
+  }
+
+  // 优先调 graph，失败尝试 imap
+  const endpoints = ['https://mail.leadbee.cn/api/graph', 'https://mail.leadbee.cn/api/imap']
+
+  let lastError = '取件服务无响应'
+
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: HEADERS,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(20_000)
+      })
+
+      const data = (await res.json()) as RawLeadbeeResponse
+
+      if (!res.ok || !data.success) {
+        lastError = data.error?.message || `HTTP ${res.status}: 取件失败`
+        continue
+      }
+
+      // 若服务返回了更新的 refreshToken，自动更新保存
+      if (data.refreshToken && data.refreshToken !== refreshToken && input.accountId) {
+        updateAccountRecord(input.accountId, { refreshToken: data.refreshToken })
+      }
+
+      const rawMessages = Array.isArray(data.messages) ? data.messages : []
+      const parsedMessages: QoderFetchedMessage[] = []
+      let latestOtp: string | undefined
+
+      for (const msg of rawMessages) {
+        let fromStr = ''
+        if (typeof msg.from === 'string') {
+          fromStr = msg.from
+        } else if (msg.from?.emailAddress) {
+          fromStr = msg.from.emailAddress.name
+            ? `${msg.from.emailAddress.name} <${msg.from.emailAddress.address}>`
+            : msg.from.emailAddress.address || ''
+        }
+
+        let bodyStr = ''
+        if (typeof msg.body === 'string') {
+          bodyStr = msg.body
+        } else if (msg.body?.content) {
+          bodyStr = msg.body.content
+        } else if (msg.bodyPreview) {
+          bodyStr = msg.bodyPreview
+        }
+
+        const dateStr = msg.date || msg.receivedDateTime || ''
+        const subject = msg.subject || '（无主题）'
+        const otp = extractOtpFromText(`${subject} ${bodyStr}`)
+
+        if (!latestOtp && otp) {
+          latestOtp = otp
+        }
+
+        parsedMessages.push({
+          id: msg.id,
+          from: fromStr,
+          subject,
+          date: dateStr,
+          body: bodyStr,
+          otp
+        })
+      }
+
+      return {
+        success: true,
+        messages: parsedMessages,
+        newRefreshToken: data.refreshToken,
+        latestOtp
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err)
+    }
+  }
+
+  return {
+    success: false,
+    messages: [],
+    error: lastError
+  }
+}

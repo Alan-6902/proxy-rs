@@ -14,7 +14,11 @@ import {
   ArrowRight,
   Loader2,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Copy,
+  Check,
+  Inbox,
+  KeyRound
 } from 'lucide-react'
 import {
   Card,
@@ -34,7 +38,8 @@ import type {
   QoderHelperSummary,
   QoderImportedAccount,
   QoderProxyStats,
-  QoderProxyTestResult
+  QoderProxyTestResult,
+  QoderFetchMailResult
 } from '../../../../shared/qoderHelper'
 
 interface QoderHelperPageProps {
@@ -68,6 +73,20 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
 
   // 邮件测试
   const [sendingTestEmail, setSendingTestEmail] = useState(false)
+
+  // 在线取件与验证码功能栏
+  const [fetcherOpen, setFetcherOpen] = useState(false)
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('')
+  const [fetchingMails, setFetchingMails] = useState(false)
+  const [fetchedResult, setFetchedResult] = useState<QoderFetchMailResult | null>(null)
+  const [autoPoll, setAutoPoll] = useState(false)
+  const [copiedOtp, setCopiedOtp] = useState(false)
+
+  const selectedAccount =
+    accounts.find((a) => a.id === selectedAccountId) ||
+    accounts.find((a) => Boolean(a.clientId && a.refreshToken)) ||
+    accounts[0] ||
+    null
 
   // 数据加载
   const loadAllData = useCallback(async () => {
@@ -236,6 +255,68 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
     }
   }
 
+  // 在线取件操作
+  const fetchMailsForTarget = useCallback(
+    async (acc: QoderImportedAccount | null, silent = false) => {
+      if (!acc) return
+      if (!acc.clientId || !acc.refreshToken) {
+        if (!silent) setErrorMsg('该邮箱缺少 clientId 或 refreshToken，无法通过 Graph 接口取件')
+        return
+      }
+      if (!silent) setFetchingMails(true)
+      try {
+        const res = await window.api.qoderHelperFetchMails({
+          accountId: acc.id,
+          email: acc.email,
+          clientId: acc.clientId,
+          refreshToken: acc.refreshToken
+        })
+        if (!res.success) {
+          if (!silent) setErrorMsg(res.error)
+        } else {
+          setFetchedResult(res.data)
+          if (res.data.latestOtp) {
+            setNotice(`检测到最新验证码：${res.data.latestOtp}`)
+          }
+        }
+      } catch (err) {
+        if (!silent) setErrorMsg(err instanceof Error ? err.message : String(err))
+      } finally {
+        if (!silent) setFetchingMails(false)
+      }
+    },
+    []
+  )
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | null = null
+    if (autoPoll && selectedAccount && fetcherOpen) {
+      timer = setInterval(() => {
+        void fetchMailsForTarget(selectedAccount, true)
+      }, 4000)
+    }
+    return () => {
+      if (timer) clearInterval(timer)
+    }
+  }, [autoPoll, selectedAccount, fetcherOpen, fetchMailsForTarget])
+
+  const handleOpenFetcher = (acc: QoderImportedAccount) => {
+    setSelectedAccountId(acc.id)
+    setFetcherOpen(true)
+    setFetchedResult(null)
+    void fetchMailsForTarget(acc, false)
+  }
+
+  const handleCopyOtp = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code)
+      setCopiedOtp(true)
+      setTimeout(() => setCopiedOtp(false), 2000)
+    } catch {
+      // fallback
+    }
+  }
+
   const isLowStock = summary.pending < (config?.lowEmailThreshold || 10)
 
   return (
@@ -348,6 +429,19 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
               <Badge variant="outline" className="text-xs text-emerald-600 dark:text-emerald-400">
                 已入池: {summary.inPool}
               </Badge>
+              <Button
+                size="sm"
+                variant={fetcherOpen ? 'default' : 'outline'}
+                onClick={() => setFetcherOpen(!fetcherOpen)}
+              >
+                <Inbox className="h-3.5 w-3.5 mr-1" />
+                在线取件栏
+                {fetcherOpen ? (
+                  <ChevronUp className="h-3.5 w-3.5 ml-1" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 ml-1" />
+                )}
+              </Button>
               <Button size="sm" variant="outline" onClick={() => setImportOpen(!importOpen)}>
                 <Upload className="h-3.5 w-3.5 mr-1" />
                 批量导入
@@ -411,6 +505,134 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
           </div>
         )}
 
+        {/* 在线取件与提取验证码功能栏 */}
+        {fetcherOpen && (
+          <div className="p-4 border-b border-border/50 bg-muted/25 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                  <KeyRound className="h-3.5 w-3.5 text-primary" />
+                  当前取件目标:
+                </span>
+                {accounts.filter((a) => a.clientId && a.refreshToken).length > 0 ? (
+                  <select
+                    className="rounded-lg border border-border/80 bg-background px-2.5 py-1 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                    value={selectedAccount?.id || ''}
+                    onChange={(e) => {
+                      const id = e.target.value
+                      setSelectedAccountId(id)
+                      const target = accounts.find((a) => a.id === id)
+                      if (target) void fetchMailsForTarget(target, false)
+                    }}
+                  >
+                    {accounts
+                      .filter((a) => a.clientId && a.refreshToken)
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.email}
+                        </option>
+                      ))}
+                  </select>
+                ) : (
+                  <span className="text-xs text-muted-foreground font-mono">
+                    {selectedAccount?.email || '暂无可取件邮箱（需含 clientId 与 refreshToken）'}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs text-muted-foreground">自动轮询 (4s)</span>
+                  <Switch checked={autoPoll} onCheckedChange={setAutoPoll} />
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void fetchMailsForTarget(selectedAccount, false)}
+                  disabled={fetchingMails || !selectedAccount?.clientId}
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 mr-1.5 ${fetchingMails ? 'animate-spin' : ''}`}
+                  />
+                  刷新邮件
+                </Button>
+              </div>
+            </div>
+
+            {/* 验证码提取大卡片 */}
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  最新识别到的 6 位验证码 (OTP)
+                </div>
+                <div className="font-mono text-3xl font-extrabold tracking-widest text-emerald-600 dark:text-emerald-400 select-all">
+                  {fetchedResult?.latestOtp || (fetchingMails ? '••••••' : '— — — — — —')}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {fetchedResult?.latestOtp
+                    ? '已从最新验证邮件中自动提取，点击右侧即可一键复制'
+                    : autoPoll
+                      ? '正在自动轮询等待新邮件到达...'
+                      : '若刚在网页触发发送验证码，请开启上方「自动轮询」稍候片刻'}
+                </div>
+              </div>
+              {fetchedResult?.latestOtp && (
+                <Button
+                  size="sm"
+                  variant={copiedOtp ? 'default' : 'outline'}
+                  className={copiedOtp ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : ''}
+                  onClick={() => handleCopyOtp(fetchedResult.latestOtp!)}
+                >
+                  {copiedOtp ? (
+                    <Check className="h-3.5 w-3.5 mr-1" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5 mr-1" />
+                  )}
+                  {copiedOtp ? '已复制验证码' : '复制验证码'}
+                </Button>
+              )}
+            </div>
+
+            {/* 最近邮件明细 */}
+            {fetchedResult && fetchedResult.messages.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-muted-foreground">
+                  收件箱列表 (共 {fetchedResult.messages.length} 封)
+                </div>
+                <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                  {fetchedResult.messages.map((m, idx) => (
+                    <div
+                      key={m.id || idx}
+                      className="rounded-lg border border-border/60 bg-background/60 p-2 text-xs font-mono space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold truncate text-foreground">{m.subject}</span>
+                        {m.otp && (
+                          <Badge
+                            variant="outline"
+                            className="text-emerald-600 border-emerald-500/40 text-[10px] shrink-0"
+                          >
+                            验证码: {m.otp}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-muted-foreground flex justify-between">
+                        <span className="truncate max-w-[240px]">{m.from || '未知发件人'}</span>
+                        <span className="shrink-0">{m.date}</span>
+                      </div>
+                      {m.body && (
+                        <div className="text-[11px] text-muted-foreground/80 line-clamp-2 bg-muted/20 p-1.5 rounded">
+                          {m.body}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         <CardContent className="p-0">
           {accounts.length === 0 ? (
             <div className="py-12 text-center text-xs text-muted-foreground">
@@ -452,6 +674,18 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
                         {new Date(acc.importedAt).toLocaleDateString()}
                       </td>
                       <td className="py-2 px-3 text-right space-x-1">
+                        {acc.clientId && acc.refreshToken && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-1.5 text-[11px] text-primary hover:bg-primary/10"
+                            onClick={() => handleOpenFetcher(acc)}
+                            title="在线取件提取验证码"
+                          >
+                            <Mail className="h-3 w-3 mr-1" />
+                            取件
+                          </Button>
+                        )}
                         {acc.pat && acc.status !== 'in_pool' && (
                           <Button
                             size="icon"

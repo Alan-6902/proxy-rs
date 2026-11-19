@@ -9,7 +9,8 @@ import {
   type QoderHelperSummary,
   type QoderImportedAccount,
   type QoderProxyStats,
-  type QoderProxyTestResult
+  type QoderProxyTestResult,
+  type QoderFetchMailResult
 } from '../shared/qoderHelper'
 import type {
   AccountData,
@@ -918,7 +919,16 @@ const api: KiroApi = {
     ipcRenderer.invoke(QODER_HELPER_CHANNEL.testEmail, recipient),
 
   qoderHelperGetProxyStats: (): Promise<IpcResult<QoderProxyStats>> =>
-    ipcRenderer.invoke(QODER_HELPER_CHANNEL.getProxyStats)
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.getProxyStats),
+
+  qoderHelperFetchMails: (input: {
+    accountId?: string
+    email: string
+    clientId: string
+    refreshToken: string
+    folder?: string
+  }): Promise<IpcResult<QoderFetchMailResult>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.fetchMails, input)
 }
 
 // Use `contextBridge` APIs to expose Electron APIs to

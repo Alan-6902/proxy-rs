@@ -307,6 +307,8 @@ function App(): React.JSX.Element {
         return <KiroAdminPage key="antigravity" provider="antigravity" />
       case 'qoderAdmin':
         return <KiroAdminPage key="qoder" provider="qoder" />
+      case 'qoderCredits':
+        return <KiroAdminPage key="qoderCredits" provider="qoder" qoderCredits />
       case 'kiroLogs':
         return (
           <LogsPage

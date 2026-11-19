@@ -212,6 +212,8 @@ describe('installAdminWebviewGuards', () => {
       return blocked
     }
     expect(attach(qoderUrl, QODER_ADMIN_PARTITION)).toBe(false)
+    expect(attach(`${qoderUrl}#credits`, QODER_ADMIN_PARTITION)).toBe(false)
+    expect(attach(`${qoderUrl}#credits`, KIRO_ADMIN_PARTITION)).toBe(true)
     expect(attach(qoderUrl, KIRO_ADMIN_PARTITION)).toBe(true)
     expect(attach(ADMIN_URL, QODER_ADMIN_PARTITION)).toBe(true)
   })

@@ -77,6 +77,32 @@ const SELECT_COLUMNS: &str = "id, uid, name, email, pat, access_token, refresh_t
 
 /// 额度 JSON 里带 `used` 的资源包：个人版是 userQuota / addOnQuota，企业版是 orgResourcePackage
 const QUOTA_PARTS: [&str; 3] = ["userQuota", "addOnQuota", "orgResourcePackage"];
+const PERSONAL_QUOTA_PARTS: [&str; 2] = ["userQuota", "addOnQuota"];
+/// 现代 Unix 秒时间戳和毫秒时间戳之间的分界。
+const UNIX_MILLIS_THRESHOLD: i64 = 100_000_000_000;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QoderPersonalCredits {
+    pub remaining: f64,
+    pub expires_at_ms: Option<i64>,
+}
+
+impl QoderPersonalCredits {
+    fn from_quota(quota: &Value) -> Option<Self> {
+        // 组织额度可能由多个账号共享，不能按账号重复累加。
+        let remaining = PERSONAL_QUOTA_PARTS.iter()
+            .filter_map(|key| quota[key]["remaining"].as_f64())
+            .filter(|remaining| *remaining >= 0.0)
+            .reduce(|a, b| a + b)?;
+        let expires_at_ms = quota["expiresAt"].as_i64().filter(|expiry| *expiry > 0)
+            .map(|expiry| if expiry < UNIX_MILLIS_THRESHOLD { expiry * 1000 } else { expiry });
+        Some(Self {
+            remaining: if quota["isQuotaExceeded"].as_bool() == Some(true) { 0.0 } else { remaining },
+            expires_at_ms,
+        })
+    }
+}
 
 /// 本周期已用量：各资源包 `used` 之和；上游一个都没给时返回 None，不动累计
 fn quota_used(quota: &Value) -> Option<f64> {
@@ -128,6 +154,10 @@ impl QoderAccount {
     /// 可以接请求：没被手动禁用，也没到限额
     pub fn schedulable(&self) -> bool {
         !self.disabled && !self.limit_reached()
+    }
+
+    pub fn personal_credits(&self) -> Option<QoderPersonalCredits> {
+        QoderPersonalCredits::from_quota(self.quota.as_ref()?)
     }
 }
 
@@ -183,6 +213,7 @@ pub struct QoderAccountView {
     pub disabled: bool,
     pub expires_at_ms: Option<i64>,
     pub quota: Option<serde_json::Value>,
+    pub personal_credits: Option<QoderPersonalCredits>,
     pub quota_updated_ms: Option<i64>,
     pub last_error: Option<String>,
     pub last_used_ms: Option<i64>,
@@ -208,6 +239,7 @@ impl From<&QoderAccount> for QoderAccountView {
             disabled: a.disabled,
             expires_at_ms: a.expires_at_ms,
             quota: a.quota.clone(),
+            personal_credits: a.personal_credits(),
             quota_updated_ms: a.quota_updated_ms,
             last_error: a.last_error.clone(),
             last_used_ms: a.last_used_ms,

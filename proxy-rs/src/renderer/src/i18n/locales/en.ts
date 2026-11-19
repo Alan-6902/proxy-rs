@@ -54,6 +54,7 @@ const en = {
     kiroAdmin: 'Kiro Proxy',
     antigravityAdmin: 'Antigravity Proxy',
     qoderAdmin: 'Qoder Proxy',
+    qoderCredits: 'Qoder Credits',
     kiroLogs: 'Proxy Logs',
     logs: 'Logs',
     settings: 'Settings',

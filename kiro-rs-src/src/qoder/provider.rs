@@ -778,6 +778,18 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
         Ok(list)
     }
 
+    /// 优先用还有个人积分、且最先到期的账号。到期时间相同或未知时沿用轮询。
+    fn next_chat_account(&self, tried: &[i64]) -> Result<Option<Arc<QoderAccount>>, QoderError> {
+        let now = now_ms();
+        Ok(self.candidates(tried)?.into_iter().min_by_key(|account| {
+            account.personal_credits()
+                .filter(|credits| credits.remaining > 0.0)
+                .and_then(|credits| credits.expires_at_ms)
+                .filter(|expires| *expires > now)
+                .unwrap_or(i64::MAX)
+        }))
+    }
+
     /// last_used_ms 每个账号最多每 LAST_USED_FLUSH_SECS 写一次库：写库会 fsync 并让快照失效，
     /// 不能每个请求都做
     fn touch_used_throttled(&self, id: i64) {
@@ -993,7 +1005,7 @@ pub fn task_for(&self, session: &str, chat: &Value) -> super::converter::TaskCon
         let mut tried = Vec::new();
         let mut last = QoderError::new(503, NO_ACCOUNT_ERROR);
         while tried.len() < MAX_ACCOUNT_ATTEMPTS {
-            let Some(account) = self.candidates(&tried)?.into_iter().next() else { break };
+            let Some(account) = self.next_chat_account(&tried)? else { break };
             tried.push(account.id);
             let mut forced = false;
             let mut lease = match self.lease(account.clone(), false).await {
@@ -1170,6 +1182,41 @@ mod tests {
         let trash = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash");
         std::fs::create_dir_all(&trash).unwrap();
         std::fs::rename(dir, trash.join(dir.file_name().unwrap())).unwrap();
+    }
+
+    #[test]
+    fn chat_prefers_earliest_usable_personal_credits() {
+        let (dir, p) = temp_provider();
+        let now = now_ms();
+        let expires_soon = now + 60_000;
+        let add = |uid: &str, quota| {
+            let id = p.store.upsert(&NewAccount {
+                uid, name: None, email: None, pat: "pt-fixture", access_token: "fixture-token",
+                refresh_token: None, expires_at_ms: now + 30_000,
+                user_type: None, org_id: None, org_name: None,
+            }).unwrap();
+            p.store.update_quota(id, &quota).unwrap();
+            id
+        };
+        let later = add("later", json!({"expiresAt": now + 120_000, "userQuota": {"remaining": 2}}));
+        let soon = add("soon", json!({"expiresAt": expires_soon / 1000, "addOnQuota": {"remaining": 1}}));
+        let earlier = now + 10_000;
+        let disabled = add("disabled", json!({"expiresAt": earlier, "userQuota": {"remaining": 2}}));
+        p.store.set_disabled(disabled, true).unwrap();
+        let limited = add("limited", json!({"expiresAt": earlier, "userQuota": {"remaining": 2}}));
+        p.store.set_spend_limit(limited, Some(0.0)).unwrap();
+        add("shared", json!({"expiresAt": earlier, "orgResourcePackage": {"remaining": 2}}));
+        add("expired", json!({"expiresAt": now - 1, "userQuota": {"remaining": 2}}));
+        add("depleted", json!({"expiresAt": earlier, "userQuota": {"remaining": 0}}));
+        add("exceeded", json!({"expiresAt": earlier, "isQuotaExceeded": true, "userQuota": {"remaining": 2}}));
+        add("unknown", json!({"userQuota": {"remaining": 2}}));
+
+        assert_eq!(p.next_chat_account(&[]).unwrap().unwrap().id, soon);
+        assert_eq!(p.next_chat_account(&[soon]).unwrap().unwrap().id, later);
+        p.cooldowns.lock().insert(soon, Instant::now() + Duration::from_secs(60));
+        assert_eq!(p.next_chat_account(&[]).unwrap().unwrap().id, later);
+        drop(p);
+        trash(&dir);
     }
 
     #[tokio::test]

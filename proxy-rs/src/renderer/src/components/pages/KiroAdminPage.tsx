@@ -15,9 +15,11 @@ const KIRO_RS_RUNNING = 'running'
  * 主进程限定只能加载这个地址，并自动写入 Admin Key，所以这里不需要登录。
  */
 export function KiroAdminPage({
-  provider = 'kiro'
+  provider = 'kiro',
+  qoderCredits = false
 }: {
   provider?: 'kiro' | 'antigravity' | 'qoder'
+  qoderCredits?: boolean
 }): React.JSX.Element {
   const { t } = useTranslation()
   const isEn = t('common.unknown') === 'Unknown'
@@ -40,7 +42,9 @@ export function KiroAdminPage({
     return window.api.onAccountDbStatus(() => void load())
   }, [load])
 
-  const ready = Boolean(view?.enabled && view.url && view.serviceState === KIRO_RS_RUNNING)
+  const showCredits = provider === 'qoder' && qoderCredits
+  const pageUrl = showCredits && view?.url ? `${view.url}#credits` : view?.url
+  const ready = Boolean(view?.enabled && pageUrl && view.serviceState === KIRO_RS_RUNNING)
 
   if (!ready) {
     const starting = view?.enabled && ['starting', 'restarting'].includes(view.serviceState ?? '')
@@ -78,17 +82,15 @@ export function KiroAdminPage({
       <div className="flex items-center gap-2 px-4 py-2 border-b border-border/60 text-sm">
         <LayoutDashboard className="h-4 w-4 text-primary" />
         <span className="font-medium">
-          {provider === 'antigravity'
-            ? isEn
-              ? 'Antigravity Proxy'
-              : 'Agy 反代'
-            : provider === 'qoder'
+          {showCredits
+            ? t('nav.qoderCredits')
+            : provider === 'antigravity'
               ? isEn
-                ? 'Qoder Proxy'
-                : 'Qoder 反代'
-              : isEn
-                ? 'Kiro Proxy'
-                : 'Kiro 反代'}
+                ? 'Antigravity Proxy'
+                : 'Agy 反代'
+              : provider === 'qoder'
+                ? t('nav.qoderAdmin')
+                : t('nav.kiroAdmin')}
         </span>
         <span className="type-code text-xs text-muted-foreground">{view?.url}</span>
         <div className="ml-auto flex gap-1">
@@ -106,7 +108,7 @@ export function KiroAdminPage({
             size="icon"
             className="h-7 w-7"
             title={isEn ? 'Open in browser' : '在浏览器中打开（需手动登录）'}
-            onClick={() => view?.url && window.open(view.url)}
+            onClick={() => pageUrl && window.open(pageUrl)}
           >
             <ExternalLink className="h-3.5 w-3.5" />
           </Button>
@@ -115,7 +117,7 @@ export function KiroAdminPage({
       <webview
         key={provider}
         ref={webviewRef}
-        src={view?.url}
+        src={pageUrl}
         // partition 是 Electron <webview> 的属性，React 的 DOM 属性表里没有
         // eslint-disable-next-line react/no-unknown-property
         partition={view?.partition}

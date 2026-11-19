@@ -256,6 +256,7 @@ export interface QoderAccount {
   disabled: boolean
   expiresAtMs: number | null
   quota: QoderQuota | null
+  personalCredits: { remaining: number; expiresAtMs: number | null } | null
   quotaUpdatedMs: number | null
   lastError: string | null
   lastUsedMs: number | null

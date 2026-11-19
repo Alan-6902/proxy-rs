@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { QoderAccountCard, formatCredits, quotaUnit } from '@/components/qoder-account-card'
 import { QoderModelDialog } from '@/components/qoder-model-dialog'
+import { QoderCreditsOverview } from '@/components/qoder-credits-overview'
 import { QODER_ACCOUNTS_KEY, useAddQoderAccount, useQoderAccounts } from '@/hooks/use-credentials'
 import { refreshQoderAccount } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
@@ -95,6 +96,9 @@ export function QoderPage({ onLogout }: { onLogout: () => void }) {
       </header>
 
       <main className="mx-auto max-w-[1680px] px-4 pb-10 pt-4 md:px-8">
+        {window.location.hash === '#credits' && data && (
+          <QoderCreditsOverview accounts={accounts} />
+        )}
         <section className="credential-toolbar mb-3" aria-labelledby="qoder-account-list-title">
           <div className="credential-toolbar__summary">
             <h1 id="qoder-account-list-title" className="whitespace-nowrap text-lg font-semibold tracking-tight">账号管理</h1>

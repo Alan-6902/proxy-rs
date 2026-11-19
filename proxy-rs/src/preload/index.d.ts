@@ -7,6 +7,13 @@ import type {
   KskAutomationTaskView
 } from '../shared/kskAutomation'
 import type { LocalAdminPushCandidate, LocalAdminPushResult } from '../shared/localAdminPush'
+import type {
+  QoderHelperConfig,
+  QoderHelperSummary,
+  QoderImportedAccount,
+  QoderProxyStats,
+  QoderProxyTestResult
+} from '../shared/qoderHelper'
 
 export interface AccountData {
   accounts: Record<string, unknown>
@@ -704,6 +711,32 @@ export interface KiroApi {
   ) => Promise<IpcResult<LocalAdminPushResult>>
   onKskAutomationStatus: (callback: (event: KskAutomationStatusEvent) => void) => () => void
   onKskAutomationAccountsChanged: (callback: () => void) => () => void
+
+  // Qoder 助手与监控告警
+  qoderHelperGetConfig: () => Promise<IpcResult<QoderHelperConfig>>
+  qoderHelperSaveConfig: (
+    patch: Partial<QoderHelperConfig>
+  ) => Promise<IpcResult<QoderHelperConfig>>
+  qoderHelperListAccounts: () => Promise<
+    IpcResult<{ accounts: QoderImportedAccount[]; summary: QoderHelperSummary }>
+  >
+  qoderHelperImportAccounts: (rawText: string) => Promise<
+    IpcResult<{
+      importedCount: number
+      totalParsed: number
+      syncedCount: number
+      summary: QoderHelperSummary
+    }>
+  >
+  qoderHelperDeleteAccount: (id: string) => Promise<IpcResult<boolean>>
+  qoderHelperClearAccounts: () => Promise<IpcResult<boolean>>
+  qoderHelperSyncAccountToPool: (id: string) => Promise<IpcResult<boolean>>
+  qoderHelperSyncAllPendingToPool: () => Promise<
+    IpcResult<{ total: number; success: number; failed: number }>
+  >
+  qoderHelperTestProxy: (proxyUrl?: string) => Promise<IpcResult<QoderProxyTestResult>>
+  qoderHelperTestEmail: (recipient?: string) => Promise<IpcResult<boolean>>
+  qoderHelperGetProxyStats: () => Promise<IpcResult<QoderProxyStats>>
 }
 
 declare global {

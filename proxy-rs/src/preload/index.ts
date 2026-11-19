@@ -3,6 +3,14 @@ import { SERENA_CHANNEL, type SerenaApi } from '../shared/serena'
 import { electronAPI } from '@electron-toolkit/preload'
 import { IPC, IPC_EVENT } from '../shared/ipcChannels'
 import { KSK_AUTOMATION_CHANNEL } from '../shared/kskAutomation'
+import {
+  QODER_HELPER_CHANNEL,
+  type QoderHelperConfig,
+  type QoderHelperSummary,
+  type QoderImportedAccount,
+  type QoderProxyStats,
+  type QoderProxyTestResult
+} from '../shared/qoderHelper'
 import type {
   AccountData,
   KiroApi,
@@ -864,7 +872,53 @@ const api: KiroApi = {
     const handler = (): void => callback()
     ipcRenderer.on(KSK_AUTOMATION_CHANNEL.accountsChangedEvent, handler)
     return () => ipcRenderer.removeListener(KSK_AUTOMATION_CHANNEL.accountsChangedEvent, handler)
-  }
+  },
+
+  // ============ Qoder 助手与监控告警 ============
+  qoderHelperGetConfig: (): Promise<IpcResult<QoderHelperConfig>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.getConfig),
+
+  qoderHelperSaveConfig: (
+    patch: Partial<QoderHelperConfig>
+  ): Promise<IpcResult<QoderHelperConfig>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.saveConfig, patch),
+
+  qoderHelperListAccounts: (): Promise<
+    IpcResult<{ accounts: QoderImportedAccount[]; summary: QoderHelperSummary }>
+  > => ipcRenderer.invoke(QODER_HELPER_CHANNEL.listAccounts),
+
+  qoderHelperImportAccounts: (
+    rawText: string
+  ): Promise<
+    IpcResult<{
+      importedCount: number
+      totalParsed: number
+      syncedCount: number
+      summary: QoderHelperSummary
+    }>
+  > => ipcRenderer.invoke(QODER_HELPER_CHANNEL.importAccounts, rawText),
+
+  qoderHelperDeleteAccount: (id: string): Promise<IpcResult<boolean>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.deleteAccount, id),
+
+  qoderHelperClearAccounts: (): Promise<IpcResult<boolean>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.clearAccounts),
+
+  qoderHelperSyncAccountToPool: (id: string): Promise<IpcResult<boolean>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.syncAccountToPool, id),
+
+  qoderHelperSyncAllPendingToPool: (): Promise<
+    IpcResult<{ total: number; success: number; failed: number }>
+  > => ipcRenderer.invoke(QODER_HELPER_CHANNEL.syncAllPendingToPool),
+
+  qoderHelperTestProxy: (proxyUrl?: string): Promise<IpcResult<QoderProxyTestResult>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.testProxy, proxyUrl),
+
+  qoderHelperTestEmail: (recipient?: string): Promise<IpcResult<boolean>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.testEmail, recipient),
+
+  qoderHelperGetProxyStats: (): Promise<IpcResult<QoderProxyStats>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.getProxyStats)
 }
 
 // Use `contextBridge` APIs to expose Electron APIs to

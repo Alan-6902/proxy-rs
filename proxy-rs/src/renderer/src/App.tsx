@@ -13,7 +13,8 @@ import {
   ConfigSyncPage,
   LogsPage,
   KiroAdminPage,
-  TaskManagerPage
+  TaskManagerPage,
+  QoderHelperPage
 } from './components/pages'
 import { CloseConfirmDialog } from './components/CloseConfirmDialog'
 import { ConfirmDialogHost } from './components/ui'
@@ -308,7 +309,7 @@ function App(): React.JSX.Element {
       case 'qoderAdmin':
         return <KiroAdminPage key="qoder" provider="qoder" />
       case 'qoderCredits':
-        return <KiroAdminPage key="qoderCredits" provider="qoder" qoderCredits />
+        return <QoderHelperPage onNavigateToAdmin={() => setCurrentPage('qoderAdmin')} />
       case 'kiroLogs':
         return (
           <LogsPage

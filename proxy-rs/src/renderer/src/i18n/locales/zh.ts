@@ -54,7 +54,7 @@ const zh = {
     kiroAdmin: 'Kiro 反代',
     antigravityAdmin: 'Agy 反代',
     qoderAdmin: 'Qoder 反代',
-    qoderCredits: 'Qoder 积分',
+    qoderCredits: 'Qoder 助手',
     kiroLogs: '反代日志',
     logs: '系统日志',
     settings: '设置',

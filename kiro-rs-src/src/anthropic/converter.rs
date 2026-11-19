@@ -367,14 +367,18 @@ pub fn convert_request(req: &MessagesRequest) -> Result<ConversionResult, Conver
     if !tools.is_empty() {
         context = context.with_tools(tools);
     }
+    let content = if text_content.trim().is_empty() && !validated_tool_results.is_empty() {
+        "Tool results provided.".to_string()
+    } else {
+        text_content
+    };
     if !validated_tool_results.is_empty() {
         context = context.with_tool_results(validated_tool_results);
     }
 
     // 12. 构建当前消息
-    // 保留文本内容，即使有工具结果也不丢弃用户文本
-    let content = text_content;
-
+    // 保留文本内容，即使有工具结果也不丢弃用户文本。
+    // 纯 tool_result 没有文本块，但 Kiro 的 user content 不能为空，沿用已验证的占位文本。
     let mut user_input = UserInputMessage::new(content, &model_id)
         .with_context(context)
         .with_origin("AI_EDITOR");
@@ -1051,7 +1055,12 @@ fn merge_user_messages(
         all_tool_results.extend(tool_results);
     }
 
-    let content = content_parts.join("\n");
+    // 纯 tool_result 的历史 user 消息同样不能把 content 留空。
+    let content = if content_parts.is_empty() && !all_tool_results.is_empty() {
+        "Tool results provided.".to_string()
+    } else {
+        content_parts.join("\n")
+    };
     // 保留文本内容，即使有工具结果也不丢弃用户文本
     let mut user_msg = UserMessage::new(&content, model_id);
 
@@ -1789,6 +1798,137 @@ mod tests {
                 }
         }
         assert!(found, "应该在历史中找到 tool_use");
+    }
+
+    fn tool_result_content(state: &ConversationState, id: &str) -> Option<String> {
+        state
+            .history
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(message) => Some(
+                    &message
+                        .user_input_message
+                        .user_input_message_context
+                        .tool_results,
+                ),
+                Message::Assistant(_) => None,
+            })
+            .chain(std::iter::once(
+                &state
+                    .current_message
+                    .user_input_message
+                    .user_input_message_context
+                    .tool_results,
+            ))
+            .flatten()
+            .find(|result| result.tool_use_id == id)
+            .and_then(|result| {
+                result.content.first().and_then(|item| {
+                    item.get("text").and_then(|text| text.as_str()).map(str::to_string)
+                })
+            })
+    }
+
+    #[test]
+    fn test_tool_only_user_messages_keep_content_ids_and_results() {
+        use super::super::types::{Message as AnthropicMessage, Tool as AnthropicTool};
+
+        let mut schema = HashMap::new();
+        schema.insert("type".to_string(), serde_json::json!("object"));
+        let req = MessagesRequest {
+            model: "claude-opus-4.7".to_string(),
+            max_tokens: 1024,
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: serde_json::json!("先查一个，再同时查两个"),
+                },
+                AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: serde_json::json!([
+                        {"type": "tool_use", "id": "toolu_round_1", "name": "lookup", "input": {"query": "one"}}
+                    ]),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: serde_json::json!([
+                        {"type": "tool_result", "tool_use_id": "toolu_round_1", "content": "result-one"}
+                    ]),
+                },
+                AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: serde_json::json!("普通回答仍应原样保留"),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: serde_json::json!("继续查两个"),
+                },
+                AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: serde_json::json!([
+                        {"type": "tool_use", "id": "toolu_round_2a", "name": "lookup", "input": {"query": "two-a"}},
+                        {"type": "tool_use", "id": "toolu_round_2b", "name": "lookup", "input": {"query": "two-b"}}
+                    ]),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: serde_json::json!([
+                        {"type": "tool_result", "tool_use_id": "toolu_round_2a", "content": "result-two-a"},
+                        {"type": "tool_result", "tool_use_id": "toolu_round_2b", "content": "result-two-b"}
+                    ]),
+                },
+            ],
+            stream: false,
+            system: None,
+            tools: Some(vec![AnthropicTool {
+                name: "lookup".to_string(),
+                description: "查找".to_string(),
+                input_schema: schema,
+                tool_type: None,
+                max_uses: None,
+            }]),
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            metadata: None,
+        };
+
+        let state = convert_request(&req).unwrap().conversation_state;
+        let history_contents: Vec<_> = state
+            .history
+            .iter()
+            .map(|message| match message {
+                Message::User(message) => message.user_input_message.content.as_str(),
+                Message::Assistant(message) => message.assistant_response_message.content.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            history_contents,
+            vec![
+                "先查一个，再同时查两个",
+                " ",
+                "Tool results provided.",
+                "普通回答仍应原样保留",
+                "继续查两个",
+                " ",
+            ]
+        );
+        assert_eq!(
+            state.current_message.user_input_message.content,
+            "Tool results provided."
+        );
+        assert_eq!(
+            state
+                .current_message
+                .user_input_message
+                .user_input_message_context
+                .tool_results
+                .len(),
+            2
+        );
+        assert_eq!(tool_result_content(&state, "toolu_round_1").as_deref(), Some("result-one"));
+        assert_eq!(tool_result_content(&state, "toolu_round_2a").as_deref(), Some("result-two-a"));
+        assert_eq!(tool_result_content(&state, "toolu_round_2b").as_deref(), Some("result-two-b"));
     }
 
     #[test]

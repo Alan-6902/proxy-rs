@@ -6,7 +6,9 @@ import {
   type QoderImportedAccount,
   type QoderProxyStats,
   type QoderProxyTestResult,
-  type QoderFetchMailResult
+  type QoderFetchMailResult,
+  type QoderCreatorStartOptions,
+  type QoderCreatorTaskStatus
 } from '../../shared/qoderHelper'
 import type { IpcResult } from '../../shared/ipcResult'
 import type { KiroRsAdminTarget } from '../accountDb/adminApi'
@@ -21,6 +23,7 @@ import { checkLowStockAlert, checkProxyFailureAlert, sendEmailDirectly } from '.
 import { testProxyConnection } from './proxyTester'
 import { fetchQoderProxyStats, syncAccountToQoderPool } from './proxySync'
 import { fetchLeadbeeMails, type FetchLeadbeeInput } from './leadbeeFetcher'
+import { QoderCreatorPipeline } from './creator'
 
 export interface QoderHelperIpcDeps {
   getQoderTarget: () => KiroRsAdminTarget | null
@@ -282,6 +285,59 @@ export function registerQoderHelperIpcHandlers(deps: QoderHelperIpcDeps): void {
           return { success: false, error: res.error || '取件失败' }
         }
         return { success: true, data: res }
+      } catch (err) {
+        return { success: false, error: String(err) }
+      }
+    }
+  )
+
+  // ------------------ Qoder Creator 自动化批量造号 ------------------
+  const pipeline = QoderCreatorPipeline.getInstance()
+  pipeline.setQoderTargetGetter(deps.getQoderTarget)
+
+  ipcMain.handle(QODER_HELPER_CHANNEL.creatorDetectBrowser, async () => {
+    try {
+      const data = pipeline.detectEnvironment()
+      return { success: true, data }
+    } catch (err) {
+      return { success: false, error: String(err) }
+    }
+  })
+
+  ipcMain.handle(
+    QODER_HELPER_CHANNEL.creatorStart,
+    async (event, options: QoderCreatorStartOptions): Promise<IpcResult<boolean>> => {
+      try {
+        const res = await pipeline.start(options, (progress) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('qoder-creator:progress', progress)
+          }
+        })
+        if (!res.success) {
+          return { success: false, error: res.error || '启动失败' }
+        }
+        return { success: true, data: true }
+      } catch (err) {
+        return { success: false, error: String(err) }
+      }
+    }
+  )
+
+  ipcMain.handle(QODER_HELPER_CHANNEL.creatorStop, async (): Promise<IpcResult<boolean>> => {
+    try {
+      pipeline.stop()
+      return { success: true, data: true }
+    } catch (err) {
+      return { success: false, error: String(err) }
+    }
+  })
+
+  ipcMain.handle(
+    QODER_HELPER_CHANNEL.creatorGetStatus,
+    async (): Promise<IpcResult<QoderCreatorTaskStatus>> => {
+      try {
+        const status = pipeline.getStatus()
+        return { success: true, data: status }
       } catch (err) {
         return { success: false, error: String(err) }
       }

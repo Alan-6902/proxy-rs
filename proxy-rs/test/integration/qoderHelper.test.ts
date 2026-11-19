@@ -64,4 +64,39 @@ describe('Qoder 助手账号解析与代理测试', () => {
     expect(extractOtpFromText('No codes here')).toBeUndefined()
     expect(extractOtpFromText('')).toBeUndefined()
   })
+
+  it('Qoder Creator 能够检测本地浏览器并初始化流水线', async () => {
+    const { detectLocalBrowsers, getPreferredBrowserExecutable } = await import(
+      '../../src/main/qoderHelper/creator/browserFinder'
+    )
+    const { PatManager } = await import('../../src/main/qoderHelper/creator/patManager')
+    const { QoderCreatorPipeline } = await import(
+      '../../src/main/qoderHelper/creator/creatorPipeline'
+    )
+
+    const browsers = detectLocalBrowsers()
+    expect(Array.isArray(browsers)).toBe(true)
+    const preferred = getPreferredBrowserExecutable()
+    expect(preferred === null || typeof preferred === 'string').toBe(true)
+
+    // PatManager 能够从 201 响应中提取 >=64 位的 pt- token
+    const mockPat = 'pt-8c6e215d5a50d0ee8c6e215d5a50d0ee8c6e215d5a50d0ee8c6e215d5a50d0ee'
+    const extracted = PatManager.extractToken({
+      status: 201,
+      body: JSON.stringify({ token: mockPat })
+    })
+    expect(extracted).toBe(mockPat)
+
+    // 非 200/201 或太短应被判定为无效
+    expect(PatManager.extractToken({ status: 400, body: 'bad request' })).toBeNull()
+    expect(
+      PatManager.extractToken({ status: 201, body: JSON.stringify({ token: 'pt-short' }) })
+    ).toBeNull()
+
+    // 流水线单例状态
+    const pipeline = QoderCreatorPipeline.getInstance()
+    expect(pipeline).toBeDefined()
+    const status = pipeline.getStatus()
+    expect(status.isRunning).toBe(false)
+  })
 })

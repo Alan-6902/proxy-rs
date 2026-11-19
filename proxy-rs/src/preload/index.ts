@@ -10,7 +10,10 @@ import {
   type QoderImportedAccount,
   type QoderProxyStats,
   type QoderProxyTestResult,
-  type QoderFetchMailResult
+  type QoderFetchMailResult,
+  type QoderCreatorStartOptions,
+  type QoderCreatorTaskStatus,
+  type QoderCreatorProgressEvent
 } from '../shared/qoderHelper'
 import {
   COMMON_SMTP_CHANNEL,
@@ -946,7 +949,33 @@ const api: KiroApi = {
     to: string,
     overrideSmtp?: CommonSmtpConfig
   ): Promise<IpcResult<{ success: boolean; source?: string }>> =>
-    ipcRenderer.invoke(COMMON_SMTP_CHANNEL.sendTestEmail, to, overrideSmtp)
+    ipcRenderer.invoke(COMMON_SMTP_CHANNEL.sendTestEmail, to, overrideSmtp),
+
+  // ============ Qoder Creator 自动化批量造号 ============
+  qoderCreatorDetectBrowser: (): Promise<
+    IpcResult<{
+      browsers: Array<{ name: string; executablePath: string; exists: boolean }>
+      preferredBrowser: string | null
+      hasBrowser: boolean
+    }>
+  > => ipcRenderer.invoke(QODER_HELPER_CHANNEL.creatorDetectBrowser),
+
+  qoderCreatorStart: (options: QoderCreatorStartOptions): Promise<IpcResult<boolean>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.creatorStart, options),
+
+  qoderCreatorStop: (): Promise<IpcResult<boolean>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.creatorStop),
+
+  qoderCreatorGetStatus: (): Promise<IpcResult<QoderCreatorTaskStatus>> =>
+    ipcRenderer.invoke(QODER_HELPER_CHANNEL.creatorGetStatus),
+
+  onQoderCreatorProgress: (callback: (event: QoderCreatorProgressEvent) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, data: QoderCreatorProgressEvent): void => {
+      callback(data)
+    }
+    ipcRenderer.on('qoder-creator:progress', handler)
+    return () => ipcRenderer.removeListener('qoder-creator:progress', handler)
+  }
 }
 
 // Use `contextBridge` APIs to expose Electron APIs to

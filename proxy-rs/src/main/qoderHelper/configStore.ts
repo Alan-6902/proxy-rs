@@ -221,3 +221,20 @@ export function updateAccountRecord(id: string, patch: Partial<QoderImportedAcco
     saveQoderHelperData(data)
   }
 }
+
+export function saveSingleAccount(acc: QoderImportedAccount): void {
+  const data = loadQoderHelperData()
+  const idx = data.accounts.findIndex(
+    (a) =>
+      a.id === acc.id ||
+      (acc.pat && a.pat === acc.pat) ||
+      a.email.toLowerCase() === acc.email.toLowerCase()
+  )
+  if (idx >= 0) {
+    data.accounts[idx] = { ...data.accounts[idx], ...acc, updatedAt: Date.now() }
+  } else {
+    data.accounts.push(acc)
+  }
+  saveQoderHelperData(data)
+}
+

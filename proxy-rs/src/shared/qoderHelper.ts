@@ -10,7 +10,11 @@ export const QODER_HELPER_CHANNEL = {
   testProxy: 'qoder-helper:test-proxy',
   testEmail: 'qoder-helper:test-email',
   getProxyStats: 'qoder-helper:get-proxy-stats',
-  fetchMails: 'qoder-helper:fetch-mails'
+  fetchMails: 'qoder-helper:fetch-mails',
+  creatorDetectBrowser: 'qoder-creator:detect-browser',
+  creatorStart: 'qoder-creator:start',
+  creatorStop: 'qoder-creator:stop',
+  creatorGetStatus: 'qoder-creator:get-status'
 } as const
 
 export interface QoderHelperConfig {
@@ -113,3 +117,57 @@ export const DEFAULT_QODER_HELPER_CONFIG: QoderHelperConfig = {
     from: ''
   }
 }
+
+export type QoderCreatorEmailSource = 'leadbee' | 'custom' | 'tempmail'
+
+export interface QoderCreatorCustomAccount {
+  email: string
+  password?: string
+  clientId?: string
+  refreshToken?: string
+}
+
+export interface QoderCreatorStartOptions {
+  /** 目标产号数量 */
+  targetCount: number
+  /** 并发数 (1~3) */
+  concurrency: number
+  /** 是否无头模式 */
+  headless: boolean
+  /** 自定义住宅代理 (例如 http://user:pass@ip:port) */
+  proxyUrl?: string
+  /** 邮箱来源模式 */
+  emailSource: QoderCreatorEmailSource
+  /** 自定义邮箱列表 (格式文本或解析后的数组) */
+  customAccounts?: QoderCreatorCustomAccount[]
+  /** 临时邮箱 Base URL */
+  tempmailBaseUrl?: string
+  /** 成功后自动推入反代池并激活积分 */
+  autoSyncToPool: boolean
+  /** 自定义 Chromium 路径（可选） */
+  browserExecutablePath?: string
+}
+
+export interface QoderCreatorTaskStatus {
+  isRunning: boolean
+  totalTarget: number
+  completedCount: number
+  successCount: number
+  failCount: number
+  currentEmail?: string
+  currentStep?: string
+  logs: string[]
+  createdPats: Array<{
+    email: string
+    pat: string
+    createdAt: number
+    syncedToPool: boolean
+  }>
+  error?: string
+}
+
+export interface QoderCreatorProgressEvent {
+  status: QoderCreatorTaskStatus
+  logItem?: string
+}
+

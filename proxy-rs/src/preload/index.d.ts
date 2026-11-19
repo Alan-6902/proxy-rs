@@ -13,7 +13,10 @@ import type {
   QoderImportedAccount,
   QoderProxyStats,
   QoderProxyTestResult,
-  QoderFetchMailResult
+  QoderFetchMailResult,
+  QoderCreatorStartOptions,
+  QoderCreatorTaskStatus,
+  QoderCreatorProgressEvent
 } from '../shared/qoderHelper'
 import type { CommonSmtpConfig, CommonSmtpView } from '../shared/commonSmtp'
 
@@ -754,6 +757,19 @@ export interface KiroApi {
     to: string,
     overrideSmtp?: CommonSmtpConfig
   ) => Promise<IpcResult<{ success: boolean; source?: string }>>
+
+  // Qoder Creator 自动化批量造号
+  qoderCreatorDetectBrowser: () => Promise<
+    IpcResult<{
+      browsers: Array<{ name: string; executablePath: string; exists: boolean }>
+      preferredBrowser: string | null
+      hasBrowser: boolean
+    }>
+  >
+  qoderCreatorStart: (options: QoderCreatorStartOptions) => Promise<IpcResult<boolean>>
+  qoderCreatorStop: () => Promise<IpcResult<boolean>>
+  qoderCreatorGetStatus: () => Promise<IpcResult<QoderCreatorTaskStatus>>
+  onQoderCreatorProgress: (callback: (event: QoderCreatorProgressEvent) => void) => () => void
 }
 
 declare global {

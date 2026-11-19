@@ -18,7 +18,13 @@ import {
   Copy,
   Check,
   Inbox,
-  KeyRound
+  KeyRound,
+  Play,
+  Square,
+  Bot,
+  Terminal,
+  Sparkles,
+  Globe
 } from 'lucide-react'
 import {
   Card,
@@ -39,7 +45,10 @@ import type {
   QoderImportedAccount,
   QoderProxyStats,
   QoderProxyTestResult,
-  QoderFetchMailResult
+  QoderFetchMailResult,
+  QoderCreatorTaskStatus,
+  QoderCreatorEmailSource,
+  QoderCreatorCustomAccount
 } from '../../../../shared/qoderHelper'
 import type { CommonSmtpView } from '../../../../shared/commonSmtp'
 
@@ -85,6 +94,30 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
   const [autoPoll, setAutoPoll] = useState(false)
   const [copiedOtp, setCopiedOtp] = useState(false)
 
+  // 自动化造号器状态
+  const [creatorOpen, setCreatorOpen] = useState(true)
+  const [creatorRunning, setCreatorRunning] = useState(false)
+  const [creatorStatus, setCreatorStatus] = useState<QoderCreatorTaskStatus>({
+    isRunning: false,
+    totalTarget: 0,
+    completedCount: 0,
+    successCount: 0,
+    failCount: 0,
+    logs: [],
+    createdPats: []
+  })
+  const [creatorTargetCount, setCreatorTargetCount] = useState<number>(5)
+  const [creatorEmailSource, setCreatorEmailSource] = useState<QoderCreatorEmailSource>('leadbee')
+  const [creatorCustomText, setCreatorCustomText] = useState<string>('')
+  const [creatorHeadless, setCreatorHeadless] = useState<boolean>(true)
+  const [creatorAutoSync, setCreatorAutoSync] = useState<boolean>(true)
+  const [creatorProxyUrl, setCreatorProxyUrl] = useState<string>('')
+  const [detectedBrowser, setDetectedBrowser] = useState<{
+    hasBrowser: boolean
+    preferredBrowser: string | null
+    browsers: Array<{ name: string; executablePath: string; exists: boolean }>
+  } | null>(null)
+
   const selectedAccount =
     accounts.find((a) => a.id === selectedAccountId) ||
     accounts.find((a) => Boolean(a.clientId && a.refreshToken)) ||
@@ -119,6 +152,87 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
   useEffect(() => {
     void loadAllData()
   }, [loadAllData])
+
+  // 监听造号器进度与浏览器检测
+  useEffect(() => {
+    void window.api.qoderCreatorDetectBrowser().then((res) => {
+      if (res.success && res.data) {
+        setDetectedBrowser(res.data)
+      }
+    })
+    void window.api.qoderCreatorGetStatus().then((res) => {
+      if (res.success && res.data) {
+        setCreatorStatus(res.data)
+        setCreatorRunning(res.data.isRunning)
+      }
+    })
+
+    const unlisten = window.api.onQoderCreatorProgress((event) => {
+      setCreatorStatus(event.status)
+      setCreatorRunning(event.status.isRunning)
+      if (event.status.successCount > 0) {
+        void loadAllData()
+      }
+    })
+    return () => unlisten()
+  }, [loadAllData])
+
+  // 启动批量造号
+  const handleStartCreator = async () => {
+    setErrorMsg('')
+    let customAccounts: QoderCreatorCustomAccount[] | undefined = undefined
+    if (creatorEmailSource === 'custom') {
+      const lines = creatorCustomText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+      if (lines.length === 0) {
+        setErrorMsg('请在自定义邮箱框中输入待注册的邮箱列表')
+        return
+      }
+      customAccounts = lines.map((l) => {
+        const parts = l.split(/----+|\t|,/).map((p) => p.trim())
+        if (parts.length >= 4) {
+          return { email: parts[0], password: parts[1], clientId: parts[2], refreshToken: parts[3] }
+        }
+        if (parts.length >= 2) {
+          return { email: parts[0], password: parts[1] }
+        }
+        return { email: parts[0] }
+      })
+    }
+
+    try {
+      const res = await window.api.qoderCreatorStart({
+        targetCount: creatorTargetCount,
+        concurrency: 1,
+        headless: creatorHeadless,
+        proxyUrl: creatorProxyUrl.trim() || config?.proxy.url || undefined,
+        emailSource: creatorEmailSource,
+        customAccounts,
+        autoSyncToPool: creatorAutoSync
+      })
+      if (!res.success) {
+        setErrorMsg(res.error || '启动批量造号失败')
+      } else {
+        setCreatorRunning(true)
+        setNotice('自动化批量造号引擎已启动！可在下方查看实时流水线日志')
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  // 停止批量造号
+  const handleStopCreator = async () => {
+    try {
+      await window.api.qoderCreatorStop()
+      setCreatorRunning(false)
+      setNotice('已发送停止指令')
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    }
+  }
 
   // 保存配置
   const handleSaveConfig = async (patch: Partial<QoderHelperConfig>) => {
@@ -416,6 +530,335 @@ export function QoderHelperPage({ onNavigateToAdmin }: QoderHelperPageProps): Re
           </CardContent>
         </Card>
       </div>
+
+      {/* 🚀 全自动化批量造号控制台 (Auto Creator) */}
+      <Card className="glass-panel border-border/70 border-primary/20 shadow-sm">
+        <CardHeader className="py-3.5 px-4 border-b border-border/50 bg-gradient-to-r from-primary/5 via-transparent to-transparent">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="p-1.5 rounded-lg bg-primary/10 text-primary">
+                <Bot className="h-5 w-5" />
+              </div>
+              <div>
+                <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                  自动化批量造号引擎 (Auto Creator)
+                  {creatorRunning ? (
+                    <Badge variant="default" className="text-[11px] animate-pulse bg-emerald-600">
+                      <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                      正在流水线造号
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="text-[11px]">
+                      就绪
+                    </Badge>
+                  )}
+                </CardTitle>
+                <CardDescription className="text-xs mt-0.5">
+                  纯前端 Canvas 缺口定位算法过阿里云滑块，免打码平台，全自动接码、签发 1 年期 PAT 并自动推入反代池
+                </CardDescription>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {detectedBrowser?.hasBrowser ? (
+                <Badge variant="secondary" className="text-xs text-emerald-600 dark:text-emerald-400">
+                  <Globe className="h-3 w-3 mr-1" />
+                  Chrome/Edge 环境已就绪
+                </Badge>
+              ) : (
+                <Badge variant="destructive" className="text-xs">
+                  未检测到系统 Chrome，请先安装
+                </Badge>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setCreatorOpen(!creatorOpen)}
+                className="h-8 w-8 p-0"
+              >
+                {creatorOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+
+        {creatorOpen && (
+          <div className="p-4 space-y-4">
+            {/* 控制与参数行 */}
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 p-3 rounded-xl bg-muted/20 border border-border/50">
+              <div>
+                <label className="text-xs font-medium text-foreground block mb-1">
+                  目标产号数量
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    type="number"
+                    min={1}
+                    max={300}
+                    value={creatorTargetCount}
+                    disabled={creatorRunning}
+                    onChange={(e) => setCreatorTargetCount(Math.max(1, parseInt(e.target.value) || 1))}
+                    className="h-8 text-xs font-mono"
+                  />
+                  <div className="flex gap-1">
+                    {[5, 10, 20].map((num) => (
+                      <Button
+                        key={num}
+                        type="button"
+                        size="sm"
+                        variant={creatorTargetCount === num ? 'default' : 'outline'}
+                        disabled={creatorRunning}
+                        onClick={() => setCreatorTargetCount(num)}
+                        className="h-8 px-2 text-xs"
+                      >
+                        {num}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-medium text-foreground block mb-1">邮箱来源模式</label>
+                <div className="flex rounded-lg border border-border p-0.5 bg-background">
+                  <button
+                    type="button"
+                    disabled={creatorRunning}
+                    onClick={() => setCreatorEmailSource('leadbee')}
+                    className={`flex-1 py-1 text-xs rounded-md transition-colors ${
+                      creatorEmailSource === 'leadbee'
+                        ? 'bg-primary text-primary-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    现有待处理库
+                  </button>
+                  <button
+                    type="button"
+                    disabled={creatorRunning}
+                    onClick={() => setCreatorEmailSource('custom')}
+                    className={`flex-1 py-1 text-xs rounded-md transition-colors ${
+                      creatorEmailSource === 'custom'
+                        ? 'bg-primary text-primary-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    自定义粘贴
+                  </button>
+                  <button
+                    type="button"
+                    disabled={creatorRunning}
+                    onClick={() => setCreatorEmailSource('tempmail')}
+                    className={`flex-1 py-1 text-xs rounded-md transition-colors ${
+                      creatorEmailSource === 'tempmail'
+                        ? 'bg-primary text-primary-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    临时邮箱
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-medium text-foreground block mb-1">
+                  动态住宅代理 (可选)
+                </label>
+                <Input
+                  type="text"
+                  placeholder={config?.proxy.url ? '留空复用已有代理配置' : 'http://user:pass@ip:port'}
+                  value={creatorProxyUrl}
+                  disabled={creatorRunning}
+                  onChange={(e) => setCreatorProxyUrl(e.target.value)}
+                  className="h-8 text-xs font-mono"
+                />
+              </div>
+
+              <div className="flex flex-col justify-end">
+                {creatorRunning ? (
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    onClick={handleStopCreator}
+                    className="h-8 font-medium"
+                  >
+                    <Square className="h-3.5 w-3.5 mr-1.5 fill-current" />
+                    停止流水线任务
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    disabled={!detectedBrowser?.hasBrowser}
+                    onClick={handleStartCreator}
+                    className="h-8 font-medium bg-emerald-600 hover:bg-emerald-700 text-white"
+                  >
+                    <Play className="h-3.5 w-3.5 mr-1.5 fill-current" />
+                    开始自动化批量造号
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {/* 开关选项 */}
+            <div className="flex flex-wrap items-center justify-between gap-4 px-1 text-xs text-muted-foreground">
+              <div className="flex items-center gap-4">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Switch
+                    checked={creatorAutoSync}
+                    disabled={creatorRunning}
+                    onCheckedChange={setCreatorAutoSync}
+                  />
+                  <span>产号成功后自动推入 Qoder 反代池并激活积分</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Switch
+                    checked={creatorHeadless}
+                    disabled={creatorRunning}
+                    onCheckedChange={setCreatorHeadless}
+                  />
+                  <span>无痕静默后台运行 (关闭可观察浏览器拖滑块过程)</span>
+                </label>
+              </div>
+              {creatorEmailSource === 'leadbee' && (
+                <span className="text-[11px]">
+                  将自动从下方「待处理」列表中提取邮箱，并通过 Leadbee 在线取件提取验证码
+                </span>
+              )}
+            </div>
+
+            {/* 自定义邮箱粘贴框 (当选择自定义时展开) */}
+            {creatorEmailSource === 'custom' && (
+              <div className="space-y-1.5">
+                <span className="text-xs font-medium text-foreground">
+                  粘贴待注册的邮箱列表（支持 <code>邮箱----密码----clientId----refreshToken</code> 或{' '}
+                  <code>邮箱----密码</code>，一行一个）：
+                </span>
+                <textarea
+                  rows={3}
+                  disabled={creatorRunning}
+                  placeholder={`user001@company.com----Password123!----clientId----refreshToken\nuser002@company.com----Password123!`}
+                  value={creatorCustomText}
+                  onChange={(e) => setCreatorCustomText(e.target.value)}
+                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-xs font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                />
+              </div>
+            )}
+
+            {/* 实时流水线监控看板 */}
+            <div className="rounded-xl border border-border/60 bg-muted/10 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-foreground flex items-center gap-1.5">
+                    <Terminal className="h-3.5 w-3.5 text-primary" />
+                    流水线监控进度:
+                  </span>
+                  <Badge variant="outline" className="text-xs font-mono">
+                    已完成: {creatorStatus.completedCount} / {creatorStatus.totalTarget || creatorTargetCount}
+                  </Badge>
+                  <Badge variant="secondary" className="text-xs text-emerald-600 dark:text-emerald-400">
+                    成功: {creatorStatus.successCount}
+                  </Badge>
+                  {creatorStatus.failCount > 0 && (
+                    <Badge variant="destructive" className="text-xs">
+                      失败: {creatorStatus.failCount}
+                    </Badge>
+                  )}
+                </div>
+                {creatorStatus.currentStep && (
+                  <Badge variant="default" className="text-xs bg-primary/20 text-primary border-primary/30">
+                    {creatorStatus.currentStep}
+                  </Badge>
+                )}
+              </div>
+
+              {/* 进度条 */}
+              <div className="w-full bg-muted rounded-full h-2 overflow-hidden">
+                <div
+                  className="bg-emerald-500 h-2 transition-all duration-300 rounded-full"
+                  style={{
+                    width: `${
+                      creatorStatus.totalTarget > 0
+                        ? Math.min(100, Math.round((creatorStatus.completedCount / creatorStatus.totalTarget) * 100))
+                        : 0
+                    }%`
+                  }}
+                />
+              </div>
+
+              {/* 终端实时日志窗口 */}
+              <div className="bg-slate-950 text-slate-100 rounded-lg p-3 font-mono text-[11px] leading-relaxed h-44 overflow-y-auto select-text border border-slate-800">
+                {creatorStatus.logs.length === 0 ? (
+                  <div className="text-slate-500 flex items-center justify-center h-full">
+                    <span>等待启动任务，流水线实时日志将在此滚动展示...</span>
+                  </div>
+                ) : (
+                  creatorStatus.logs.map((logLine, idx) => (
+                    <div
+                      key={idx}
+                      className={
+                        logLine.includes('🎉') || logLine.includes('成功')
+                          ? 'text-emerald-400'
+                          : logLine.includes('❌') || logLine.includes('失败')
+                          ? 'text-rose-400'
+                          : logLine.includes('⚠️')
+                          ? 'text-amber-400'
+                          : 'text-slate-300'
+                      }
+                    >
+                      {logLine}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* 本次产出的 PAT 列表 */}
+              {creatorStatus.createdPats.length > 0 && (
+                <div className="pt-2 border-t border-border/40 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-foreground flex items-center gap-1.5">
+                      <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                      本次产出凭据 ({creatorStatus.createdPats.length} 个):
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 text-[11px] px-2"
+                      onClick={() => {
+                        const allPats = creatorStatus.createdPats.map((p) => p.pat).join('\n')
+                        navigator.clipboard.writeText(allPats)
+                        setNotice('已全选复制全部产出的 PAT')
+                        setTimeout(() => setNotice(''), 2500)
+                      }}
+                    >
+                      <Copy className="h-3 w-3 mr-1" />
+                      一键复制全部 PAT
+                    </Button>
+                  </div>
+                  <div className="max-h-28 overflow-y-auto space-y-1">
+                    {creatorStatus.createdPats.map((item, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between gap-2 p-1.5 rounded bg-background border border-border/40 text-[11px] font-mono"
+                      >
+                        <span className="truncate max-w-[200px] text-muted-foreground">{item.email}</span>
+                        <span className="truncate flex-1 text-primary">{item.pat}</span>
+                        {item.syncedToPool ? (
+                          <Badge variant="outline" className="text-[10px] text-emerald-600 shrink-0">
+                            已入反代池
+                          </Badge>
+                        ) : (
+                          <Badge variant="secondary" className="text-[10px] shrink-0">
+                            未同步
+                          </Badge>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </Card>
 
       {/* 2. 待处理邮箱与导入池 */}
       <Card className="glass-panel border-border/70">

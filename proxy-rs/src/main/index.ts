@@ -100,7 +100,6 @@ import {
   sendKskAutomationAccountsChanged,
   sendKskAutomationStatus
 } from './kskAutomation/ipc-handlers'
-import { registerQoderHelperIpcHandlers } from './qoderHelper'
 import { registerCommonSmtpIpcHandlers } from './commonSmtp'
 import type { KskLivenessOptions, ProviderKskCredential } from '../shared/kskAutomation'
 import {
@@ -3184,11 +3183,6 @@ app.whenReady().then(async () => {
   })
   void kskAutomationManager.start().catch((err) => {
     console.warn('[KskAutomation] Failed to start:', err)
-  })
-
-  // ============ Qoder 助手与监控告警 IPC ============
-  registerQoderHelperIpcHandlers({
-    getQoderTarget: () => qoderAdminTarget()
   })
 
   // ============ 全局公共 SMTP 邮件发信服务 IPC ============

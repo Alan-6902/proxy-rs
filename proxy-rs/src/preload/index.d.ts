@@ -7,17 +7,6 @@ import type {
   KskAutomationTaskView
 } from '../shared/kskAutomation'
 import type { LocalAdminPushCandidate, LocalAdminPushResult } from '../shared/localAdminPush'
-import type {
-  QoderHelperConfig,
-  QoderHelperSummary,
-  QoderImportedAccount,
-  QoderProxyStats,
-  QoderProxyTestResult,
-  QoderFetchMailResult,
-  QoderCreatorStartOptions,
-  QoderCreatorTaskStatus,
-  QoderCreatorProgressEvent
-} from '../shared/qoderHelper'
 import type { CommonSmtpConfig, CommonSmtpView } from '../shared/commonSmtp'
 
 export interface AccountData {
@@ -717,39 +706,6 @@ export interface KiroApi {
   onKskAutomationStatus: (callback: (event: KskAutomationStatusEvent) => void) => () => void
   onKskAutomationAccountsChanged: (callback: () => void) => () => void
 
-  // Qoder 助手与监控告警
-  qoderHelperGetConfig: () => Promise<IpcResult<QoderHelperConfig>>
-  qoderHelperSaveConfig: (
-    patch: Partial<QoderHelperConfig>
-  ) => Promise<IpcResult<QoderHelperConfig>>
-  qoderHelperListAccounts: () => Promise<
-    IpcResult<{ accounts: QoderImportedAccount[]; summary: QoderHelperSummary }>
-  >
-  qoderHelperImportAccounts: (rawText: string) => Promise<
-    IpcResult<{
-      importedCount: number
-      totalParsed: number
-      syncedCount: number
-      summary: QoderHelperSummary
-    }>
-  >
-  qoderHelperDeleteAccount: (id: string) => Promise<IpcResult<boolean>>
-  qoderHelperClearAccounts: () => Promise<IpcResult<boolean>>
-  qoderHelperSyncAccountToPool: (id: string) => Promise<IpcResult<boolean>>
-  qoderHelperSyncAllPendingToPool: () => Promise<
-    IpcResult<{ total: number; success: number; failed: number }>
-  >
-  qoderHelperTestProxy: (proxyUrl?: string) => Promise<IpcResult<QoderProxyTestResult>>
-  qoderHelperTestEmail: (recipient?: string) => Promise<IpcResult<boolean>>
-  qoderHelperGetProxyStats: () => Promise<IpcResult<QoderProxyStats>>
-  qoderHelperFetchMails: (input: {
-    accountId?: string
-    email: string
-    clientId: string
-    refreshToken: string
-    folder?: string
-  }) => Promise<IpcResult<QoderFetchMailResult>>
-
   // 公共 SMTP 邮件服务
   commonSmtpGetView: () => Promise<IpcResult<CommonSmtpView>>
   commonSmtpSaveConfig: (config: CommonSmtpConfig) => Promise<IpcResult<CommonSmtpView>>
@@ -757,19 +713,6 @@ export interface KiroApi {
     to: string,
     overrideSmtp?: CommonSmtpConfig
   ) => Promise<IpcResult<{ success: boolean; source?: string }>>
-
-  // Qoder Creator 自动化批量造号
-  qoderCreatorDetectBrowser: () => Promise<
-    IpcResult<{
-      browsers: Array<{ name: string; executablePath: string; exists: boolean }>
-      preferredBrowser: string | null
-      hasBrowser: boolean
-    }>
-  >
-  qoderCreatorStart: (options: QoderCreatorStartOptions) => Promise<IpcResult<boolean>>
-  qoderCreatorStop: () => Promise<IpcResult<boolean>>
-  qoderCreatorGetStatus: () => Promise<IpcResult<QoderCreatorTaskStatus>>
-  onQoderCreatorProgress: (callback: (event: QoderCreatorProgressEvent) => void) => () => void
 }
 
 declare global {

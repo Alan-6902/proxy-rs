@@ -1,6 +1,6 @@
-import { app } from 'electron'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import {
   DEFAULT_QODER_HELPER_CONFIG,
@@ -18,7 +18,15 @@ interface StoredData {
 }
 
 function getStorePath(): string {
-  return join(app.getPath('userData'), 'qoder-helper-data.json')
+  try {
+    const electron = require('electron')
+    if (electron?.app && typeof electron.app.getPath === 'function') {
+      return join(electron.app.getPath('userData'), 'qoder-helper-data.json')
+    }
+  } catch {
+    // 忽略未在 Electron 上下文中运行时的错误
+  }
+  return join(homedir(), '.proxy-rs', 'qoder-helper-data.json')
 }
 
 let cachedData: StoredData | null = null

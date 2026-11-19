@@ -373,8 +373,13 @@ export class QoderCreatorPipeline {
       }
 
       // 点击 Continue
-      await this.clickAny(page, ['button:has-text("Continue")', 'button[type="submit"]'])
-      await page.waitForTimeout(3000)
+      await this.clickAny(page, [
+        'button:has-text("Continue")',
+        'button:has-text("继续")',
+        'button:has-text("继 续")',
+        'button[type="submit"]'
+      ])
+      await page.waitForTimeout(3500)
 
       // 填写密码
       this.status.currentStep = '正在输入密码'
@@ -387,8 +392,13 @@ export class QoderCreatorPipeline {
         await pwInput.click({ force: true })
         await page.keyboard.type(password, { delay: 20 })
       }
-      await this.clickAny(page, ['button:has-text("Continue")', 'button[type="submit"]'])
-      await page.waitForTimeout(3000)
+      await this.clickAny(page, [
+        'button:has-text("Continue")',
+        'button:has-text("继续")',
+        'button:has-text("继 续")',
+        'button[type="submit"]'
+      ])
+      await page.waitForTimeout(3500)
 
       // 解决阿里云滑块验证码
       this.status.currentStep = '正在纯前端 Canvas 识别并拖拽滑块'
@@ -396,6 +406,8 @@ export class QoderCreatorPipeline {
       await this.clickAny(page, [
         '#aliyunCaptcha-captcha-body',
         'button:has-text("Click to verify")',
+        'button:has-text("点击完成验证")',
+        'button:has-text("点击验证")',
         '#aliyunCaptcha-sliding-slider'
       ])
       await page.waitForTimeout(2500)
@@ -454,7 +466,10 @@ export class QoderCreatorPipeline {
       await page.waitForTimeout(500)
       await this.clickAny(page, [
         'button:has-text("Create account")',
+        'button:has-text("创建账号")',
         'button:has-text("Verify")',
+        'button:has-text("验证")',
+        'button:has-text("完成注册")',
         'button[type="submit"]'
       ])
 

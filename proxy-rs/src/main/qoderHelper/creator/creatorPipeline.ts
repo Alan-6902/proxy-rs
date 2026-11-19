@@ -1,7 +1,13 @@
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core'
 import { v4 as uuidv4 } from 'uuid'
 import { getPreferredBrowserExecutable, detectLocalBrowsers } from './browserFinder'
-import { CHROMIUM_LAUNCH_ARGS, getRandomUserAgent, STEALTH_JS, QODER_REDIRECT_JS } from './stealth'
+import {
+  CHROMIUM_LAUNCH_ARGS,
+  getRandomUserAgent,
+  STEALTH_JS,
+  QODER_REDIRECT_JS,
+  resolveProxyGeo
+} from './stealth'
 import { solveSliderLocal } from './sliderSolver'
 import { PatManager } from './patManager'
 import { TempikClient } from './tempmail'
@@ -331,6 +337,7 @@ export class QoderCreatorPipeline {
       })
       this.activeBrowser = browser
 
+      const geo = await resolveProxyGeo(options.proxyUrl)
       const userAgent = getRandomUserAgent()
       context = await browser.newContext({
         userAgent,
@@ -338,8 +345,8 @@ export class QoderCreatorPipeline {
           width: 1280 + Math.floor(Math.random() * 100),
           height: 800 + Math.floor(Math.random() * 100)
         },
-        locale: 'en-US',
-        timezoneId: 'America/New_York'
+        locale: geo.locale,
+        timezoneId: geo.timezoneId
       })
 
       // 注入防检测 JS 与重定向拦截
@@ -374,10 +381,10 @@ export class QoderCreatorPipeline {
 
       // 点击 Continue
       await this.clickAny(page, [
+        'button[type="submit"]:visible',
         'button:has-text("Continue")',
         'button:has-text("继续")',
-        'button:has-text("继 续")',
-        'button[type="submit"]'
+        'button:has-text("继 续")'
       ])
       await page.waitForTimeout(3500)
 
@@ -393,28 +400,55 @@ export class QoderCreatorPipeline {
         await page.keyboard.type(password, { delay: 20 })
       }
       await this.clickAny(page, [
+        'button[type="submit"]:visible',
         'button:has-text("Continue")',
         'button:has-text("继续")',
-        'button:has-text("继 续")',
-        'button[type="submit"]'
+        'button:has-text("继 续")'
       ])
       await page.waitForTimeout(3500)
 
-      // 解决阿里云滑块验证码
-      this.status.currentStep = '正在纯前端 Canvas 识别并拖拽滑块'
+      // 阿里云验证码先做环境探测：判定是真人就收起成「Click to verify」按钮，
+      // 点一下直接过；判定可疑才展开拼图。无头环境停在收起态，必须先点按钮再看结果。
+      this.status.currentStep = '正在等待人机校验'
       this.notifyProgress()
-      await this.clickAny(page, [
-        '#aliyunCaptcha-captcha-body',
-        'button:has-text("Click to verify")',
-        'button:has-text("点击完成验证")',
-        'button:has-text("点击验证")',
-        '#aliyunCaptcha-sliding-slider'
-      ])
-      await page.waitForTimeout(2500)
 
-      const solved = await solveSliderLocal(page, 5, (msg) => this.log(msg))
-      if (!solved) {
-        return { success: false, error: '阿里云滑块验证未能通过' }
+      const humanCheck = page.getByText('we need to be sure you are human')
+      const captchaAppeared = await humanCheck
+        .waitFor({ timeout: 20000 })
+        .then(() => true)
+        .catch(() => false)
+
+      if (captchaAppeared) {
+        await page.getByRole('button', { name: 'Click to verify' }).click({ timeout: 5000 })
+        this.log('已点击 Click to verify，等待校验结果')
+
+        const outcome = await page
+          .waitForFunction(
+            () => {
+              const img = document.querySelector('#aliyunCaptcha-img') as HTMLImageElement | null
+              if (img && img.complete && img.naturalWidth > 0) return 'puzzle'
+              const text = document.body ? document.body.innerText : ''
+              if (!text.includes('we need to be sure you are human')) return 'passed'
+              return false
+            },
+            undefined,
+            { timeout: 20000 }
+          )
+          .then(async (handle) => (await handle.jsonValue()) as string)
+          .catch(() => 'timeout')
+
+        if (outcome === 'puzzle') {
+          this.status.currentStep = '正在纯前端 Canvas 识别并拖拽滑块'
+          this.notifyProgress()
+          const solved = await solveSliderLocal(page, 5, (msg) => this.log(msg))
+          if (!solved) {
+            return { success: false, error: '阿里云滑块验证未能通过' }
+          }
+        } else if (outcome === 'timeout') {
+          return { success: false, error: '人机校验无响应：点击后既未通过也未出现拼图' }
+        } else {
+          this.log('人机校验点击后直接通过')
+        }
       }
 
       await page.waitForTimeout(2000)
@@ -427,7 +461,7 @@ export class QoderCreatorPipeline {
       let otpCode: string | null = null
 
       if (account.clientId && account.refreshToken) {
-        // 使用 Leadbee 取件
+        // 使用 Leadbee / Fyui 取件
         otpCode = await this.pollLeadbeeOtp(account.email, account.clientId, account.refreshToken)
       } else if (tempmailClient) {
         // 使用 Tempmail 取件
@@ -450,27 +484,29 @@ export class QoderCreatorPipeline {
       this.status.currentStep = '正在填入验证码'
       this.notifyProgress()
 
-      const otpInputs = await page.$$('input.ant-otp-input')
-      if (otpInputs.length >= 6) {
-        await otpInputs[0].click()
+      const otpInput = await page.$(
+        'input[autocomplete="one-time-code"], input[maxlength="6"], input[aria-label="验证码"], input.ant-otp-input'
+      )
+      if (otpInput) {
+        await otpInput.click()
         await page.waitForTimeout(200)
-        await page.keyboard.type(otpCode, { delay: 80 })
+        await page.keyboard.type(otpCode, { delay: 60 })
       } else {
         const inputs = await page.$$('input:not([type="hidden"])')
         if (inputs.length > 0) {
           await inputs[0].click()
-          await page.keyboard.type(otpCode, { delay: 80 })
+          await page.keyboard.type(otpCode, { delay: 60 })
         }
       }
 
       await page.waitForTimeout(500)
       await this.clickAny(page, [
+        'button[type="submit"]:visible',
         'button:has-text("Create account")',
         'button:has-text("创建账号")',
         'button:has-text("Verify")',
         'button:has-text("验证")',
-        'button:has-text("完成注册")',
-        'button[type="submit"]'
+        'button:has-text("完成注册")'
       ])
 
       // 等待注册完成跳转

@@ -68,10 +68,10 @@ test('模型目录将同款模型的思考档位合并为一行，保留 -lite/-
   assert.deepEqual(groups[3].variants.map((v) => v.mode), ['low', 'high'])
 })
 
-test('只展示 Gemini 与其他模型两个池，同款模型的多个思考档位合并为一个开关', () => {
+test('Gemini 与 Claude 分池展示，同款模型的多个思考档位合并为一个开关', () => {
   const selected = ['claude-opus-5-5-high', 'claude-opus-5-5-low', 'claude-sonnet-5-5-high', 'gemini-3.5-flash-lite', 'gpt-oss-120b-medium']
   const rows = quotaRows({ quota: { models: ultraModels }, quotaUpdatedMs: NOW_MS }, selected, NOW_MS)
-  assert.deepEqual(rows.map((row) => [row.key, row.label]), [['gemini', 'Gemini'], ['other', '其他模型']])
+  assert.deepEqual(rows.map((row) => [row.key, row.label]), [['gemini', 'Gemini'], ['claude', 'Claude']])
   assert.deepEqual(rows[0].models, [{
     id: 'gemini-3.5-flash-lite',
     label: 'Gemini 3.5 Flash Lite',
@@ -113,19 +113,46 @@ test('只勾选合成的 Claude Opus 5.5 Max 时，通过 upstreamModelId 匹配
     modeLabels: ['最高'],
     modelIds: ['claude-opus-5-5-max'],
   }])
-  assert.deepEqual(rows[0].windows, [{ label: '额度', fraction: 0, resetTime: opusWeeklyReset }])
+  assert.deepEqual(rows[0].windows, [
+    { label: '5h', fraction: null, resetTime: null },
+    { label: '周', fraction: 0, resetTime: opusWeeklyReset },
+  ])
 })
 
-test('Flash、Argon、Carbon、Hydrogen 全部归 Gemini 池，同款多档合并', () => {
+test('Flash、Carbon、Hydrogen 归 Gemini 池，Gemini 4 Argon 独立成池，同款多档合并', () => {
   const selected = ['gemini-3.8-flash-high', 'gemini-3.8-flash-tiered', 'gemini-4-argon-high', 'gemini-4-carbon-high', 'gemini-4-hydrogen-xhigh']
   const rows = quotaRows({ quota: { models: ultraModels }, quotaUpdatedMs: NOW_MS }, selected, NOW_MS)
-  assert.equal(rows.length, 1)
-  assert.equal(rows[0].key, 'gemini')
+  assert.deepEqual(rows.map((row) => [row.key, row.label]), [['gemini', 'Gemini'], ['argon', 'Gemini 4 Argon']])
   assert.deepEqual(rows[0].models.map((entry) => entry.id), [
     'gemini-3.8-flash',
-    'gemini-4-argon',
     'gemini-4-carbon',
     'gemini-4-hydrogen',
+  ])
+  assert.deepEqual(rows[1].models.map((entry) => entry.id), ['gemini-4-argon'])
+})
+
+test('Gemini 4 Argon 只展示独立周额桶，不并入 Gemini 周额', () => {
+  const argonReset = '2026-11-17T04:09:32Z'
+  const gemWeeklyReset = '2026-11-14T07:35:22Z'
+  const rows = quotaRows({
+    quota: {
+      models: [
+        model('gemini-4-argon-high', 1, 'Gemini 4 Argon (High)', argonReset),
+        model('gemini-3.8-flash-high', 0.73, 'Gemini 3.8 Flash (High)', gemWeeklyReset),
+      ],
+      groups: [
+        geminiGroup([1, fiveHourReset], [0.73, gemWeeklyReset]),
+        { displayName: 'Gemini 4 Argon', buckets: [bucket('gemini-argon-wtu-weekly', 'weekly', 0.6, argonReset, 'Gemini 4 Argon Weekly Limit')] },
+      ],
+    },
+    quotaUpdatedMs: NOW_MS,
+  }, ['gemini-4-argon-high', 'gemini-3.8-flash-high'], NOW_MS)
+  assert.deepEqual(rows.map((row) => [row.key, row.windows]), [
+    ['gemini', [
+      { label: '5h', fraction: 1, resetTime: fiveHourReset },
+      { label: '周', fraction: 0.73, resetTime: gemWeeklyReset },
+    ]],
+    ['argon', [{ label: '周', fraction: 0.6, resetTime: argonReset }]],
   ])
 })
 
@@ -138,16 +165,16 @@ test('全不选即不显示；账号不支持勾选项时不回退到未勾选�
   assert.deepEqual(rows[0].models.map((m) => m.id), ['gemini-3-flash'])
 })
 
-test('未知 Gemini 模型归 Gemini，其余新模型归其他，缺展示名时保留完整 ID', () => {
+test('未知 Gemini 模型归 Gemini，其余新模型归 Claude 池，缺展示名时保留完整 ID', () => {
   const models = [model('gemini-new-model', 0.4, 'Gemini New'), model('new-provider-model', 0.3, null)]
   const rows = quotaRows({ quota: { models }, quotaUpdatedMs: NOW_MS }, undefined, NOW_MS)
   assert.deepEqual(rows.map((row) => [row.key, row.models.map((m) => [m.id, m.label]), row.windows[0].fraction]), [
     ['gemini', [['gemini-new-model', 'Gemini New']], 0.4],
-    ['other', [['new-provider-model', 'new-provider-model']], 0.3],
+    ['claude', [['new-provider-model', 'new-provider-model']], 0.3],
   ])
 })
 
-test('Gemini 保留 5h / 周双窗口；其他模型忽略恒 100% 假分组桶，只展示单条真实配额状态', () => {
+test('Gemini 与 Claude 都展示 5h / 周双窗口；Claude 周池耗尽时单模型 0% 压过仍报 100% 的分组桶', () => {
   const gem5hReset = '2026-11-10T20:16:22Z'
   const gemWeeklyReset = '2026-11-14T07:35:22Z'
   const fakeWeeklyReset = '2026-11-17T20:00:00Z'
@@ -167,11 +194,12 @@ test('Gemini 保留 5h / 周双窗口；其他模型忽略恒 100% 假分组桶�
     { label: '周', fraction: 0.88, resetTime: gemWeeklyReset },
   ])
   assert.deepEqual(rows[1].windows, [
-    { label: '额度', fraction: 0, resetTime: opusWeeklyReset },
+    { label: '5h', fraction: 1, resetTime: fiveHourReset },
+    { label: '周', fraction: 0, resetTime: opusWeeklyReset },
   ])
 })
 
-test('其他模型完全隔离旧 4.6 体系的 CCPA 3p 分组桶，即使旧 4.6 分组桶发生扣减也不串入 5.5 额度', () => {
+test('Claude 池合并 3p 分组桶与单模型桶，各窗口取最紧约束', () => {
   const activeOpus = [model('claude-opus-5-5-high', 0.99992, 'Claude Opus 5.5 (High)', fiveHourReset)]
   const legacy46Reset = '2026-11-14T08:00:00Z'
   const rows = quotaRows({
@@ -182,7 +210,8 @@ test('其他模型完全隔离旧 4.6 体系的 CCPA 3p 分组桶，即使旧 4.
     quotaUpdatedMs: NOW_MS,
   }, ['claude-opus-5-5-high'], NOW_MS)
   assert.deepEqual(rows[0].windows, [
-    { label: '额度', fraction: 0.99992, resetTime: fiveHourReset },
+    { label: '5h', fraction: 0.97984, resetTime: fiveHourReset },
+    { label: '周', fraction: 0.65, resetTime: legacy46Reset },
   ])
 })
 

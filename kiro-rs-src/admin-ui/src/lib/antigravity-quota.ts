@@ -18,14 +18,23 @@ export interface QuotaModelSwitch {
 }
 
 const POOL_GEMINI = 'gemini'
-const POOL_OTHER = 'other'
+const POOL_CLAUDE = 'claude'
+const POOL_ARGON = 'argon'
+/** 展示顺序与上游额度分组一致：Gemini → Claude/GPT → Gemini 4 Argon */
+const POOL_ORDER = [POOL_GEMINI, POOL_CLAUDE, POOL_ARGON] as const
+type PoolKey = typeof POOL_ORDER[number]
+const POOL_LABELS: Record<PoolKey, string> = {
+  [POOL_GEMINI]: 'Gemini',
+  [POOL_CLAUDE]: 'Claude',
+  [POOL_ARGON]: 'Gemini 4 Argon',
+}
+const ARGON_MODEL_PREFIX = 'gemini-4-argon'
 const LABEL_FIVE_HOUR = '5h'
 const LABEL_WEEKLY = '周'
-const LABEL_QUOTA = '额度'
 
 /** 一个共享额度池；池内同款模型合并为一个开关。 */
 export interface QuotaRow {
-  key: typeof POOL_GEMINI | typeof POOL_OTHER
+  key: PoolKey
   label: string
   models: QuotaModelSwitch[]
   windows: QuotaWindow[]
@@ -45,11 +54,13 @@ interface QuotaConstraint {
   resetTime: string | null
 }
 
-const familyOf = (group: AgQuotaGroup) => {
+/** Argon 有独立周额分组（`gemini-argon-*-weekly`），须先于 Gemini 判定，避免并入 Gemini 周额 */
+const familyOf = (group: AgQuotaGroup): PoolKey => {
   const text = [group.displayName, ...group.buckets.map((b) => `${b.bucketId ?? ''} ${b.displayName ?? ''}`)]
     .join(' ')
     .toLowerCase()
-  return /gemini|argon|carbon|hydrogen/.test(text) ? POOL_GEMINI : POOL_OTHER
+  if (text.includes('argon')) return POOL_ARGON
+  return /gemini|carbon|hydrogen|neon/.test(text) ? POOL_GEMINI : POOL_CLAUDE
 }
 
 const bucketWindow = (bucket: AgQuotaBucket): typeof WINDOW_FIVE_HOUR | typeof WINDOW_WEEKLY | null => {
@@ -59,7 +70,10 @@ const bucketWindow = (bucket: AgQuotaBucket): typeof WINDOW_FIVE_HOUR | typeof W
   return null
 }
 
-const poolOf = (id: string) => (id.startsWith('gemini-') ? POOL_GEMINI : POOL_OTHER)
+const poolOf = (id: string): PoolKey => {
+  if (id.startsWith(ARGON_MODEL_PREFIX)) return POOL_ARGON
+  return id.startsWith('gemini-') ? POOL_GEMINI : POOL_CLAUDE
+}
 
 const parseMs = (iso: string | null): number | null => {
   if (!iso) return null
@@ -94,14 +108,29 @@ interface ResolvedSelection {
   quotaModel: AgQuotaModel
 }
 
-const geminiWindows = (
+const bucketLimits = (buckets: AgQuotaBucket[]): QuotaConstraint[] =>
+  buckets.map((b) => ({ fraction: b.remainingFraction, resetTime: b.resetTime }))
+
+/**
+ * 每个池取「分组窗口桶 + 已勾选模型的单模型桶」中的最紧约束：
+ * - Gemini、Claude/GPT：5h + 周双窗口。单模型桶按 resetTime 与分组桶同源匹配归窗，匹配不上时超出 5h10m 视为周额。
+ *   Claude 5.5 的单模型桶在周池耗尽时会直接变 0% 并给出几天后的解封时刻，而 `3p-*` 分组桶此时可能仍报 100%，
+ *   所以单模型桶必须参与合并，不能只看分组桶。
+ * - Gemini 4 Argon：上游只有独立周额桶，只展示周额。
+ */
+const poolWindows = (
+  key: PoolKey,
   modelConstraints: QuotaConstraint[],
   groups: AgQuotaGroup[],
   refMs: number,
 ): QuotaWindow[] => {
-  const buckets = groups.filter((g) => familyOf(g) === POOL_GEMINI).flatMap((g) => g.buckets)
+  const buckets = groups.filter((g) => familyOf(g) === key).flatMap((g) => g.buckets)
   const fiveHourBuckets = buckets.filter((b) => bucketWindow(b) === WINDOW_FIVE_HOUR)
   const weeklyBuckets = buckets.filter((b) => bucketWindow(b) === WINDOW_WEEKLY)
+
+  if (key === POOL_ARGON) {
+    return [tightest(LABEL_WEEKLY, [...bucketLimits(weeklyBuckets), ...modelConstraints])]
+  }
 
   const fiveHourModels: QuotaConstraint[] = []
   const weeklyModels: QuotaConstraint[] = []
@@ -119,25 +148,10 @@ const geminiWindows = (
   }
 
   return [
-    tightest(LABEL_FIVE_HOUR, [
-      ...fiveHourBuckets.map((b) => ({ fraction: b.remainingFraction, resetTime: b.resetTime })),
-      ...fiveHourModels,
-    ]),
-    tightest(LABEL_WEEKLY, [
-      ...weeklyBuckets.map((b) => ({ fraction: b.remainingFraction, resetTime: b.resetTime })),
-      ...weeklyModels,
-    ]),
+    tightest(LABEL_FIVE_HOUR, [...bucketLimits(fiveHourBuckets), ...fiveHourModels]),
+    tightest(LABEL_WEEKLY, [...bucketLimits(weeklyBuckets), ...weeklyModels]),
   ]
 }
-
-/**
- * 第三方池（Claude 5.5 / GPT-OSS）：实测上游实际仍有 5h + 周 双层共享池（5h 窗口单次扣减在 ~0.008% 量级且固定 `now + 5h` 重置时刻，
- * 周池耗尽时单模型桶直接变为 0% 并返回几天后的周解封时刻）。但 CCPA 的 `3p-5h` / `3p-weekly` 只接在旧 `claude-*-4-6` 池上，
- * AICode 的 `quotaSummary` 仍恒返 100% 占位，因此日常对 5.5 模型无法同时拿到双桶数值，只展示 AICode 单模型桶给出的最紧单条真实状态。
- */
-const otherWindows = (
-  modelConstraints: QuotaConstraint[],
-): QuotaWindow[] => [tightest(LABEL_QUOTA, modelConstraints)]
 
 const poolRow = (
   key: QuotaRow['key'],
@@ -153,9 +167,7 @@ const poolRow = (
     modelConstraints.push({ fraction: quotaModel.remainingFraction, resetTime: quotaModel.resetTime })
   }
 
-  const windows = key === POOL_GEMINI
-    ? geminiWindows(modelConstraints, groups, refMs)
-    : otherWindows(modelConstraints)
+  const windows = poolWindows(key, modelConstraints, groups, refMs)
 
   const grouped = new Map<string, { label: string; modes: { rank: number; text: string }[]; modelIds: string[] }>()
   for (const item of selections) {
@@ -185,13 +197,13 @@ const poolRow = (
 
   return {
     key,
-    label: key === POOL_GEMINI ? 'Gemini' : '其他模型',
+    label: POOL_LABELS[key],
     models,
     windows,
   }
 }
 
-/** 勾选模型分 Gemini / 其他两池展示一次额度，同款模型的多个思考模式合并为一个开关。 */
+/** 勾选模型按 Gemini / Claude / Gemini 4 Argon 三个共享池各展示一次额度，同款模型的多个思考模式合并为一个开关。 */
 export function quotaRows(
   account: Pick<AgAccount, 'quota'> & { quotaUpdatedMs?: number | null },
   enabledModels?: Iterable<EnabledModelInput>,
@@ -217,7 +229,7 @@ export function quotaRows(
   }
 
   const refMs = account.quotaUpdatedMs ?? nowMs
-  return ([POOL_GEMINI, POOL_OTHER] as const).flatMap((key) => {
+  return POOL_ORDER.flatMap((key) => {
     const poolSelections = resolved.filter((item) => poolOf(item.id) === key)
     return poolSelections.length > 0 ? [poolRow(key, poolSelections, account.quota?.groups ?? [], refMs)] : []
   })

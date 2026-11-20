@@ -152,6 +152,9 @@ pub struct AntigravityProvider {
     forbidden_streaks: Mutex<HashMap<i64, (usize, Instant)>>,
     /// 会话指纹 → (账号, 最近使用)；同一会话尽量固定在一个账号上
     sticky_sessions: Mutex<HashMap<String, (i64, Instant)>>,
+    /// 会话指纹 → 最近一次挪走系统提示后成功的时刻；上游拦的是整段系统提示，
+    /// 同一会话后续 Gemini 请求（含空流重试、续跑）一开始就挪，省掉一次必被拦的无明细 429
+    demoted_sessions: Mutex<HashMap<String, Instant>>,
     /// 账号 → 上次把 last_used_ms 写进库的时刻
     last_used_flushed: Mutex<HashMap<i64, Instant>>,
     /// 同一账号的刷新串行化，避免并发请求各自去刷
@@ -188,6 +191,7 @@ impl AntigravityProvider {
             failure_streaks: Mutex::new(HashMap::new()),
             forbidden_streaks: Mutex::new(HashMap::new()),
             sticky_sessions: Mutex::new(HashMap::new()),
+            demoted_sessions: Mutex::new(HashMap::new()),
             last_used_flushed: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             oauth_sessions: Mutex::new(HashMap::new()),
@@ -567,6 +571,33 @@ impl AntigravityProvider {
         map.insert(session_key.to_string(), (id, Instant::now()));
     }
 
+    /// 本会话近期是否已确认要把系统提示挪进 user（过期的顺手清掉）
+    fn session_demoted(&self, session_key: &str) -> bool {
+        let mut map = self.demoted_sessions.lock();
+        match map.get(session_key) {
+            Some(at) if at.elapsed() < Duration::from_secs(STICKY_SESSION_TTL_SECS) => true,
+            Some(_) => {
+                map.remove(session_key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn remember_demoted(&self, session_key: &str) {
+        let mut map = self.demoted_sessions.lock();
+        if map.len() >= STICKY_SESSION_MAX && !map.contains_key(session_key) {
+            let ttl = Duration::from_secs(STICKY_SESSION_TTL_SECS);
+            map.retain(|_, at| at.elapsed() < ttl);
+            if map.len() >= STICKY_SESSION_MAX
+                && let Some(oldest) = map.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(session_key.to_string(), Instant::now());
+    }
+
     /// 成功后记录使用时间：同一账号一分钟内只落一次盘，避免每个请求都 fsync
     fn record_used(&self, id: i64) {
         let due = {
@@ -726,8 +757,12 @@ impl AntigravityProvider {
         let mut all_rate_limited = true;
         let user_agent = client::user_agent();
         let mut thinking_recovery = Some(());
-        // 上游疑似按整句拉黑了系统提示时置位：本请求后续所有账号都改用「指令挪进 user」的形态
-        let mut demote_system = false;
+        // 上游疑似按整句拉黑了系统提示时置位：本请求后续所有账号都改用「指令挪进 user」的形态；
+        // 本会话之前已确认要挪的 Gemini 请求一开始就挪，不再先吃一次无明细 429
+        let mut demote_system = !models::is_claude(model) && session_key.is_some_and(|key| self.session_demoted(key));
+        if demote_system {
+            tracing::info!(model, "Antigravity 本会话已确认系统提示会被上游拦截，直接挪进 user 消息");
+        }
 
         for (attempt, account) in candidates.iter().take(MAX_ACCOUNT_ATTEMPTS).enumerate() {
             if attempt > 0 {
@@ -808,6 +843,9 @@ impl AntigravityProvider {
                         self.clear_failures(account.id, model);
                         if let Some(key) = session_key {
                             self.bind_session(key, account.id);
+                            if demote_system {
+                                self.remember_demoted(key);
+                            }
                         }
                         if account.last_error.is_some()
                             && let Err(e) = self.store.set_error(account.id, None)
@@ -1409,6 +1447,73 @@ mod tests {
                 assert_eq!(retry["contents"][0]["parts"][1]["text"], "hello");
             }
         }
+    }
+
+    /// 同一会话挪走系统提示成功后，后续 Gemini 请求一开始就挪，不再先吃一次无明细 429；
+    /// 记录按会话隔离，Claude 模型不受影响
+    #[tokio::test]
+    async fn prompt_block_demotion_is_remembered_per_session() {
+        use axum::{Json, Router, response::IntoResponse};
+        use crate::anthropic::types::MessagesRequest;
+
+        const MARKER: &str = "BLOCKED-PHRASE-MARKER";
+        let (_db, mut provider, _ids) = provider_with_accounts(&["prompt-block-session@test.invalid"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
+        provider.generate_client = Client::builder().no_proxy().build().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = requests.clone();
+        // 上游只拦系统提示里带 MARKER 的请求
+        let app = Router::new().fallback(move |Json(body): Json<Value>| {
+            let captured = captured.clone();
+            async move {
+                let blocked = body["request"]["systemInstruction"]["parts"][0]["text"]
+                    .as_str().is_some_and(|text| text.contains(MARKER));
+                captured.lock().push(body);
+                if blocked {
+                    (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": {
+                        "code": 429, "message": "Resource has been exhausted (e.g. check quota).", "status": "RESOURCE_EXHAUSTED"
+                    } }))).into_response()
+                } else {
+                    (StatusCode::OK, "ok").into_response()
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let request = |model: &str| {
+            let raw = serde_json::json!({
+                "model": model, "max_tokens": 4096,
+                "system": format!("Keep answers short. {MARKER}"),
+                "messages": [{ "role": "user", "content": "hello" }]
+            });
+            let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+            let converted = converter::convert(&req, &raw);
+            (raw, req, converted)
+        };
+
+        // (会话, 期望上游请求次数)：首次先被拦一次再挪；同会话再来直接挪；换个会话重新试
+        let (raw, req, converted) = request("gemini-4-carbon-high");
+        for (session, expected_requests) in [("session-a", 2), ("session-a", 1), ("session-b", 2)] {
+            requests.lock().clear();
+            let result = provider.stream_generate(&converted.envelope, &converted.model, Some(session), &req, &raw).await;
+            assert!(result.is_ok(), "{session}");
+            let requests = requests.lock();
+            assert_eq!(requests.len(), expected_requests, "{session}");
+            let sent = &requests[expected_requests - 1]["request"];
+            assert_eq!(sent["systemInstruction"]["parts"][0]["text"], super::super::consts::DEFAULT_IDENTITY, "{session}");
+            assert!(sent["contents"][0]["parts"][0]["text"].as_str().unwrap().contains(MARKER), "{session}");
+        }
+
+        // Claude 不走挪系统提示的兜底：同一会话也照原样发
+        let (raw, req, converted) = request("claude-opus-5-5-high");
+        requests.lock().clear();
+        let _ = provider.stream_generate(&converted.envelope, &converted.model, Some("session-a"), &req, &raw).await;
+        server.abort();
+        let _ = server.await;
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1);
+        let sent = requests[0].to_string();
+        assert!(sent.contains(MARKER) && !sent.contains("<system_instructions>"));
     }
 
     #[test]

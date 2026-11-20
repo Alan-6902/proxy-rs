@@ -271,9 +271,9 @@ impl AihubProvider {
 
     pub async fn refresh_catalog(&self) -> anyhow::Result<usize> {
         let result = async {
-            let html = self.catalog_client.get(catalog::CATALOG_URL).send().await?
-                .error_for_status()?.text().await?;
-            catalog::parse_catalog_html(&html)
+            let body: Value = self.catalog_client.get(catalog::CATALOG_URL).send().await?
+                .error_for_status()?.json().await?;
+            catalog::parse_catalog(&body)
         }.await;
         match result {
             Ok(models) => {

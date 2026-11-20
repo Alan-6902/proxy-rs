@@ -1,21 +1,18 @@
 //! AIHub 模型目录与计价
 //!
-//! 目录来自官网公开的模型页（Next.js 服务端渲染，模型列表内嵌在 `self.__next_f.push` 数据里），
-//! 不需要 Key。价格单位是 USD / 百万 token，`discount` 是折扣系数（缺省为 1）。
+//! 目录来自官网模型页背后的公开定价接口（`/api/models/pricing`），不需要 Key 或登录。
+//! 价格单位是 USD / 百万 token，`discount` 是折扣系数（缺省为 1）。
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-/// 官网模型页
-pub const CATALOG_URL: &str = "https://aihub.yeahmobi.com/zh-CN/models";
+/// 官网定价接口：`{"success":true,"data":{"total":N,"models":[...]}}`
+pub const CATALOG_URL: &str = "https://aihub.yeahmobi.com/api/models/pricing";
 /// 只有文本模型走对话接口，目录里其余类型（图像、视频、向量……）不进 `/v1/models`
 pub const CHAT_MODEL_TYPE: &str = "LLM";
 /// 峰谷分档里的峰时档：时段划分页面上没给，按峰时价估，宁高勿低
 const PEAK_TIER_LABEL: &str = "peak";
 const TOKENS_PER_PRICE_UNIT: f64 = 1_000_000.0;
-const RSC_PUSH_PREFIX: &str = "self.__next_f.push(";
-const RSC_PUSH_SUFFIX: &str = ")</script>";
-const MODELS_MARKER: &str = "{\"models\":[";
 
 /// 页面里缺省字段写成字符串 `"$undefined"`；数字以外的值一律当缺省
 fn lenient_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
@@ -140,27 +137,10 @@ impl CatalogModel {
     }
 }
 
-/// 从官网模型页 HTML 里取出模型列表
-pub fn parse_catalog_html(html: &str) -> anyhow::Result<Vec<CatalogModel>> {
-    let mut payload = String::new();
-    let mut rest = html;
-    while let Some(start) = rest.find(RSC_PUSH_PREFIX) {
-        let after = &rest[start + RSC_PUSH_PREFIX.len()..];
-        let Some(end) = after.find(RSC_PUSH_SUFFIX) else { break };
-        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&after[..end])
-            && let Some(Value::String(chunk)) = items.get(1)
-        {
-            payload.push_str(chunk);
-        }
-        rest = &after[end..];
-    }
-    let start = payload.find(MODELS_MARKER)
-        .ok_or_else(|| anyhow::anyhow!("模型页里没有找到模型列表，官网结构可能变了"))?;
-    let mut stream = serde_json::Deserializer::from_str(&payload[start..]).into_iter::<Value>();
-    let wrapper = stream.next()
-        .ok_or_else(|| anyhow::anyhow!("模型列表为空"))?
-        .map_err(|e| anyhow::anyhow!("解析模型列表失败: {e}"))?;
-    let models: Vec<CatalogModel> = serde_json::from_value(wrapper["models"].clone())
+/// 解析定价接口的响应体
+pub fn parse_catalog(body: &Value) -> anyhow::Result<Vec<CatalogModel>> {
+    anyhow::ensure!(body["success"] == Value::Bool(true), "定价接口返回失败: {}", body["error"]);
+    let models: Vec<CatalogModel> = serde_json::from_value(body["data"]["models"].clone())
         .map_err(|e| anyhow::anyhow!("解析模型字段失败: {e}"))?;
     anyhow::ensure!(!models.is_empty(), "模型列表为空");
     Ok(models)
@@ -175,11 +155,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_models_embedded_in_next_payload() {
-        let inner = r#"11:["$","$L30",null,{"models":[{"modelName":"qwen-plus","alias":"alibaba/qwen-plus","isThinking":false,"modelType":"LLM","channel":"QWEN","enabled":true,"discount":1,"inputPrice":0.11,"outputPrice":0.28,"cachedInputPrice":"$undefined","inputTiers":"$undefined"}]}]"#;
-        let push = serde_json::to_string(&serde_json::json!([1, inner])).unwrap();
-        let html = format!("<script>self.__next_f.push([1,\"x\"])</script><script>self.__next_f.push({push})</script>");
-        let models = parse_catalog_html(&html).unwrap();
+    fn parses_pricing_api_response() {
+        let body = serde_json::json!({"success":true,"data":{"total":1,"models":[{"modelName":"qwen-plus","alias":"alibaba/qwen-plus",
+            "isThinking":false,"modelType":"LLM","channel":"QWEN","enabled":true,"discount":1,"inputPrice":0.11,"outputPrice":0.28,
+            "cachedInputPrice":null,"inputTiers":null}]}});
+        let models = parse_catalog(&body).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].model_name, "qwen-plus");
         assert_eq!(models[0].alias, "alibaba/qwen-plus");
@@ -187,7 +167,8 @@ mod tests {
         assert_eq!(models[0].cached_input_price, None);
         assert!(models[0].input_tiers.is_empty());
         assert!(models[0].is_chat());
-        assert!(parse_catalog_html("<html></html>").is_err());
+        assert!(parse_catalog(&serde_json::json!({"success":false,"error":"x"})).is_err());
+        assert!(parse_catalog(&serde_json::json!({"success":true,"data":{"models":[]}})).is_err());
     }
 
     #[test]
@@ -223,8 +204,8 @@ mod live_tests {
     #[tokio::test]
     #[ignore]
     async fn parses_live_catalog() {
-        let html = reqwest::get(super::CATALOG_URL).await.unwrap().text().await.unwrap();
-        let models = super::parse_catalog_html(&html).unwrap();
+        let body: serde_json::Value = reqwest::get(super::CATALOG_URL).await.unwrap().json().await.unwrap();
+        let models = super::parse_catalog(&body).unwrap();
         let chat = models.iter().filter(|m| m.is_chat()).count();
         assert!(chat > 50, "文本模型只有 {chat} 个");
         assert!(models.iter().filter(|m| m.is_chat()).all(|m| !m.model_name.is_empty()));

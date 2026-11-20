@@ -1225,6 +1225,7 @@ import {
 } from './usageApiType'
 import { ANTIGRAVITY_ADMIN_PARTITION, ANTIGRAVITY_ADMIN_PATH } from '../shared/antigravity'
 import { QODER_ADMIN_PARTITION, QODER_ADMIN_PATH } from '../shared/qoder'
+import { AIHUB_ADMIN_PARTITION, AIHUB_ADMIN_PATH } from '../shared/aihub'
 import { wrapStoreWithBridge, type RawStore } from './accountDb/bridge'
 import { withoutSecrets, type AccountLike } from './accountDb/projection'
 import {
@@ -1250,6 +1251,9 @@ import {
   qoderAdminTarget,
   startManagedQoder,
   stopManagedQoder,
+  aihubAdminTarget,
+  startManagedAihub,
+  stopManagedAihub,
   startManagedAntigravity,
   stopManagedAntigravity,
   startAccountDbBackups,
@@ -2968,7 +2972,8 @@ function createWindow(): void {
   installAdminWebviewGuards(mainWindow.webContents, {
     resolve: resolveKiroAdminView,
     resolveAntigravity: resolveAntigravityAdminView,
-    resolveQoder: resolveQoderAdminView
+    resolveQoder: resolveQoderAdminView,
+    resolveAihub: resolveAihubAdminView
   })
 
   mainWindow.webContents.on('before-input-event', (event, input) => {
@@ -3644,7 +3649,14 @@ app.whenReady().then(async () => {
               state: status.qoderState,
               detail: status.qoderDetail
             }
-          : {
+          : provider === 'aihub'
+            ? {
+                view: resolveAihubAdminView(),
+                partition: AIHUB_ADMIN_PARTITION,
+                state: status.aihubState,
+                detail: status.aihubDetail
+              }
+            : {
               view: resolveKiroAdminView(),
               partition: KIRO_ADMIN_PARTITION,
               state: status.kiroRsState,
@@ -7014,6 +7026,10 @@ function resolveQoderAdminView(): { adminUiUrl: string; adminApiKey: string } | 
   return independentAdminView(qoderAdminTarget(), QODER_ADMIN_PATH)
 }
 
+function resolveAihubAdminView(): { adminUiUrl: string; adminApiKey: string } | null {
+  return independentAdminView(aihubAdminTarget(), AIHUB_ADMIN_PATH)
+}
+
 /** 账号库模式的后台服务：拉起 kiro-rs 子进程、监听跨端变化推给渲染进程 */
 async function startAccountDbServices(): Promise<void> {
   startAccountDbWatcher(() => {
@@ -7055,6 +7071,20 @@ async function startAccountDbServices(): Promise<void> {
   }).catch((error) => {
     console.error('[qoder-rs] 启动失败：', error instanceof Error ? error.message : error)
   })
+  const aihubStart = startManagedAihub({
+    binary:
+      config.aihubRs?.binary ??
+      (app.isPackaged
+        ? join(process.resourcesPath, 'aihub-rs')
+        : join(app.getAppPath(), '..', 'kiro-rs-src', 'target', 'release', 'aihub-rs')),
+    onLog: (line, stream) => logKiroRsLine(line, stream, 'aihub-rs'),
+    onStateChange: (state, detail) => {
+      console.log(`[aihub-rs] 状态：${state}${detail ? `（${detail}）` : ''}`)
+      sendRendererEvent(IPC_EVENT.accountDbStatus, accountDbStatus())
+    }
+  }).catch((error) => {
+    console.error('[aihub-rs] 启动失败：', error instanceof Error ? error.message : error)
+  })
   try {
     await startManagedKiroRs({
       binary: resolveKiroRsBinary(config),
@@ -7070,7 +7100,7 @@ async function startAccountDbServices(): Promise<void> {
   } catch (error) {
     console.error('[kiro-rs] 启动失败：', error instanceof Error ? error.message : error)
   }
-  await Promise.all([antigravityStart, qoderStart])
+  await Promise.all([antigravityStart, qoderStart, aihubStart])
 }
 
 // 应用退出前注销 URI 协议处理器并保存数据
@@ -7111,7 +7141,8 @@ app.on('will-quit', async (event) => {
   const stopProxies = Promise.all([
     stopManagedKiroRs(),
     stopManagedAntigravity(),
-    stopManagedQoder()
+    stopManagedQoder(),
+    stopManagedAihub()
   ]).catch((error) => console.error('[Exit] 停止反代进程失败：', error))
 
   if (lastSavedData && store) {

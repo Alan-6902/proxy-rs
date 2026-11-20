@@ -24,8 +24,8 @@ import type {
   QoderModelOverride,
 } from '@/types/api'
 
-// 创建 axios 实例
-const api = axios.create({
+// 创建 axios 实例（AIHub 等独立模块复用）
+export const api = axios.create({
   baseURL: '/api/admin',
   headers: {
     'Content-Type': 'application/json',

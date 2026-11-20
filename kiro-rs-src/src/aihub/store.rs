@@ -1,0 +1,538 @@
+//! AIHub Key 库：独立 SQLite 文件（aihub.sqlite3），与 Kiro / Antigravity / Qoder 互不相干
+//!
+//! Key 明文只在 [`KeyVault`]（生产为 macOS 钥匙串）里，库里只存 Key 的 SHA-256 与末 4 位；
+//! 每次请求的 token 与估算费用直接累加进库，跨重启保留。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+
+use super::catalog::{CatalogModel, Usage};
+use super::vault::{KeyMap, KeyVault};
+use crate::common::sqlite;
+use crate::kiro::account_store::now_ms;
+
+const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+const ENABLED_MODEL_IDS_KEY: &str = "enabled_model_ids";
+const MODEL_OVERRIDES_KEY: &str = "model_overrides";
+const CATALOG_CACHE_KEY: &str = "catalog_cache";
+/// 父进程（proxy-rs）据这几行日志判断是否在等钥匙串授权，改名两边一起改
+pub const KEYCHAIN_START_MARKER: &str = "[AihubStartup] keychain-access-start";
+pub const KEYCHAIN_READY_MARKER: &str = "[AihubStartup] keychain-access-ready";
+pub const KEYCHAIN_FAILED_MARKER: &str = "[AihubStartup] keychain-access-failed";
+const KEY_TAIL_CHARS: usize = 4;
+#[cfg(unix)]
+const OWNER_ONLY_MODE: u32 = 0o600;
+
+const MIGRATION_0001: &str = "
+CREATE TABLE keys (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    key_hash            TEXT NOT NULL UNIQUE,
+    key_tail            TEXT NOT NULL,
+    name                TEXT,
+    sort_order          INTEGER NOT NULL,
+    disabled            INTEGER NOT NULL DEFAULT 0,
+    last_error          TEXT,
+    last_used_ms        INTEGER,
+    success_count       INTEGER NOT NULL DEFAULT 0,
+    failure_count       INTEGER NOT NULL DEFAULT 0,
+    input_tokens        INTEGER NOT NULL DEFAULT 0,
+    output_tokens       INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens   INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+    consumed_usd        REAL NOT NULL DEFAULT 0,
+    unpriced_count      INTEGER NOT NULL DEFAULT 0,
+    spend_limit         REAL,
+    limit_base          REAL NOT NULL DEFAULT 0,
+    created_ms          INTEGER NOT NULL,
+    updated_ms          INTEGER NOT NULL
+);
+CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
+const MIGRATIONS: [&str; 1] = [MIGRATION_0001];
+
+const SELECT_COLUMNS: &str = "id, key_hash, key_tail, name, sort_order, disabled, last_error, last_used_ms, \
+     success_count, failure_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, \
+     consumed_usd, unpriced_count, spend_limit, limit_base, created_ms";
+
+/// 库里的一个 Key（`secret` 来自保险箱）
+#[derive(Debug, Clone)]
+pub struct AihubKey {
+    pub id: i64,
+    pub key_hash: String,
+    pub key_tail: String,
+    pub name: Option<String>,
+    pub sort_order: i64,
+    pub disabled: bool,
+    pub last_error: Option<String>,
+    pub last_used_ms: Option<i64>,
+    pub success_count: i64,
+    pub failure_count: i64,
+    pub usage: Usage,
+    /// 累计估算费用（USD）
+    pub consumed_usd: f64,
+    /// 目录里查不到单价、没计费的请求数
+    pub unpriced_count: i64,
+    /// 消耗上限（USD）；None 表示不限
+    pub spend_limit: Option<f64>,
+    /// 上次清零时的累计费用
+    pub limit_base: f64,
+    pub created_ms: i64,
+    pub secret: String,
+}
+
+impl AihubKey {
+    pub fn limit_used(&self) -> f64 {
+        (self.consumed_usd - self.limit_base).max(0.0)
+    }
+
+    pub fn limit_reached(&self) -> bool {
+        self.spend_limit.is_some_and(|limit| self.limit_used() >= limit)
+    }
+
+    /// 没被手动禁用、没到限额、保险箱里有明文
+    pub fn schedulable(&self) -> bool {
+        !self.disabled && !self.limit_reached() && !self.secret.is_empty()
+    }
+}
+
+/// 对外展示的摘要：不含 Key 明文
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AihubKeyView {
+    pub id: i64,
+    pub name: Option<String>,
+    pub key_tail: String,
+    pub disabled: bool,
+    pub last_error: Option<String>,
+    pub last_used_ms: Option<i64>,
+    pub success_count: i64,
+    pub failure_count: i64,
+    pub usage: Usage,
+    pub consumed_usd: f64,
+    pub unpriced_count: i64,
+    pub spend_limit: Option<f64>,
+    pub limit_used: f64,
+    pub limit_reached: bool,
+    pub created_ms: i64,
+    /// 临时冷却到期时间（限流、预算超额等），由 provider 填
+    pub cooldown_until_ms: Option<i64>,
+    pub cooldown_reason: Option<String>,
+}
+
+impl From<&AihubKey> for AihubKeyView {
+    fn from(k: &AihubKey) -> Self {
+        Self {
+            id: k.id,
+            name: k.name.clone(),
+            key_tail: k.key_tail.clone(),
+            disabled: k.disabled,
+            last_error: if k.secret.is_empty() { Some("钥匙串里找不到这个 Key，请删除后重新添加".into()) } else { k.last_error.clone() },
+            last_used_ms: k.last_used_ms,
+            success_count: k.success_count,
+            failure_count: k.failure_count,
+            usage: k.usage,
+            consumed_usd: k.consumed_usd,
+            unpriced_count: k.unpriced_count,
+            spend_limit: k.spend_limit,
+            limit_used: k.limit_used(),
+            limit_reached: k.limit_reached(),
+            created_ms: k.created_ms,
+            cooldown_until_ms: None,
+            cooldown_reason: None,
+        }
+    }
+}
+
+/// 单个模型的本地配置
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOverride {
+    /// 对外模型名；客户端用这个名字请求时换成 AIHub 的调用名
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// `/v1/models` 里报告的上下文窗口（目录不提供，按需手填）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+}
+
+impl ModelOverride {
+    pub fn is_empty(&self) -> bool {
+        self.alias.is_none() && self.context_window.is_none()
+    }
+}
+
+/// 调用名 → 配置
+pub type ModelOverrides = std::collections::BTreeMap<String, ModelOverride>;
+
+/// 落盘的目录缓存：启动时官网不可达也能计费
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogCache {
+    pub fetched_ms: i64,
+    pub models: Vec<CatalogModel>,
+}
+
+pub fn key_hash(secret: &str) -> String {
+    hex::encode(sha2::Sha256::digest(secret.as_bytes()))
+}
+
+fn key_tail(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    chars[chars.len().saturating_sub(KEY_TAIL_CHARS)..].iter().collect()
+}
+
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(OWNER_ONLY_MODE).open(path)
+        .with_context(|| format!("创建 {}", path.display()))?;
+    for file in [path.to_path_buf(), PathBuf::from(format!("{}-wal", path.display())),
+                 PathBuf::from(format!("{}-shm", path.display()))] {
+        if file.exists() {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(OWNER_ONLY_MODE))
+                .with_context(|| format!("收紧 {} 的权限", file.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
+fn row_to_key(row: &Row<'_>) -> rusqlite::Result<AihubKey> {
+    Ok(AihubKey {
+        id: row.get(0)?,
+        key_hash: row.get(1)?,
+        key_tail: row.get(2)?,
+        name: row.get(3)?,
+        sort_order: row.get(4)?,
+        disabled: row.get::<_, i64>(5)? != 0,
+        last_error: row.get(6)?,
+        last_used_ms: row.get(7)?,
+        success_count: row.get(8)?,
+        failure_count: row.get(9)?,
+        usage: Usage { input: row.get(10)?, output: row.get(11)?, cache_read: row.get(12)?, cache_write: row.get(13)? },
+        consumed_usd: row.get(14)?,
+        unpriced_count: row.get(15)?,
+        spend_limit: row.get(16)?,
+        limit_base: row.get(17)?,
+        created_ms: row.get(18)?,
+        secret: String::new(),
+    })
+}
+
+/// 一次请求结束后的记账
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestRecord {
+    pub success: bool,
+    pub usage: Usage,
+    /// None：目录里查不到单价
+    pub cost: Option<f64>,
+}
+
+pub struct AihubStore {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+    vault: Arc<dyn KeyVault>,
+    /// 保险箱内容的内存副本；只在持有连接锁时修改
+    secrets: Mutex<KeyMap>,
+    cache: Mutex<Option<Arc<[Arc<AihubKey>]>>>,
+}
+
+impl AihubStore {
+    pub fn open_or_create(path: &Path, vault: Arc<dyn KeyVault>) -> anyhow::Result<Self> {
+        let existed = path.exists();
+        restrict_to_owner(path)?;
+        let mut conn = Connection::open(path).with_context(|| format!("打开 {}", path.display()))?;
+        sqlite::configure(&conn)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            let empty: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+            if existed && empty != 0 {
+                bail!("{} 不是可识别的 AIHub Key 库（user_version=0 且非空）", path.display());
+            }
+        } else if version > SCHEMA_VERSION {
+            bail!("{} 不是可识别的 AIHub Key 库（user_version={version}）", path.display());
+        }
+        if version < SCHEMA_VERSION {
+            let tx = conn.transaction()?;
+            for migration in &MIGRATIONS[version as usize..] {
+                tx.execute_batch(migration)?;
+            }
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            tx.commit()?;
+        }
+        tracing::info!("{KEYCHAIN_START_MARKER}");
+        let secrets = match vault.load() {
+            Ok(secrets) => {
+                tracing::info!("{KEYCHAIN_READY_MARKER}");
+                secrets
+            }
+            Err(error) => {
+                tracing::error!("{KEYCHAIN_FAILED_MARKER}");
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+            vault,
+            secrets: Mutex::new(secrets),
+            cache: Mutex::new(None),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write<T>(&self, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let mut conn = self.conn.lock();
+        let result = f(&mut conn);
+        *self.cache.lock() = None;
+        result
+    }
+
+    /// 按调度顺序排好的内存快照
+    pub fn snapshot(&self) -> anyhow::Result<Arc<[Arc<AihubKey>]>> {
+        if let Some(keys) = self.cache.lock().as_ref() {
+            return Ok(keys.clone());
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(&format!("SELECT {SELECT_COLUMNS} FROM keys ORDER BY sort_order, id"))?;
+        let secrets = self.secrets.lock();
+        let keys: Arc<[Arc<AihubKey>]> = stmt.query_map([], row_to_key)?
+            .map(|r| r.map(|mut k| {
+                k.secret = secrets.get(&k.key_hash).cloned().unwrap_or_default();
+                Arc::new(k)
+            }))
+            .collect::<rusqlite::Result<_>>()?;
+        *self.cache.lock() = Some(keys.clone());
+        Ok(keys)
+    }
+
+    pub fn get(&self, id: i64) -> anyhow::Result<Option<Arc<AihubKey>>> {
+        Ok(self.snapshot()?.iter().find(|k| k.id == id).cloned())
+    }
+
+    fn update_secrets(&self, f: impl FnOnce(&mut KeyMap)) -> anyhow::Result<()> {
+        let mut secrets = self.secrets.lock();
+        let mut next = secrets.clone();
+        f(&mut next);
+        self.vault.save(&next)?;
+        *secrets = next;
+        Ok(())
+    }
+
+    /// 新增 Key；同一个 Key 重复添加返回 Ok(None)。明文先进保险箱，失败就不建记录
+    pub fn add(&self, secret: &str, name: Option<&str>) -> anyhow::Result<Option<i64>> {
+        let hash = key_hash(secret);
+        let now = now_ms();
+        self.write(|conn| {
+            let exists: Option<i64> = conn.query_row("SELECT id FROM keys WHERE key_hash = ?1", [&hash], |r| r.get(0)).optional()?;
+            if exists.is_some() {
+                return Ok(None);
+            }
+            self.update_secrets(|m| { m.insert(hash.clone(), secret.to_string()); })?;
+            let order: i64 = conn.query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM keys", [], |r| r.get(0))?;
+            Ok(Some(conn.query_row(
+                "INSERT INTO keys (key_hash, key_tail, name, sort_order, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
+                params![hash, key_tail(secret), name, order, now],
+                |r| r.get(0),
+            )?))
+        })
+    }
+
+    pub fn rename(&self, id: i64, name: Option<&str>) -> anyhow::Result<bool> {
+        self.write(|conn| Ok(conn.execute(
+            "UPDATE keys SET name = ?2, updated_ms = ?3 WHERE id = ?1", params![id, name, now_ms()])? > 0))
+    }
+
+    pub fn set_disabled(&self, id: i64, disabled: bool) -> anyhow::Result<bool> {
+        self.write(|conn| Ok(conn.execute(
+            "UPDATE keys SET disabled = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id, disabled as i64, now_ms()])? > 0))
+    }
+
+    pub fn set_spend_limit(&self, id: i64, limit: Option<f64>) -> anyhow::Result<bool> {
+        self.write(|conn| Ok(conn.execute(
+            "UPDATE keys SET spend_limit = ?2, updated_ms = ?3 WHERE id = ?1", params![id, limit, now_ms()])? > 0))
+    }
+
+    /// 限额用量清零：基线拨到当前累计，累计费用本身不变
+    pub fn reset_limit(&self, id: i64) -> anyhow::Result<bool> {
+        self.write(|conn| Ok(conn.execute(
+            "UPDATE keys SET limit_base = consumed_usd, updated_ms = ?2 WHERE id = ?1", params![id, now_ms()])? > 0))
+    }
+
+    pub fn set_error(&self, id: i64, error: Option<&str>) -> anyhow::Result<()> {
+        self.write(|conn| {
+            conn.execute("UPDATE keys SET last_error = ?2 WHERE id = ?1", params![id, error])?;
+            Ok(())
+        })
+    }
+
+    /// 和相邻的 Key 交换顺序；`offset` 为负往前、为正往后。已在两端时不动
+    pub fn move_key(&self, id: i64, offset: i64) -> anyhow::Result<bool> {
+        self.write(|conn| {
+            let tx = conn.transaction()?;
+            let ids: Vec<(i64, i64)> = tx.prepare("SELECT id, sort_order FROM keys ORDER BY sort_order, id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let Some(index) = ids.iter().position(|(k, _)| *k == id) else { return Ok(false) };
+            let target = index as i64 + offset.signum();
+            if target < 0 || target >= ids.len() as i64 {
+                return Ok(true);
+            }
+            let mut order: Vec<i64> = ids.iter().map(|(k, _)| *k).collect();
+            order.swap(index, target as usize);
+            for (position, key_id) in order.iter().enumerate() {
+                tx.execute("UPDATE keys SET sort_order = ?2 WHERE id = ?1", params![key_id, position as i64 + 1])?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// 删除记录与保险箱里的明文
+    pub fn delete(&self, id: i64) -> anyhow::Result<bool> {
+        self.write(|conn| {
+            let hash: Option<String> = conn.query_row("SELECT key_hash FROM keys WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+            let Some(hash) = hash else { return Ok(false) };
+            self.update_secrets(|m| { m.remove(&hash); })?;
+            conn.execute("DELETE FROM keys WHERE id = ?1", [id])?;
+            Ok(true)
+        })
+    }
+
+    /// 一次请求的计数、token 与费用累加；成功时清掉上次错误
+    pub fn record(&self, id: i64, r: &RequestRecord) -> anyhow::Result<()> {
+        let now = now_ms();
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE keys SET
+                     success_count = success_count + ?2, failure_count = failure_count + ?3,
+                     input_tokens = input_tokens + ?4, output_tokens = output_tokens + ?5,
+                     cache_read_tokens = cache_read_tokens + ?6, cache_write_tokens = cache_write_tokens + ?7,
+                     consumed_usd = consumed_usd + ?8, unpriced_count = unpriced_count + ?9,
+                     last_used_ms = ?10,
+                     last_error = CASE WHEN ?2 = 1 THEN NULL ELSE last_error END
+                 WHERE id = ?1",
+                params![id, r.success as i64, (!r.success) as i64,
+                    r.usage.input, r.usage.output, r.usage.cache_read, r.usage.cache_write,
+                    r.cost.unwrap_or(0.0), (r.cost.is_none() && !r.usage.is_empty()) as i64, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
+        let value: Option<String> = self.conn.lock()
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?;
+        value.map(|json| serde_json::from_str(&json).with_context(|| format!("读取设置 {key}"))).transpose()
+    }
+
+    fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> anyhow::Result<()> {
+        let json = serde_json::to_string(value)?;
+        self.conn.lock().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, json],
+        )?;
+        Ok(())
+    }
+
+    /// None：从没保存过勾选（全部文本模型都进 `/v1/models`）
+    pub fn enabled_model_ids(&self) -> anyhow::Result<Option<Vec<String>>> {
+        self.setting(ENABLED_MODEL_IDS_KEY)
+    }
+
+    pub fn set_enabled_model_ids(&self, ids: &[String]) -> anyhow::Result<()> {
+        self.set_setting(ENABLED_MODEL_IDS_KEY, &ids)
+    }
+
+    pub fn model_overrides(&self) -> anyhow::Result<ModelOverrides> {
+        Ok(self.setting(MODEL_OVERRIDES_KEY)?.unwrap_or_default())
+    }
+
+    pub fn set_model_overrides(&self, overrides: &ModelOverrides) -> anyhow::Result<()> {
+        self.set_setting(MODEL_OVERRIDES_KEY, overrides)
+    }
+
+    pub fn catalog_cache(&self) -> anyhow::Result<Option<CatalogCache>> {
+        self.setting(CATALOG_CACHE_KEY)
+    }
+
+    pub fn set_catalog_cache(&self, cache: &CatalogCache) -> anyhow::Result<()> {
+        self.set_setting(CATALOG_CACHE_KEY, cache)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aihub::vault::MemoryVault;
+
+    fn temp_store() -> (AihubStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("aihub-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        (AihubStore::open_or_create(&dir.join("aihub.sqlite3"), Arc::new(MemoryVault::default())).unwrap(), dir)
+    }
+
+    fn trash(dir: PathBuf) {
+        let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::rename(&dir, bin.join(dir.file_name().unwrap())).unwrap();
+    }
+
+    #[test]
+    fn keys_record_limits_and_order() {
+        let (store, dir) = temp_store();
+        let a = store.add("sk-aaaa1111", Some("主力")).unwrap().unwrap();
+        let b = store.add("sk-bbbb2222", None).unwrap().unwrap();
+        assert_eq!(store.add("sk-aaaa1111", None).unwrap(), None, "同一个 Key 不重复添加");
+        let keys = store.snapshot().unwrap();
+        assert_eq!(keys.iter().map(|k| k.id).collect::<Vec<_>>(), [a, b]);
+        assert_eq!(keys[0].secret, "sk-aaaa1111");
+        assert_eq!(keys[0].key_tail, "1111");
+
+        store.record(a, &RequestRecord { success: true, usage: Usage { input: 10, output: 5, cache_read: 2, cache_write: 1 }, cost: Some(0.75) }).unwrap();
+        store.record(a, &RequestRecord { success: false, usage: Usage { input: 3, ..Default::default() }, cost: None }).unwrap();
+        let k = store.get(a).unwrap().unwrap();
+        assert_eq!((k.success_count, k.failure_count, k.unpriced_count), (1, 1, 1));
+        assert_eq!(k.usage, Usage { input: 13, output: 5, cache_read: 2, cache_write: 1 });
+        assert!((k.consumed_usd - 0.75).abs() < 1e-9);
+
+        store.set_spend_limit(a, Some(0.5)).unwrap();
+        assert!(!store.get(a).unwrap().unwrap().schedulable(), "到限额不再调度");
+        store.reset_limit(a).unwrap();
+        let k = store.get(a).unwrap().unwrap();
+        assert!(k.schedulable() && k.limit_used() == 0.0 && (k.consumed_usd - 0.75).abs() < 1e-9);
+
+        store.move_key(b, -1).unwrap();
+        assert_eq!(store.snapshot().unwrap().iter().map(|k| k.id).collect::<Vec<_>>(), [b, a]);
+        store.move_key(b, -1).unwrap();
+        assert_eq!(store.snapshot().unwrap()[0].id, b, "已在最前不动");
+
+        assert!(store.delete(a).unwrap());
+        assert!(!store.delete(a).unwrap());
+        assert_eq!(store.snapshot().unwrap().len(), 1);
+
+        store.set_enabled_model_ids(&["qwen-plus".into()]).unwrap();
+        assert_eq!(store.enabled_model_ids().unwrap(), Some(vec!["qwen-plus".to_string()]));
+        drop(store);
+        trash(dir);
+    }
+}

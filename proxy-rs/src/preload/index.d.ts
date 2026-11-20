@@ -466,7 +466,7 @@ export interface KiroApi {
   onKiroCliAccountChanged: (callback: (data: { accountId: string | null }) => void) => () => void
 
   // 内嵌 kiro-rs Admin 页面
-  kiroAdminView: (provider?: 'kiro' | 'antigravity' | 'qoder') => Promise<{
+  kiroAdminView: (provider?: 'kiro' | 'antigravity' | 'qoder' | 'aihub') => Promise<{
     enabled: boolean
     url?: string
     partition: string

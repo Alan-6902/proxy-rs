@@ -11,12 +11,14 @@ const server = http.createServer((req, res) => {
     res.writeHead(401).end('{}')
     return
   }
-  // 独立服务（antigravity-rs / qoder-rs）只实现 /service/info
+  // 独立服务（antigravity-rs / qoder-rs / aihub-rs）只实现 /service/info
   const independent = argValues['--antigravity-db']
     ? ['antigravity', argValues['--antigravity-db']]
     : argValues['--qoder-db']
       ? ['qoder', argValues['--qoder-db']]
-      : null
+      : argValues['--aihub-db']
+        ? ['aihub', argValues['--aihub-db']]
+        : null
   if (req.url !== (independent ? '/api/admin/service/info' : '/api/admin/store/info')) {
     res.writeHead(404).end('{}')
     return

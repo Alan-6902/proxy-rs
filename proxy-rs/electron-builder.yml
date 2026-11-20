@@ -50,6 +50,8 @@ mac:
       to: 'antigravity-rs'
     - from: 'build/kiro-rs/qoder-rs'
       to: 'qoder-rs'
+    - from: 'build/kiro-rs/aihub-rs'
+      to: 'aihub-rs'
     # App 启动时同步到 ~/.local/share/serena-native/tools；由 npm run build:serena-native 生成
     - from: 'out/serena-native/serena-native.cjs'
       to: 'serena-native.cjs'

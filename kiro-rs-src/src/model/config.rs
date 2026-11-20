@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_ENDPOINT_FALLBACK_AFTER_FAILURES: usize = 2;
 pub const DEFAULT_ANTIGRAVITY_PORT: u16 = 12889;
 pub const DEFAULT_QODER_PORT: u16 = 12890;
+pub const DEFAULT_AIHUB_PORT: u16 = 12891;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -39,6 +40,10 @@ pub struct Config {
     /// Qoder 独立监听端口
     #[serde(default = "default_qoder_port")]
     pub qoder_port: u16,
+
+    /// AIHub 独立监听端口
+    #[serde(default = "default_aihub_port")]
+    pub aihub_port: u16,
 
     /// Antigravity 桌面端的 OAuth Client ID（installed-app 类型）。
     /// 不内置在源码里，antigravity-rs 启动时必须提供
@@ -182,6 +187,10 @@ fn default_qoder_port() -> u16 {
     DEFAULT_QODER_PORT
 }
 
+fn default_aihub_port() -> u16 {
+    DEFAULT_AIHUB_PORT
+}
+
 fn default_region() -> String {
     "us-east-1".to_string()
 }
@@ -230,6 +239,7 @@ impl Default for Config {
             port: default_port(),
             antigravity_port: default_antigravity_port(),
             qoder_port: default_qoder_port(),
+            aihub_port: default_aihub_port(),
             antigravity_oauth_client_id: None,
             antigravity_oauth_client_secret: None,
             region: default_region(),
@@ -278,6 +288,15 @@ impl Config {
         anyhow::ensure!(port != 0, "Qoder 监听端口不能为 0");
         anyhow::ensure!(port != self.port, "Qoder 与 Kiro 必须使用不同的监听端口");
         anyhow::ensure!(port != self.antigravity_port, "Qoder 与 Antigravity 必须使用不同的监听端口");
+        Ok(())
+    }
+
+    /// aihub-rs 启动前调用：AIHub 端口不能为 0，也不能与其它反代端口相同
+    pub fn validate_aihub_port(&self, port: u16) -> anyhow::Result<()> {
+        anyhow::ensure!(port != 0, "AIHub 监听端口不能为 0");
+        anyhow::ensure!(port != self.port, "AIHub 与 Kiro 必须使用不同的监听端口");
+        anyhow::ensure!(port != self.antigravity_port, "AIHub 与 Antigravity 必须使用不同的监听端口");
+        anyhow::ensure!(port != self.qoder_port, "AIHub 与 Qoder 必须使用不同的监听端口");
         Ok(())
     }
 
@@ -367,5 +386,8 @@ mod tests {
         assert!(config.validate_qoder_port(0).is_err());
         assert!(config.validate_qoder_port(config.port).is_err());
         assert!(config.validate_qoder_port(config.antigravity_port).is_err());
+        assert!(config.validate_aihub_port(DEFAULT_AIHUB_PORT).is_ok());
+        assert!(config.validate_aihub_port(config.qoder_port).is_err());
+        assert!(config.validate_aihub_port(0).is_err());
     }
 }

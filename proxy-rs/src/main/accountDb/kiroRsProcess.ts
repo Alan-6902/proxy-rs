@@ -13,12 +13,29 @@ import { realpathSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { fetchStoreInfo, type AdminFetch, type KiroRsAdminTarget } from './adminApi'
 
-export type KiroRsService = 'kiro-rs' | 'antigravity-rs' | 'qoder-rs'
+export type KiroRsService = 'kiro-rs' | 'antigravity-rs' | 'qoder-rs' | 'aihub-rs'
+
+/** 启动时读取系统钥匙串的服务：日志标记前缀（与 Rust 端一致）与报错用的显示名 */
+interface KeychainStartup {
+  tag: string
+  label: string
+}
 
 /** 独立服务：/service/info 报告的身份与账号库参数名 */
-const INDEPENDENT_SERVICES: Partial<Record<KiroRsService, { identity: string; dbFlag: string }>> = {
+const INDEPENDENT_SERVICES: Partial<
+  Record<KiroRsService, { identity: string; dbFlag: string; keychain?: KeychainStartup }>
+> = {
   'antigravity-rs': { identity: 'antigravity', dbFlag: '--antigravity-db' },
-  'qoder-rs': { identity: 'qoder', dbFlag: '--qoder-db' }
+  'qoder-rs': {
+    identity: 'qoder',
+    dbFlag: '--qoder-db',
+    keychain: { tag: '[QoderStartup]', label: 'Qoder' }
+  },
+  'aihub-rs': {
+    identity: 'aihub',
+    dbFlag: '--aihub-db',
+    keychain: { tag: '[AihubStartup]', label: 'AIHub' }
+  }
 }
 
 export type KiroRsState = 'stopped' | 'starting' | 'running' | 'restarting' | 'failed'
@@ -31,11 +48,11 @@ export interface KiroRsProcessOptions {
   port: number
   adminApiKey: string
   expectedDatabaseId?: string
-  /** 默认 Kiro；Antigravity / Qoder 使用独立二进制、数据库参数与健康检查。 */
+  /** 默认 Kiro；Antigravity / Qoder / AIHub 使用独立二进制、数据库参数与健康检查。 */
   service?: KiroRsService
   /** 健康检查总时长 */
   startTimeoutMs?: number
-  /** Qoder 读取钥匙串时的授权等待上限，超时后不自动重启。 */
+  /** Qoder / AIHub 读取钥匙串时的授权等待上限，超时后不自动重启。 */
   keychainTimeoutMs?: number
   /** stop 时 SIGTERM 后等待多久再 SIGKILL */
   stopGraceMs?: number
@@ -57,9 +74,10 @@ const HEALTH_POLL_MS = 200
 const ADMIN_TIMEOUT_MS = 10_000
 /** 系统授权需要人工操作，独立于普通服务启动超时。 */
 const KEYCHAIN_START_TIMEOUT_MS = 5 * 60_000
-const KEYCHAIN_START_MARKER = '[QoderStartup] keychain-access-start'
-const KEYCHAIN_READY_MARKER = '[QoderStartup] keychain-access-ready'
-const KEYCHAIN_FAILED_MARKER = '[QoderStartup] keychain-access-failed'
+/** 钥匙串启动标记：`<服务前缀> keychain-access-*` */
+const KEYCHAIN_START_MARKER = 'keychain-access-start'
+const KEYCHAIN_READY_MARKER = 'keychain-access-ready'
+const KEYCHAIN_FAILED_MARKER = 'keychain-access-failed'
 
 export function checkPortFree(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -250,7 +268,10 @@ export class KiroRsProcess {
       }
       if (this.keychainReading) {
         this.suppressRestart = true
-        throw new Error('Qoder 读取系统钥匙串超时，已停止自动重试；完成系统授权后可重新启动 Qoder')
+        const label = this.keychain?.label ?? this.serviceName
+        throw new Error(
+          `${label} 读取系统钥匙串超时，已停止自动重试；完成系统授权后可重新启动 ${label}`
+        )
       }
       throw new Error(`${this.serviceName} 启动超时：${lastError}`)
     } catch (error) {
@@ -279,20 +300,28 @@ export class KiroRsProcess {
     }
   }
 
+  private get keychain(): KeychainStartup | undefined {
+    return this.options.service ? INDEPENDENT_SERVICES[this.options.service]?.keychain : undefined
+  }
+
   private observeStartup(child: ChildProcess, line: string): void {
-    if (this.serviceName !== 'qoder-rs' || this.child !== child || this.state !== 'starting') return
-    if (line.includes(KEYCHAIN_START_MARKER) && !this.keychainReading) {
+    const keychain = this.keychain
+    if (!keychain || this.child !== child || this.state !== 'starting') return
+    const marker = (name: string): boolean => line.includes(`${keychain.tag} ${name}`)
+    if (marker(KEYCHAIN_START_MARKER) && !this.keychainReading) {
       this.keychainReading = true
       this.startupDeadline =
         Date.now() + (this.options.keychainTimeoutMs ?? KEYCHAIN_START_TIMEOUT_MS)
       this.setState('starting', '正在读取系统钥匙串；如出现授权窗口，请完成系统授权')
-    } else if (line.includes(KEYCHAIN_READY_MARKER)) {
+    } else if (marker(KEYCHAIN_READY_MARKER)) {
       this.keychainReading = false
       this.startupDeadline = Date.now() + (this.options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS)
-    } else if (line.includes(KEYCHAIN_FAILED_MARKER)) {
+    } else if (marker(KEYCHAIN_FAILED_MARKER)) {
       this.suppressRestart = true
       this.startupAbort?.abort(
-        new Error('Qoder 读取系统钥匙串失败，已停止自动重试；完成系统授权后可重新启动 Qoder')
+        new Error(
+          `${keychain.label} 读取系统钥匙串失败，已停止自动重试；完成系统授权后可重新启动 ${keychain.label}`
+        )
       )
     }
   }

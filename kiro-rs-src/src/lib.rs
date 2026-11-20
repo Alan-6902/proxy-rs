@@ -1,5 +1,6 @@
-//! Kiro 与 Antigravity 独立进程共用的协议、存储和运行时组件。
+//! Kiro、Antigravity、Qoder、AIHub 独立进程共用的协议、存储和运行时组件。
 pub mod admin;
+pub mod aihub;
 pub mod admin_ui;
 pub mod anthropic;
 pub mod antigravity;

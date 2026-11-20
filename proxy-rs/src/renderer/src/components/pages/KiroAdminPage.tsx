@@ -17,12 +17,18 @@ const KIRO_RS_RUNNING = 'running'
 export function KiroAdminPage({
   provider = 'kiro'
 }: {
-  provider?: 'kiro' | 'antigravity' | 'qoder'
+  provider?: 'kiro' | 'antigravity' | 'qoder' | 'aihub'
 }): React.JSX.Element {
   const { t } = useTranslation()
   const isEn = t('common.unknown') === 'Unknown'
   const serviceName =
-    provider === 'antigravity' ? 'antigravity-rs' : provider === 'qoder' ? 'qoder-rs' : 'kiro-rs'
+    provider === 'antigravity'
+      ? 'antigravity-rs'
+      : provider === 'qoder'
+        ? 'qoder-rs'
+        : provider === 'aihub'
+          ? 'aihub-rs'
+          : 'kiro-rs'
   const [view, setView] = useState<AdminView | null>(null)
   const webviewRef = useRef<HTMLElement & { reload: () => void }>(null)
 
@@ -79,11 +85,13 @@ export function KiroAdminPage({
         <LayoutDashboard className="h-4 w-4 text-primary" />
         <span className="font-medium">
           {provider === 'antigravity'
-              ? isEn
-                ? 'Antigravity Proxy'
-                : 'Agy 反代'
-              : provider === 'qoder'
-                ? t('nav.qoderAdmin')
+            ? isEn
+              ? 'Antigravity Proxy'
+              : 'Agy 反代'
+            : provider === 'qoder'
+              ? t('nav.qoderAdmin')
+              : provider === 'aihub'
+                ? t('nav.aihubAdmin')
                 : t('nav.kiroAdmin')}
         </span>
         <span className="type-code text-xs text-muted-foreground">{view?.url}</span>

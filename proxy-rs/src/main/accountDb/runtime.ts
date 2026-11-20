@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import type { AdminManagedAccountEntry } from '../../shared/adminManaged'
 import { DEFAULT_ANTIGRAVITY_PORT } from '../../shared/antigravity'
 import { DEFAULT_QODER_PORT } from '../../shared/qoder'
+import { DEFAULT_AIHUB_PORT } from '../../shared/aihub'
 import { reloadAdminManagedIds, setAdminManagedSource } from '../adminManaged/gate'
 import { AccountDb, type AccountDbRow } from './db'
 import { AccountDataBridge, type RawStore } from './bridge'
@@ -55,6 +56,14 @@ export interface AccountDbConfig {
     port?: number
     manage?: boolean
   }
+  /** AIHub 独立进程；未配置时沿用 kiro-rs 配置文件，Key 库放在 Kiro 账号库同目录 */
+  aihubRs?: {
+    configPath?: string
+    binary?: string
+    dbPath?: string
+    port?: number
+    manage?: boolean
+  }
 }
 
 export function defaultAccountDbConfig(): AccountDbConfig {
@@ -76,7 +85,8 @@ export function loadAccountDbConfig(userDataDir: string): AccountDbConfig | null
     dbPath: parsed.dbPath || defaults.dbPath,
     kiroRs: { ...defaults.kiroRs, ...(parsed.kiroRs ?? {}) },
     antigravityRs: parsed.antigravityRs,
-    qoderRs: parsed.qoderRs
+    qoderRs: parsed.qoderRs,
+    aihubRs: parsed.aihubRs
   }
 }
 
@@ -96,12 +106,14 @@ export function readKiroRsConnection(
   port: number
   antigravityPort: number
   qoderPort: number
+  aihubPort: number
 } {
   const config = JSON.parse(readFileSync(configPath, 'utf8')) as {
     adminApiKey?: string
     port?: number
     antigravityPort?: number
     qoderPort?: number
+    aihubPort?: number
   }
   const adminApiKey = config.adminApiKey?.trim()
   if (!adminApiKey) throw new Error(`kiro-rs 配置缺少 adminApiKey：${configPath}`)
@@ -109,7 +121,8 @@ export function readKiroRsConnection(
     adminApiKey,
     port: portOverride ?? config.port ?? DEFAULT_KIRO_RS_PORT,
     antigravityPort: config.antigravityPort ?? DEFAULT_ANTIGRAVITY_PORT,
-    qoderPort: config.qoderPort ?? DEFAULT_QODER_PORT
+    qoderPort: config.qoderPort ?? DEFAULT_QODER_PORT,
+    aihubPort: config.aihubPort ?? DEFAULT_AIHUB_PORT
   }
 }
 
@@ -139,6 +152,9 @@ interface Runtime {
   qoderProcess: KiroRsProcess | null
   qoderState: KiroRsState
   qoderDetail?: string
+  aihubProcess: KiroRsProcess | null
+  aihubState: KiroRsState
+  aihubDetail?: string
   watcher: NodeJS.Timeout | null
   backupTimer: NodeJS.Timeout | null
   lastSeq: number
@@ -179,6 +195,8 @@ export function activateAccountDb(input: {
     antigravityState: 'stopped',
     qoderProcess: null,
     qoderState: 'stopped',
+    aihubProcess: null,
+    aihubState: 'stopped',
     watcher: null,
     backupTimer: null,
     lastSeq: db.changeSeq(),
@@ -460,6 +478,64 @@ export async function stopManagedQoder(): Promise<void> {
   await runtime?.qoderProcess?.stop()
 }
 
+function aihubManaged(config: AccountDbConfig): boolean {
+  return (config.aihubRs?.manage ?? config.kiroRs.manage) !== false
+}
+
+export function aihubAdminTarget(): KiroRsAdminTarget | null {
+  if (!runtime) return null
+  if (runtime.aihubProcess) return runtime.aihubProcess.target()
+  if (aihubManaged(runtime.config)) return null
+  const config = runtime.config
+  const connection = readKiroRsConnection(config.aihubRs?.configPath ?? config.kiroRs.configPath)
+  return {
+    baseUrl: `http://${KIRO_RS_HOST}:${config.aihubRs?.port ?? connection.aihubPort}/api/admin`,
+    adminApiKey: connection.adminApiKey,
+    timeoutMs: ADMIN_TIMEOUT_MS
+  }
+}
+
+export async function startManagedAihub(input: {
+  binary: string
+  onLog?: (line: string, stream: 'stdout' | 'stderr') => void
+  onStateChange?: (state: KiroRsState, detail?: string) => void
+}): Promise<void> {
+  if (!runtime) return
+  const current = runtime
+  const config = current.config
+  if (!aihubManaged(config)) return
+  const setState = (state: KiroRsState, detail?: string): void => {
+    current.aihubState = state
+    current.aihubDetail = detail
+    input.onStateChange?.(state, detail)
+  }
+  try {
+    if (!existsSync(input.binary)) throw new Error(`找不到 aihub-rs 可执行文件：${input.binary}`)
+    const configPath = config.aihubRs?.configPath ?? config.kiroRs.configPath
+    const connection = readKiroRsConnection(configPath)
+    current.aihubProcess = new KiroRsProcess({
+      service: 'aihub-rs',
+      binary: input.binary,
+      configPath,
+      dbPath: config.aihubRs?.dbPath ?? join(dirname(config.dbPath), 'aihub.sqlite3'),
+      host: KIRO_RS_HOST,
+      port: config.aihubRs?.port ?? connection.aihubPort,
+      adminApiKey: connection.adminApiKey,
+      onLog: input.onLog,
+      onStateChange: setState
+    })
+    await current.aihubProcess.start()
+  } catch (error) {
+    if (!current.aihubProcess)
+      setState('failed', error instanceof Error ? error.message : String(error))
+    throw error
+  }
+}
+
+export async function stopManagedAihub(): Promise<void> {
+  await runtime?.aihubProcess?.stop()
+}
+
 /** 轮询跨端变化；有变化时刷新托管索引并通知调用方（推给渲染进程） */
 export function startAccountDbWatcher(onChange: () => void): void {
   if (!runtime || runtime.watcher) return
@@ -536,6 +612,8 @@ export interface AccountDbStatus {
   antigravityDetail?: string
   qoderState?: KiroRsState
   qoderDetail?: string
+  aihubState?: KiroRsState
+  aihubDetail?: string
   pending?: number
 }
 
@@ -554,6 +632,8 @@ export function accountDbStatus(): AccountDbStatus {
     antigravityDetail: runtime.antigravityDetail,
     qoderState: qoderManaged(runtime.config) ? runtime.qoderState : 'running',
     qoderDetail: runtime.qoderDetail,
+    aihubState: aihubManaged(runtime.config) ? runtime.aihubState : 'running',
+    aihubDetail: runtime.aihubDetail,
     pending: runtime.bridge.pendingIds().length
   }
 }

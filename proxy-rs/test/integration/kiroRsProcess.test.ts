@@ -38,14 +38,26 @@ afterEach(async () => {
 
 function make(
   port: number,
-  options: { dbId?: string; states?: KiroRsState[]; antigravity?: boolean; qoder?: boolean } = {}
+  options: {
+    dbId?: string
+    states?: KiroRsState[]
+    antigravity?: boolean
+    qoder?: boolean
+    aihub?: boolean
+  } = {}
 ): KiroRsProcess {
   const proc = new KiroRsProcess({
     binary: process.execPath,
     configPath: 'config.json',
     // 假服务不读写账号；用已存在文件验证路径身份。
-    dbPath: options.antigravity || options.qoder ? FAKE : 'accounts.sqlite3',
-    service: options.antigravity ? 'antigravity-rs' : options.qoder ? 'qoder-rs' : 'kiro-rs',
+    dbPath: options.antigravity || options.qoder || options.aihub ? FAKE : 'accounts.sqlite3',
+    service: options.antigravity
+      ? 'antigravity-rs'
+      : options.qoder
+        ? 'qoder-rs'
+        : options.aihub
+          ? 'aihub-rs'
+          : 'kiro-rs',
     host: '127.0.0.1',
     port,
     adminApiKey: 'admin-key',
@@ -237,6 +249,36 @@ describe('KiroRsProcess', () => {
     expect(kiro.currentState).toBe('running')
     const clash = make(Number(new URL(kiro.target()!.baseUrl).port), { qoder: true })
     await expect(clash.start()).rejects.toThrow(/qoder-rs/)
+  })
+
+  it('aihub-rs 用 --aihub-db 启动并按 aihub 身份健康检查', async () => {
+    const aihub = make(await freePort(), { aihub: true })
+    await aihub.start()
+    expect(aihub.currentState).toBe('running')
+    await aihub.stop()
+    expect(aihub.currentState).toBe('stopped')
+  })
+
+  it('aihub-rs 按自己的钥匙串标记停止自动重启，不认 Qoder 的标记', async () => {
+    const { proc, states, children } = controlled(await freePort(), {
+      service: 'aihub-rs',
+      fetchImpl: async () => {
+        throw new Error('尚未就绪')
+      }
+    })
+    const started = proc.start()
+    const rejected = expect(started).rejects.toThrow(/AIHub 读取系统钥匙串失败/)
+    await waitFor(() => children.length === 1)
+    // 别的服务的标记不影响 AIHub
+    children[0].stdout!.emit('data', '[QoderStartup] keychain-access-failed\n')
+    children[0].stdout!.emit('data', '[AihubStartup] keychain-access-start\n')
+    await waitFor(() => states.length > 1)
+    children[0].stdout!.emit('data', '[AihubStartup] keychain-access-failed\n')
+    Object.assign(children[0], { exitCode: 1 })
+    children[0].emit('exit', 1, null)
+    await rejected
+    expect(proc.currentState).toBe('failed')
+    expect(states).not.toContain('restarting')
   })
 
   it('AG 端口冲突时 Kiro 仍可运行，错误明确标识 antigravity-rs', async () => {

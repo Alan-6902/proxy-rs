@@ -1,0 +1,499 @@
+//! AIHub 调度：Key 按顺序使用、出错切下一个；上游内网优先、连不上切外网；模型目录定时更新
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::catalog::{self, CatalogModel, Usage};
+use super::store::{AihubKey, AihubKeyView, AihubStore, CatalogCache, ModelOverrides, RequestRecord};
+use crate::kiro::account_store::now_ms;
+
+/// 上游地址，按优先级排列：内网优先，外网备用（两者都是明文 HTTP）
+const DEFAULT_UPSTREAMS: [(&str, &str); 2] = [
+    ("内网", "http://10.61.111.72:80"),
+    ("外网", "http://49.0.206.228:80"),
+];
+/// 内网连不上之后多久再试内网
+const UPSTREAM_DOWN_SECS: i64 = 300;
+const CONNECT_TIMEOUT_SECS: u64 = 5;
+/// 两次读到数据之间的最长间隔；非流式请求等整段响应也受它约束
+const READ_IDLE_TIMEOUT_SECS: u64 = 600;
+const CATALOG_TIMEOUT_SECS: u64 = 30;
+/// 目录多久更新一次
+const CATALOG_REFRESH_SECS: i64 = 6 * 3600;
+/// 目录更新失败后多久重试
+const CATALOG_RETRY_SECS: u64 = 600;
+const KEY_INVALID_COOLDOWN_SECS: i64 = 1800;
+const RATE_LIMIT_COOLDOWN_SECS: i64 = 60;
+const CREDITS_COOLDOWN_SECS: i64 = 3600;
+const MS_PER_SEC: i64 = 1000;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Upstream {
+    pub label: String,
+    pub base_url: String,
+}
+
+pub fn default_upstreams() -> Vec<Upstream> {
+    DEFAULT_UPSTREAMS.iter().map(|(label, url)| Upstream { label: label.to_string(), base_url: url.to_string() }).collect()
+}
+
+/// 一次上游调用失败的分类，决定是否换 Key、Key 冷却多久、回给客户端什么状态码
+#[derive(Debug, Clone)]
+pub enum Failure {
+    /// 请求本身有问题（参数、模型名），换 Key 也没用
+    Client { status: u16, message: String },
+    /// Key 无效或被拒
+    KeyInvalid(String),
+    /// 限流（网关 429、上游限流、模型对账号限流）
+    RateLimited { message: String, retry_after_secs: Option<u64> },
+    /// 当日预算超额
+    Budget(String),
+    /// 积分不足
+    Credits(String),
+    /// 上游临时故障，换 Key 重试
+    Upstream(String),
+    /// 内网外网都连不上
+    Network(String),
+    /// 没有能用的 Key
+    NoKeys { message: String, retry_after_secs: Option<u64> },
+}
+
+impl Failure {
+    pub fn message(&self) -> &str {
+        match self {
+            Failure::Client { message, .. } | Failure::RateLimited { message, .. } | Failure::NoKeys { message, .. } => message,
+            Failure::KeyInvalid(m) | Failure::Budget(m) | Failure::Credits(m) | Failure::Upstream(m) | Failure::Network(m) => m,
+        }
+    }
+
+    /// 换下一个 Key 是否可能成功
+    pub fn try_next_key(&self) -> bool {
+        matches!(self, Failure::KeyInvalid(_) | Failure::RateLimited { .. } | Failure::Budget(_)
+            | Failure::Credits(_) | Failure::Upstream(_))
+    }
+
+    /// 回给客户端的 HTTP 状态码
+    pub fn status(&self) -> u16 {
+        match self {
+            Failure::Client { status, .. } => *status,
+            Failure::RateLimited { .. } => 429,
+            Failure::Budget(_) | Failure::Credits(_) => 402,
+            Failure::NoKeys { .. } => 503,
+            Failure::KeyInvalid(_) | Failure::Upstream(_) | Failure::Network(_) => 502,
+        }
+    }
+
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Failure::RateLimited { retry_after_secs, .. } | Failure::NoKeys { retry_after_secs, .. } => *retry_after_secs,
+            _ => None,
+        }
+    }
+}
+
+/// 从各种错误体里取 (code, message)：AIHub 业务错误、Anthropic、OpenAI 三种形态
+fn error_parts(body: &Value) -> (Option<String>, Option<String>) {
+    let text = |v: &Value| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string()));
+    if body["error"] == Value::Bool(true) {
+        return (text(&body["code"]), text(&body["message"]));
+    }
+    let error = &body["error"];
+    if error.is_object() {
+        return (text(&error["code"]).or_else(|| text(&error["type"])), text(&error["message"]));
+    }
+    (None, text(&body["message"]))
+}
+
+/// 2xx 响应体是否其实是业务错误（AIHub 的对话等接口出错也回 200）
+pub fn is_business_error(body: &Value) -> bool {
+    body["error"] == Value::Bool(true) || body["type"] == "error" || body["error"].is_object()
+}
+
+const INSUFFICIENT_CREDITS: &str = "Insufficient credits";
+
+/// 按 AIHub 文档的错误码与 HTTP 状态分类
+pub fn classify(status: u16, body: &Value, raw: &str, retry_after_secs: Option<u64>) -> Failure {
+    let (code, message) = error_parts(body);
+    let message = message.unwrap_or_else(|| {
+        let snippet: String = raw.chars().take(300).collect();
+        if snippet.trim().is_empty() { format!("AIHub 返回 HTTP {status}") } else { snippet }
+    });
+    let message = match &code {
+        Some(code) => format!("{message}（{code}）"),
+        None => message,
+    };
+    if message.contains(INSUFFICIENT_CREDITS) {
+        return Failure::Credits(message);
+    }
+    match code.as_deref() {
+        Some("COST_ERROR") => return Failure::Budget(message),
+        Some("MODEL_ERROR" | "RATE_LIMIT_EXCEEDED") => return Failure::RateLimited { message, retry_after_secs },
+        Some("INVALID_ARGUMENT" | "INVALID_JSON" | "REQUEST_BODY_INCOMPLETE" | "INVALID_REQUEST" | "invalid_request_error") =>
+            return Failure::Client { status: 400, message },
+        Some("authentication_error" | "permission_error") => return Failure::KeyInvalid(message),
+        Some("rate_limit_error") => return Failure::RateLimited { message, retry_after_secs },
+        _ => {}
+    }
+    match status {
+        401 | 403 => Failure::KeyInvalid(message),
+        402 => Failure::Credits(message),
+        429 => Failure::RateLimited { message, retry_after_secs },
+        400 | 404 | 413 | 422 => Failure::Client { status, message },
+        _ => Failure::Upstream(message),
+    }
+}
+
+/// 下一个本地零点（毫秒）：当日预算超额后冷却到这个时间
+fn next_local_midnight_ms() -> i64 {
+    use chrono::{Local, TimeZone};
+    let tomorrow = Local::now().date_naive().succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0));
+    tomorrow.and_then(|t| Local.from_local_datetime(&t).earliest())
+        .map(|t| t.timestamp_millis())
+        .unwrap_or_else(|| now_ms() + 24 * 3600 * MS_PER_SEC)
+}
+
+#[derive(Debug, Clone)]
+struct Cooldown {
+    until_ms: i64,
+    reason: String,
+}
+
+/// `/v1/models` 与模型目录里的一项
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogEntry {
+    #[serde(flatten)]
+    pub model: CatalogModel,
+    /// 是否出现在 `/v1/models`
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "super::store::ModelOverride::is_empty")]
+    pub r#override: super::store::ModelOverride,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogView {
+    pub models: Vec<CatalogEntry>,
+    pub fetched_ms: Option<i64>,
+    /// 上次更新失败的原因（仍用缓存）
+    pub last_error: Option<String>,
+}
+
+/// 对外的一个模型
+pub struct PublicModel {
+    pub id: String,
+    pub upstream: String,
+    pub context_window: Option<i64>,
+}
+
+pub struct AihubProvider {
+    store: Arc<AihubStore>,
+    client: reqwest::Client,
+    catalog_client: reqwest::Client,
+    catalog: RwLock<Option<CatalogCache>>,
+    catalog_error: Mutex<Option<String>>,
+    cooldowns: Mutex<HashMap<i64, Cooldown>>,
+    upstreams: Vec<Upstream>,
+    /// 下标对应 `upstreams`：连不上后到这个时间之前排到后面
+    upstream_down_until: Mutex<Vec<i64>>,
+}
+
+impl AihubProvider {
+    pub fn new(store: Arc<AihubStore>) -> anyhow::Result<Self> {
+        Self::with_upstreams(store, default_upstreams())
+    }
+
+    /// 测试用：指定上游地址
+    pub fn with_upstreams(store: Arc<AihubStore>, upstreams: Vec<Upstream>) -> anyhow::Result<Self> {
+        anyhow::ensure!(!upstreams.is_empty(), "至少需要一个 AIHub 上游地址");
+        // AIHub 网关在公司网络里：不走系统代理，免得内网地址被代理软件转走
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            .read_timeout(Duration::from_secs(READ_IDLE_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let catalog_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(CATALOG_TIMEOUT_SECS))
+            .build()?;
+        let catalog = store.catalog_cache().unwrap_or_else(|e| {
+            tracing::warn!("读取 AIHub 模型目录缓存失败，等待重新拉取: {e}");
+            None
+        });
+        Ok(Self {
+            store,
+            client,
+            catalog_client,
+            catalog: RwLock::new(catalog),
+            catalog_error: Mutex::new(None),
+            cooldowns: Mutex::new(HashMap::new()),
+            upstream_down_until: Mutex::new(vec![0; upstreams.len()]),
+            upstreams,
+        })
+    }
+
+    pub fn store(&self) -> &AihubStore {
+        &self.store
+    }
+
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    pub fn upstreams(&self) -> &[Upstream] {
+        &self.upstreams
+    }
+
+    /// 启动时目录缺失或过期就立刻拉取，之后定时更新
+    pub fn start_background_tasks(self: &Arc<Self>) {
+        let provider = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let fetched = provider.catalog.read().as_ref().map(|c| c.fetched_ms);
+                let due_in = fetched.map(|ms| ms + CATALOG_REFRESH_SECS * MS_PER_SEC - now_ms()).unwrap_or(0);
+                if due_in > 0 {
+                    tokio::time::sleep(Duration::from_millis(due_in as u64)).await;
+                    continue;
+                }
+                if let Err(e) = provider.refresh_catalog().await {
+                    tracing::warn!("更新 AIHub 模型目录失败，{CATALOG_RETRY_SECS} 秒后重试: {e}");
+                    tokio::time::sleep(Duration::from_secs(CATALOG_RETRY_SECS)).await;
+                }
+            }
+        });
+    }
+
+    pub async fn refresh_catalog(&self) -> anyhow::Result<usize> {
+        let result = async {
+            let html = self.catalog_client.get(catalog::CATALOG_URL).send().await?
+                .error_for_status()?.text().await?;
+            catalog::parse_catalog_html(&html)
+        }.await;
+        match result {
+            Ok(models) => {
+                let count = models.len();
+                let cache = CatalogCache { fetched_ms: now_ms(), models };
+                if let Err(e) = self.store.set_catalog_cache(&cache) {
+                    tracing::warn!("保存 AIHub 模型目录缓存失败: {e}");
+                }
+                *self.catalog.write() = Some(cache);
+                *self.catalog_error.lock() = None;
+                tracing::info!("AIHub 模型目录已更新：{count} 个模型");
+                Ok(count)
+            }
+            Err(e) => {
+                *self.catalog_error.lock() = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    fn catalog_models(&self) -> Vec<CatalogModel> {
+        self.catalog.read().as_ref().map(|c| c.models.clone()).unwrap_or_default()
+    }
+
+    /// 按调用名或带前缀的别名找目录项（计费用）
+    pub fn priced_model(&self, upstream_model: &str) -> Option<CatalogModel> {
+        self.catalog.read().as_ref()?.models.iter()
+            .find(|m| m.model_name == upstream_model || m.alias == upstream_model)
+            .cloned()
+    }
+
+    /// 客户端请求的模型名换成 AIHub 调用名：命中本地别名就换，否则原样（AIHub 的短名和别名都能直接用）
+    pub fn resolve_model(&self, requested: &str) -> String {
+        let overrides = self.store.model_overrides().unwrap_or_default();
+        overrides.iter()
+            .find(|(_, o)| o.alias.as_deref() == Some(requested))
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| requested.to_string())
+    }
+
+    pub fn catalog_view(&self) -> anyhow::Result<CatalogView> {
+        let enabled = self.store.enabled_model_ids()?;
+        let overrides = self.store.model_overrides()?;
+        let fetched_ms = self.catalog.read().as_ref().map(|c| c.fetched_ms);
+        let models = self.catalog_models().into_iter().filter(CatalogModel::is_chat).map(|model| CatalogEntry {
+            enabled: enabled.as_ref().is_none_or(|ids| ids.contains(&model.model_name)),
+            r#override: overrides.get(&model.model_name).cloned().unwrap_or_default(),
+            model,
+        }).collect();
+        Ok(CatalogView { models, fetched_ms, last_error: self.catalog_error.lock().clone() })
+    }
+
+    pub fn public_models(&self) -> Vec<PublicModel> {
+        let Ok(view) = self.catalog_view() else { return Vec::new() };
+        view.models.into_iter().filter(|e| e.enabled).map(|e| PublicModel {
+            id: e.r#override.alias.clone().unwrap_or_else(|| e.model.model_name.clone()),
+            upstream: e.model.model_name,
+            context_window: e.r#override.context_window,
+        }).collect()
+    }
+
+    pub fn save_model_selection(&self, ids: &[String]) -> anyhow::Result<()> {
+        self.store.set_enabled_model_ids(ids)
+    }
+
+    /// 别名不能重复，也不能和别的模型的调用名撞车（否则请求会被路由到错误的模型）
+    pub fn save_model_overrides(&self, overrides: &ModelOverrides) -> Result<(), String> {
+        let names: std::collections::HashSet<String> = self.catalog_models().into_iter().map(|m| m.model_name).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = ModelOverrides::new();
+        for (name, o) in overrides {
+            let alias = o.alias.as_deref().map(str::trim).filter(|a| !a.is_empty() && *a != name).map(str::to_string);
+            if let Some(a) = &alias {
+                if !seen.insert(a.clone()) {
+                    return Err(format!("别名 {a} 重复"));
+                }
+                if names.contains(a) {
+                    return Err(format!("别名 {a} 与已有模型的调用名相同"));
+                }
+            }
+            if let Some(w) = o.context_window && w <= 0 {
+                return Err(format!("{name} 的上下文窗口必须大于 0"));
+            }
+            let o = super::store::ModelOverride { alias, context_window: o.context_window };
+            if !o.is_empty() {
+                cleaned.insert(name.clone(), o);
+            }
+        }
+        self.store.set_model_overrides(&cleaned).map_err(|e| e.to_string())
+    }
+
+    pub fn key_views(&self) -> anyhow::Result<Vec<AihubKeyView>> {
+        let now = now_ms();
+        let cooldowns = self.cooldowns.lock();
+        Ok(self.store.snapshot()?.iter().map(|k| {
+            let mut view = AihubKeyView::from(k.as_ref());
+            if let Some(c) = cooldowns.get(&k.id).filter(|c| c.until_ms > now) {
+                view.cooldown_until_ms = Some(c.until_ms);
+                view.cooldown_reason = Some(c.reason.clone());
+            }
+            view
+        }).collect())
+    }
+
+    /// 按顺序可调度的 Key；一个都没有时说明原因
+    pub fn candidates(&self) -> Result<Vec<Arc<AihubKey>>, Failure> {
+        let keys = self.store.snapshot().map_err(|e| Failure::Upstream(format!("读取 Key 库失败: {e}")))?;
+        let now = now_ms();
+        let cooldowns = self.cooldowns.lock();
+        let usable: Vec<Arc<AihubKey>> = keys.iter().filter(|k| k.schedulable()).cloned().collect();
+        if usable.is_empty() {
+            let message = if keys.is_empty() { "还没有添加 AIHub Key" } else { "所有 AIHub Key 都已禁用或达到消耗上限" };
+            return Err(Failure::NoKeys { message: message.into(), retry_after_secs: None });
+        }
+        let ready: Vec<Arc<AihubKey>> = usable.iter()
+            .filter(|k| cooldowns.get(&k.id).is_none_or(|c| c.until_ms <= now))
+            .cloned().collect();
+        if ready.is_empty() {
+            let soonest = usable.iter().filter_map(|k| cooldowns.get(&k.id)).min_by_key(|c| c.until_ms);
+            let (message, retry) = match soonest {
+                Some(c) => (format!("所有 AIHub Key 都在冷却中：{}", c.reason), Some(((c.until_ms - now) / MS_PER_SEC).max(1) as u64)),
+                None => ("所有 AIHub Key 都在冷却中".to_string(), None),
+            };
+            return Err(Failure::NoKeys { message, retry_after_secs: retry });
+        }
+        Ok(ready)
+    }
+
+    /// 本次请求按什么顺序试上游：最近连不上的排到后面
+    pub fn upstream_order(&self) -> Vec<usize> {
+        let now = now_ms();
+        let down = self.upstream_down_until.lock();
+        let mut order: Vec<usize> = (0..self.upstreams.len()).collect();
+        order.sort_by_key(|&i| down[i] > now);
+        order
+    }
+
+    pub fn mark_upstream_down(&self, index: usize) {
+        self.upstream_down_until.lock()[index] = now_ms() + UPSTREAM_DOWN_SECS * MS_PER_SEC;
+    }
+
+    pub fn mark_upstream_up(&self, index: usize) {
+        self.upstream_down_until.lock()[index] = 0;
+    }
+
+    /// Key 出错：按分类冷却、记错误；客户端错误和网络错误不算 Key 的问题
+    pub fn penalize(self: &Arc<Self>, key_id: i64, failure: &Failure) {
+        let now = now_ms();
+        let until = match failure {
+            Failure::KeyInvalid(_) => Some(now + KEY_INVALID_COOLDOWN_SECS * MS_PER_SEC),
+            Failure::RateLimited { retry_after_secs, .. } => Some(now + retry_after_secs
+                .map(|s| s as i64).unwrap_or(RATE_LIMIT_COOLDOWN_SECS) * MS_PER_SEC),
+            Failure::Budget(_) => Some(next_local_midnight_ms()),
+            Failure::Credits(_) => Some(now + CREDITS_COOLDOWN_SECS * MS_PER_SEC),
+            Failure::Upstream(_) => None,
+            Failure::Client { .. } | Failure::Network(_) | Failure::NoKeys { .. } => return,
+        };
+        if let Some(until_ms) = until {
+            self.cooldowns.lock().insert(key_id, Cooldown { until_ms, reason: failure.message().to_string() });
+        }
+        tracing::warn!("AIHub Key #{key_id} 请求失败：{}", failure.message());
+        let message = failure.message().to_string();
+        self.record(key_id, RequestRecord { success: false, ..Default::default() }, Some(message));
+    }
+
+    /// 计数与费用落库（放到阻塞线程，不占异步调度）
+    pub fn record(self: &Arc<Self>, key_id: i64, record: RequestRecord, error: Option<String>) {
+        if record.success {
+            self.cooldowns.lock().remove(&key_id);
+        }
+        let provider = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = provider.store.record(key_id, &record) {
+                tracing::error!("AIHub Key #{key_id} 记账失败: {e}");
+            }
+            if let Some(message) = error
+                && let Err(e) = provider.store.set_error(key_id, Some(&message))
+            {
+                tracing::error!("AIHub Key #{key_id} 记录错误失败: {e}");
+            }
+        });
+    }
+
+    /// 成功请求的记账：按目录单价估算费用
+    pub fn settle(self: &Arc<Self>, key_id: i64, upstream_model: &str, usage: Usage, success: bool) {
+        let cost = self.priced_model(upstream_model).and_then(|m| m.cost(&usage));
+        if cost.is_none() && !usage.is_empty() {
+            tracing::warn!("AIHub 模型 {upstream_model} 在目录里没有单价，本次只记 token 不记费用");
+        }
+        self.record(key_id, RequestRecord { success, usage, cost }, None);
+    }
+
+    pub fn clear_cooldown(&self, key_id: i64) {
+        self.cooldowns.lock().remove(&key_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn classifies_documented_errors() {
+        let c = |status, body: Value| classify(status, &body, &body.to_string(), None);
+        assert!(matches!(c(200, json!({"error":true,"code":"COST_ERROR","message":"今日预算使用超额"})), Failure::Budget(_)));
+        assert!(matches!(c(200, json!({"error":true,"code":"NETWORK_ERROR","message":"Insufficient credits"})), Failure::Credits(_)));
+        assert!(matches!(c(200, json!({"error":true,"code":"NETWORK_ERROR","message":"busy"})), Failure::Upstream(_)));
+        assert!(matches!(c(200, json!({"error":true,"code":"MODEL_ERROR","message":"x"})), Failure::RateLimited { .. }));
+        assert!(matches!(c(200, json!({"error":true,"code":"INVALID_ARGUMENT","message":"Unknown model"})), Failure::Client { status: 400, .. }));
+        assert!(matches!(c(401, json!({})), Failure::KeyInvalid(_)));
+        assert!(matches!(c(429, json!({})), Failure::RateLimited { .. }));
+        assert!(matches!(c(500, json!({"type":"error","error":{"type":"api_error","message":"boom"}})), Failure::Upstream(_)));
+        assert!(matches!(c(401, json!({"type":"error","error":{"type":"authentication_error","message":"bad"}})), Failure::KeyInvalid(_)));
+        let f = c(200, json!({"error":true,"code":"COST_ERROR","message":"今日预算使用超额"}));
+        assert_eq!(f.message(), "今日预算使用超额（COST_ERROR）");
+        assert!(f.try_next_key());
+        assert!(!c(400, json!({})).try_next_key());
+        assert!(is_business_error(&json!({"error":true})));
+        assert!(!is_business_error(&json!({"choices":[]})));
+        assert!(next_local_midnight_ms() > now_ms());
+    }
+}

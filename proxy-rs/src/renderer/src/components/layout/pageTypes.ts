@@ -11,7 +11,8 @@ import {
   LayoutDashboard,
   Sparkles,
   Terminal,
-  Bot
+  Bot,
+  Waypoints
 } from 'lucide-react'
 
 export type PageType =
@@ -24,6 +25,7 @@ export type PageType =
   | 'kiroAdmin'
   | 'antigravityAdmin'
   | 'qoderAdmin'
+  | 'aihubAdmin'
   | 'kiroLogs'
   | 'logs'
   | 'settings'
@@ -39,6 +41,7 @@ export const menuItemsConfig: { id: PageType; labelKey: string; icon: React.Elem
   { id: 'kiroAdmin', labelKey: 'nav.kiroAdmin', icon: LayoutDashboard },
   { id: 'antigravityAdmin', labelKey: 'nav.antigravityAdmin', icon: Sparkles },
   { id: 'qoderAdmin', labelKey: 'nav.qoderAdmin', icon: Bot },
+  { id: 'aihubAdmin', labelKey: 'nav.aihubAdmin', icon: Waypoints },
   { id: 'kiroLogs', labelKey: 'nav.kiroLogs', icon: Terminal },
   { id: 'logs', labelKey: 'nav.logs', icon: ScrollText },
   { id: 'settings', labelKey: 'nav.settings', icon: Settings },

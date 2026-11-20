@@ -87,6 +87,31 @@ pub struct QoderArgs {
     pub exit_on_stdin_eof: bool,
 }
 
+/// Anthropic / OpenAI / Responses <-> AIHub 网关反代（不加载 Kiro 凭据池）
+#[derive(Parser, Debug)]
+#[command(name = "aihub-rs", version, about, long_about = None)]
+pub struct AihubArgs {
+    /// 配置文件路径（复用 apiKey、adminApiKey 及 aihubPort 配置）
+    #[arg(short, long)]
+    pub config: Option<String>,
+
+    /// AIHub Key 库路径（SQLite，不存在时新建）
+    #[arg(long)]
+    pub aihub_db: std::path::PathBuf,
+
+    /// 监听地址；默认 127.0.0.1，不跟随配置文件的 host
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// 覆盖配置文件中的 aihubPort
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// stdin 关闭即退出，由 App 托管时使用
+    #[arg(long)]
+    pub exit_on_stdin_eof: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +125,10 @@ mod tests {
         assert!(Args::try_parse_from(["kiro-rs", "--qoder-db", "q.sqlite3"]).is_err());
         let q = QoderArgs::try_parse_from(["qoder-rs", "--qoder-db", "q.sqlite3", "--port", "12890"]).unwrap();
         assert_eq!((q.qoder_db.to_str(), q.port), (Some("q.sqlite3"), Some(12890)));
+        assert!(AihubArgs::try_parse_from(["aihub-rs"]).is_err());
+        assert!(Args::try_parse_from(["kiro-rs", "--aihub-db", "a.sqlite3"]).is_err());
+        let a = AihubArgs::try_parse_from(["aihub-rs", "--aihub-db", "a.sqlite3", "--port", "12891"]).unwrap();
+        assert_eq!((a.aihub_db.to_str(), a.port), (Some("a.sqlite3"), Some(12891)));
         assert!(AntigravityArgs::try_parse_from([
             "antigravity-rs", "--antigravity-db", "ag.sqlite3", "--account-db", "accounts.sqlite3",
         ]).is_err());

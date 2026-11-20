@@ -2,6 +2,9 @@
 //!
 //! Key 明文只在 [`KeyVault`]（生产为 macOS 钥匙串）里，库里只存 Key 的 SHA-256 与末 4 位；
 //! 每次请求的 token 与估算费用直接累加进库，跨重启保留。
+//!
+//! 累计消耗以 AIHub 控制台的官方金额为准：同步时记下官方金额与当时的本地估算，
+//! 实时值 = 官方金额 + 同步之后的本地估算增量；从没同步过就只用本地估算。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +24,9 @@ const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 const ENABLED_MODEL_IDS_KEY: &str = "enabled_model_ids";
 const MODEL_OVERRIDES_KEY: &str = "model_overrides";
 const CATALOG_CACHE_KEY: &str = "catalog_cache";
+const OFFICIAL_STATUS_KEY: &str = "official_status";
+/// 控制台 Cookie 和 Key 放在同一个钥匙串条目里；Key 的索引是 64 位十六进制哈希，不会撞名
+const OFFICIAL_COOKIE_VAULT_KEY: &str = "__aihub_console_cookie__";
 /// 父进程（proxy-rs）据这几行日志判断是否在等钥匙串授权，改名两边一起改
 pub const KEYCHAIN_START_MARKER: &str = "[AihubStartup] keychain-access-start";
 pub const KEYCHAIN_READY_MARKER: &str = "[AihubStartup] keychain-access-ready";
@@ -58,11 +64,22 @@ CREATE TABLE settings (
 );
 ";
 
-const MIGRATIONS: [&str; 1] = [MIGRATION_0001];
+/// v2：官方用量。`official_credits` 为上次同步的官方累计金额，`local_at_sync` 为当时的本地估算
+const MIGRATION_0002: &str = "
+ALTER TABLE keys ADD COLUMN official_credits REAL;
+ALTER TABLE keys ADD COLUMN official_synced_ms INTEGER;
+ALTER TABLE keys ADD COLUMN local_at_sync REAL NOT NULL DEFAULT 0;
+";
+
+const MIGRATIONS: [&str; 2] = [MIGRATION_0001, MIGRATION_0002];
+
+/// 实时累计消耗的 SQL 表达式，与 [`AihubKey::consumed`] 一致
+const CONSUMED_SQL: &str = "CASE WHEN official_credits IS NULL THEN consumed_usd \
+     ELSE official_credits + MAX(consumed_usd - local_at_sync, 0) END";
 
 const SELECT_COLUMNS: &str = "id, key_hash, key_tail, name, sort_order, disabled, last_error, last_used_ms, \
      success_count, failure_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, \
-     consumed_usd, unpriced_count, spend_limit, limit_base, created_ms";
+     consumed_usd, unpriced_count, spend_limit, limit_base, created_ms, official_credits, official_synced_ms, local_at_sync";
 
 /// 库里的一个 Key（`secret` 来自保险箱）
 #[derive(Debug, Clone)]
@@ -78,21 +95,34 @@ pub struct AihubKey {
     pub success_count: i64,
     pub failure_count: i64,
     pub usage: Usage,
-    /// 累计估算费用（USD）
+    /// 本地估算的累计费用（USD），只增不改
     pub consumed_usd: f64,
     /// 目录里查不到单价、没计费的请求数
     pub unpriced_count: i64,
     /// 消耗上限（USD）；None 表示不限
     pub spend_limit: Option<f64>,
-    /// 上次清零时的累计费用
+    /// 上次清零时的实时累计消耗
     pub limit_base: f64,
     pub created_ms: i64,
+    /// 上次同步到的官方累计金额；None 表示控制台里没对上或从没同步过
+    pub official_credits: Option<f64>,
+    pub official_synced_ms: Option<i64>,
+    /// 同步那一刻的本地估算
+    pub local_at_sync: f64,
     pub secret: String,
 }
 
 impl AihubKey {
+    /// 实时累计消耗：官方金额 + 同步后的本地增量；没有官方数据时就是本地估算
+    pub fn consumed(&self) -> f64 {
+        match self.official_credits {
+            Some(official) => official + (self.consumed_usd - self.local_at_sync).max(0.0),
+            None => self.consumed_usd,
+        }
+    }
+
     pub fn limit_used(&self) -> f64 {
-        (self.consumed_usd - self.limit_base).max(0.0)
+        (self.consumed() - self.limit_base).max(0.0)
     }
 
     pub fn limit_reached(&self) -> bool {
@@ -118,7 +148,13 @@ pub struct AihubKeyView {
     pub success_count: i64,
     pub failure_count: i64,
     pub usage: Usage,
+    /// 实时累计消耗（官方为主，估算兜底）
     pub consumed_usd: f64,
+    /// 纯本地估算的累计
+    pub estimated_usd: f64,
+    /// 上次同步的官方金额与时间；None 表示这个 Key 还没有官方数据
+    pub official_credits: Option<f64>,
+    pub official_synced_ms: Option<i64>,
     pub unpriced_count: i64,
     pub spend_limit: Option<f64>,
     pub limit_used: f64,
@@ -141,7 +177,10 @@ impl From<&AihubKey> for AihubKeyView {
             success_count: k.success_count,
             failure_count: k.failure_count,
             usage: k.usage,
-            consumed_usd: k.consumed_usd,
+            consumed_usd: k.consumed(),
+            estimated_usd: k.consumed_usd,
+            official_credits: k.official_credits,
+            official_synced_ms: k.official_synced_ms,
             unpriced_count: k.unpriced_count,
             spend_limit: k.spend_limit,
             limit_used: k.limit_used(),
@@ -229,6 +268,9 @@ fn row_to_key(row: &Row<'_>) -> rusqlite::Result<AihubKey> {
         spend_limit: row.get(16)?,
         limit_base: row.get(17)?,
         created_ms: row.get(18)?,
+        official_credits: row.get(19)?,
+        official_synced_ms: row.get(20)?,
+        local_at_sync: row.get(21)?,
         secret: String::new(),
     })
 }
@@ -372,10 +414,34 @@ impl AihubStore {
             "UPDATE keys SET spend_limit = ?2, updated_ms = ?3 WHERE id = ?1", params![id, limit, now_ms()])? > 0))
     }
 
-    /// 限额用量清零：基线拨到当前累计，累计费用本身不变
+    /// 限额用量清零：基线拨到当前实时累计，累计本身不变
     pub fn reset_limit(&self, id: i64) -> anyhow::Result<bool> {
         self.write(|conn| Ok(conn.execute(
-            "UPDATE keys SET limit_base = consumed_usd, updated_ms = ?2 WHERE id = ?1", params![id, now_ms()])? > 0))
+            &format!("UPDATE keys SET limit_base = {CONSUMED_SQL}, updated_ms = ?2 WHERE id = ?1"), params![id, now_ms()])? > 0))
+    }
+
+    /// 记下一次官方同步：官方金额与当时的本地估算
+    pub fn apply_official(&self, id: i64, credits: f64, synced_ms: i64) -> anyhow::Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE keys SET official_credits = ?2, official_synced_ms = ?3, local_at_sync = consumed_usd WHERE id = ?1",
+                params![id, credits, synced_ms])?;
+            Ok(())
+        })
+    }
+
+    /// 控制台 Cookie（钥匙串里）
+    pub fn official_cookie(&self) -> Option<String> {
+        self.secrets.lock().get(OFFICIAL_COOKIE_VAULT_KEY).cloned()
+    }
+
+    /// 保存或清除控制台 Cookie；清除不动已同步的官方数据（之后按本地增量继续累计）
+    pub fn set_official_cookie(&self, cookie: Option<&str>) -> anyhow::Result<()> {
+        let _conn = self.conn.lock();
+        self.update_secrets(|m| match cookie {
+            Some(c) => { m.insert(OFFICIAL_COOKIE_VAULT_KEY.to_string(), c.to_string()); }
+            None => { m.remove(OFFICIAL_COOKIE_VAULT_KEY); }
+        })
     }
 
     pub fn set_error(&self, id: i64, error: Option<&str>) -> anyhow::Result<()> {
@@ -471,6 +537,15 @@ impl AihubStore {
         self.set_setting(MODEL_OVERRIDES_KEY, overrides)
     }
 
+    /// 上次同步的账户级官方数据（余额、邮箱等），重启后页面也能先显示
+    pub fn official_status<T: serde::de::DeserializeOwned>(&self) -> anyhow::Result<Option<T>> {
+        self.setting(OFFICIAL_STATUS_KEY)
+    }
+
+    pub fn set_official_status<T: Serialize>(&self, status: &T) -> anyhow::Result<()> {
+        self.set_setting(OFFICIAL_STATUS_KEY, status)
+    }
+
     pub fn catalog_cache(&self) -> anyhow::Result<Option<CatalogCache>> {
         self.setting(CATALOG_CACHE_KEY)
     }
@@ -529,6 +604,26 @@ mod tests {
         assert!(store.delete(a).unwrap());
         assert!(!store.delete(a).unwrap());
         assert_eq!(store.snapshot().unwrap().len(), 1);
+
+        // 官方同步：之后本地再估算 0.25，实时值 = 官方 2.0 + 0.25
+        let b_key = store.get(b).unwrap().unwrap();
+        assert_eq!(b_key.consumed(), 0.0);
+        store.record(b, &RequestRecord { success: true, usage: Usage::default(), cost: Some(0.5) }).unwrap();
+        store.apply_official(b, 2.0, 1).unwrap();
+        store.record(b, &RequestRecord { success: true, usage: Usage::default(), cost: Some(0.25) }).unwrap();
+        let b_key = store.get(b).unwrap().unwrap();
+        assert!((b_key.consumed() - 2.25).abs() < 1e-9 && (b_key.consumed_usd - 0.75).abs() < 1e-9);
+        store.set_spend_limit(b, Some(2.0)).unwrap();
+        assert!(store.get(b).unwrap().unwrap().limit_reached(), "限额按实时值判断");
+        store.reset_limit(b).unwrap();
+        assert!(store.get(b).unwrap().unwrap().limit_used().abs() < 1e-9);
+        // Cookie 存进保险箱，不影响 Key 快照
+        assert_eq!(store.official_cookie(), None);
+        store.set_official_cookie(Some("a=1")).unwrap();
+        assert_eq!(store.official_cookie().as_deref(), Some("a=1"));
+        assert_eq!(store.snapshot().unwrap().len(), 1);
+        store.set_official_cookie(None).unwrap();
+        assert_eq!(store.official_cookie(), None);
 
         store.set_enabled_model_ids(&["qwen-plus".into()]).unwrap();
         assert_eq!(store.enabled_model_ids().unwrap(), Some(vec!["qwen-plus".to_string()]));

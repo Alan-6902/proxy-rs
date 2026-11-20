@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::catalog::{self, CatalogModel, Usage};
+use super::official::{self, OfficialError, OfficialKeyUsage};
 use super::store::{AihubKey, AihubKeyView, AihubStore, CatalogCache, ModelOverrides, RequestRecord};
 use crate::kiro::account_store::now_ms;
 
@@ -27,6 +28,10 @@ const CATALOG_TIMEOUT_SECS: u64 = 30;
 const CATALOG_REFRESH_SECS: i64 = 6 * 3600;
 /// 目录更新失败后多久重试
 const CATALOG_RETRY_SECS: u64 = 600;
+/// 官方用量多久同步一次
+const OFFICIAL_SYNC_SECS: u64 = 600;
+/// 启动后等多久做第一次同步（先让服务就绪）
+const OFFICIAL_FIRST_SYNC_DELAY_SECS: u64 = 5;
 const KEY_INVALID_COOLDOWN_SECS: i64 = 1800;
 const RATE_LIMIT_COOLDOWN_SECS: i64 = 60;
 const CREDITS_COOLDOWN_SECS: i64 = 3600;
@@ -185,6 +190,32 @@ pub struct CatalogView {
     pub last_error: Option<String>,
 }
 
+/// 官方用量的同步状态（落库，重启后先显示上次结果）
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialStatus {
+    pub email: Option<String>,
+    pub credits_balance: Option<f64>,
+    pub total_credits_used: Option<f64>,
+    pub synced_ms: Option<i64>,
+    /// 上次同步失败的原因；成功后清空
+    pub last_error: Option<String>,
+    /// Cookie 失效，需要重新粘贴
+    pub expired: bool,
+    /// 本地对上了几个 Key
+    pub matched_keys: usize,
+    /// 控制台里有、本地对不上的 Key（只展示）
+    pub unmatched: Vec<OfficialKeyUsage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialView {
+    pub cookie_set: bool,
+    #[serde(flatten)]
+    pub status: OfficialStatus,
+}
+
 /// 对外的一个模型
 pub struct PublicModel {
     pub id: String,
@@ -202,6 +233,9 @@ pub struct AihubProvider {
     upstreams: Vec<Upstream>,
     /// 下标对应 `upstreams`：连不上后到这个时间之前排到后面
     upstream_down_until: Mutex<Vec<i64>>,
+    official: Mutex<OfficialStatus>,
+    /// 同一时间只跑一次同步
+    official_sync: tokio::sync::Mutex<()>,
 }
 
 impl AihubProvider {
@@ -222,6 +256,7 @@ impl AihubProvider {
         let catalog_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(CATALOG_TIMEOUT_SECS))
             .build()?;
+        let official = store.official_status().ok().flatten().unwrap_or_default();
         let catalog = store.catalog_cache().unwrap_or_else(|e| {
             tracing::warn!("读取 AIHub 模型目录缓存失败，等待重新拉取: {e}");
             None
@@ -235,6 +270,8 @@ impl AihubProvider {
             cooldowns: Mutex::new(HashMap::new()),
             upstream_down_until: Mutex::new(vec![0; upstreams.len()]),
             upstreams,
+            official: Mutex::new(official),
+            official_sync: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -250,8 +287,20 @@ impl AihubProvider {
         &self.upstreams
     }
 
-    /// 启动时目录缺失或过期就立刻拉取，之后定时更新
+    /// 启动时目录缺失或过期就立刻拉取，之后定时更新；设置了控制台 Cookie 时定时同步官方用量
     pub fn start_background_tasks(self: &Arc<Self>) {
+        let syncer = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(OFFICIAL_FIRST_SYNC_DELAY_SECS)).await;
+            loop {
+                if syncer.store.official_cookie().is_some()
+                    && let Err(e) = syncer.sync_official().await
+                {
+                    tracing::warn!("同步 AIHub 官方用量失败: {e}");
+                }
+                tokio::time::sleep(Duration::from_secs(OFFICIAL_SYNC_SECS)).await;
+            }
+        });
         let provider = self.clone();
         tokio::spawn(async move {
             loop {
@@ -292,6 +341,96 @@ impl AihubProvider {
                 Err(e)
             }
         }
+    }
+
+    pub fn official_view(&self) -> OfficialView {
+        OfficialView { cookie_set: self.store.official_cookie().is_some(), status: self.official.lock().clone() }
+    }
+
+    fn save_official_status(&self, status: OfficialStatus) {
+        if let Err(e) = self.store.set_official_status(&status) {
+            tracing::warn!("保存 AIHub 官方用量状态失败: {e}");
+        }
+        *self.official.lock() = status;
+    }
+
+    /// 用给定 Cookie 拉一次官方用量并写进各 Key；Cookie 无效时不改已有数据。
+    /// `candidate` 为真表示在验证一个新粘贴的 Cookie：失败不影响已保存连接的状态，成功则重新取邮箱
+    async fn sync_with(&self, cookie: &str, candidate: bool) -> Result<(), OfficialError> {
+        let _running = self.official_sync.lock().await;
+        let result = official::fetch_usage(&self.catalog_client, cookie).await;
+        let mut status = self.official.lock().clone();
+        let usage = match result {
+            Ok(u) => u,
+            Err(e) => {
+                if !candidate {
+                    status.expired = matches!(e, OfficialError::Unauthorized);
+                    status.last_error = Some(e.to_string());
+                    self.save_official_status(status);
+                }
+                return Err(e);
+            }
+        };
+        if candidate {
+            status.email = None;
+        }
+        if status.email.is_none() {
+            status.email = official::fetch_email(&self.catalog_client, cookie).await;
+        }
+        self.apply_official_usage(status, &usage).map_err(|e| OfficialError::Other(e.to_string()))
+    }
+
+    /// 把一次官方结果对应到本地 Key 并落库
+    fn apply_official_usage(&self, mut status: OfficialStatus, usage: &official::OfficialUsage) -> anyhow::Result<()> {
+        let now = now_ms();
+        let keys = self.store.snapshot()?;
+        let mut matched = HashMap::<i64, f64>::new();
+        let mut unmatched = Vec::new();
+        for row in &usage.keys {
+            match official::match_prefix(&row.key_prefix, keys.iter().map(|k| (k.id, k.secret.as_str()))) {
+                Some(id) => *matched.entry(id).or_default() += row.total_credits,
+                None => unmatched.push(row.clone()),
+            }
+        }
+        for (id, credits) in &matched {
+            self.store.apply_official(*id, *credits, now)?;
+        }
+        status.credits_balance = Some(usage.credits_balance);
+        status.total_credits_used = Some(usage.total_credits_used);
+        status.synced_ms = Some(now);
+        status.last_error = None;
+        status.expired = false;
+        status.matched_keys = matched.len();
+        status.unmatched = unmatched;
+        tracing::info!("AIHub 官方用量已同步：对上 {} 个 Key，余额 {:.4}", matched.len(), usage.credits_balance);
+        self.save_official_status(status);
+        Ok(())
+    }
+
+    /// 用已保存的 Cookie 同步
+    pub async fn sync_official(&self) -> Result<(), OfficialError> {
+        let cookie = self.store.official_cookie()
+            .ok_or_else(|| OfficialError::Other("还没有设置 AIHub 控制台 Cookie".into()))?;
+        self.sync_with(&cookie, false).await
+    }
+
+    /// 先用新 Cookie 实际同步一次，成功才保存，免得存进一个无效的
+    pub async fn set_official_cookie(&self, raw: &str) -> Result<(), OfficialError> {
+        let cookie = official::normalize_cookie(raw)
+            .ok_or_else(|| OfficialError::Invalid("没有识别到 Cookie，请复制请求头里 Cookie 的整段值".into()))?;
+        self.sync_with(&cookie, true).await?;
+        self.store.set_official_cookie(Some(&cookie)).map_err(|e| OfficialError::Other(e.to_string()))
+    }
+
+    /// 清除 Cookie：已同步的官方数据保留，之后按本地增量继续累计
+    pub fn clear_official_cookie(&self) -> anyhow::Result<()> {
+        self.store.set_official_cookie(None)?;
+        let mut status = self.official.lock().clone();
+        status.expired = false;
+        status.last_error = None;
+        status.email = None;
+        self.save_official_status(status);
+        Ok(())
     }
 
     fn catalog_models(&self) -> Vec<CatalogModel> {
@@ -495,5 +634,39 @@ mod tests {
         assert!(is_business_error(&json!({"error":true})));
         assert!(!is_business_error(&json!({"choices":[]})));
         assert!(next_local_midnight_ms() > now_ms());
+    }
+
+    #[test]
+    fn official_usage_overrides_estimate_and_keeps_counting() {
+        let dir = std::env::temp_dir().join(format!("aihub-official-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Arc::new(AihubStore::open_or_create(&dir.join("aihub.sqlite3"),
+            Arc::new(crate::aihub::vault::MemoryVault::default())).unwrap());
+        let a = store.add("sk-alpha-0001", None).unwrap().unwrap();
+        let b = store.add("sk-beta-0002", None).unwrap().unwrap();
+        store.record(a, &RequestRecord { success: true, usage: Usage::default(), cost: Some(1.0) }).unwrap();
+        let provider = AihubProvider::new(store.clone()).unwrap();
+        let usage = official::OfficialUsage { credits_balance: 40.0, total_credits_used: 9.0, keys: vec![
+            OfficialKeyUsage { key_prefix: "sk-alpha…".into(), name: None, total_credits: 5.0, total_tokens: 0, total_requests: 0 },
+            OfficialKeyUsage { key_prefix: "sk-other…".into(), name: Some("别处".into()), total_credits: 4.0, total_tokens: 0, total_requests: 0 },
+        ]};
+        provider.apply_official_usage(OfficialStatus::default(), &usage).unwrap();
+        // 同步后又估算了 0.5
+        store.record(a, &RequestRecord { success: true, usage: Usage::default(), cost: Some(0.5) }).unwrap();
+        let views = provider.key_views().unwrap();
+        let va = views.iter().find(|v| v.id == a).unwrap();
+        let vb = views.iter().find(|v| v.id == b).unwrap();
+        assert!((va.consumed_usd - 5.5).abs() < 1e-9, "官方 5 + 同步后增量 0.5");
+        assert!((va.estimated_usd - 1.5).abs() < 1e-9);
+        assert_eq!(va.official_credits, Some(5.0));
+        assert_eq!((vb.official_credits, vb.consumed_usd), (None, 0.0), "对不上的 Key 保持本地估算");
+        let view = provider.official_view();
+        assert_eq!((view.status.matched_keys, view.status.unmatched.len()), (1, 1));
+        assert_eq!(view.status.credits_balance, Some(40.0));
+        assert!(!view.cookie_set);
+        drop(provider);
+        drop(store);
+        let bin = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash");
+        std::fs::rename(&dir, bin.join(dir.file_name().unwrap())).unwrap();
     }
 }

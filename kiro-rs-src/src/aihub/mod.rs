@@ -2,11 +2,13 @@
 //!
 //! 独立进程 `aihub-rs`、独立端口（默认 12891）、独立 Key 库 `aihub.sqlite3`。
 //! 多个 Key 按顺序使用、出错切下一个；模型目录取自官网公开模型页；
-//! 每次请求按响应里的 usage × 目录单价估算费用，按 Key 累计。
+//! 每次请求按响应里的 usage × 目录单价估算费用，按 Key 累计；
+//! 设置控制台 Cookie 后定时同步官方用量，累计消耗以官方为准。
 
 mod admin;
 pub mod catalog;
 mod handlers;
+mod official;
 mod provider;
 mod store;
 pub mod vault;

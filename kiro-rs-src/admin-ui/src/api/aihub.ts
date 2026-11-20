@@ -20,8 +20,13 @@ export interface AihubKey {
   successCount: number
   failureCount: number
   usage: AihubUsage
-  /** 累计估算费用（USD） */
+  /** 实时累计消耗（USD）：官方金额 + 同步后的本地增量；没有官方数据时为本地估算 */
   consumedUsd: number
+  /** 纯本地估算的累计 */
+  estimatedUsd: number
+  /** 上次同步到的官方金额；null 表示这个 Key 还没对上控制台 */
+  officialCredits: number | null
+  officialSyncedMs: number | null
   /** 目录里查不到单价、只记了 token 的请求数 */
   unpricedCount: number
   spendLimit: number | null
@@ -78,9 +83,30 @@ export interface AihubCatalogResponse {
   lastError: string | null
 }
 
+export interface AihubOfficialKey {
+  keyPrefix: string
+  name: string | null
+  totalCredits: number
+  totalTokens: number
+  totalRequests: number
+}
+
+export interface AihubOfficial {
+  cookieSet: boolean
+  email: string | null
+  creditsBalance: number | null
+  totalCreditsUsed: number | null
+  syncedMs: number | null
+  lastError: string | null
+  expired: boolean
+  matchedKeys: number
+  unmatched: AihubOfficialKey[]
+}
+
 const BASE = '/aihub'
 export const AIHUB_KEYS_KEY = ['aihub-keys'] as const
 export const AIHUB_CATALOG_KEY = ['aihub-catalog'] as const
+export const AIHUB_OFFICIAL_KEY = ['aihub-official'] as const
 const KEYS_REFETCH_MS = 15_000
 
 export async function getAihubKeys(): Promise<AihubKeysResponse> {
@@ -102,6 +128,35 @@ export async function setAihubEnabledModels(enabledModelIds: string[]): Promise<
 export async function setAihubModelOverrides(overrides: Record<string, AihubModelOverride>): Promise<AihubCatalogResponse> {
   return (await api.put<AihubCatalogResponse>(`${BASE}/models/overrides`, { overrides })).data
 }
+
+export function useAihubOfficial() {
+  return useQuery({
+    queryKey: AIHUB_OFFICIAL_KEY,
+    queryFn: async () => (await api.get<AihubOfficial>(`${BASE}/official`)).data,
+    retry: false,
+    refetchInterval: KEYS_REFETCH_MS,
+  })
+}
+
+/** 官方用量操作：成功后同时刷新状态与 Key 列表（Key 的累计消耗会跟着变） */
+function useOfficialMutation<T>(fn: (input: T) => Promise<AihubOfficial>) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: fn,
+    onSuccess: (data) => queryClient.setQueryData(AIHUB_OFFICIAL_KEY, data),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: AIHUB_OFFICIAL_KEY })
+      void queryClient.invalidateQueries({ queryKey: AIHUB_KEYS_KEY })
+    },
+  })
+}
+
+export const useSetAihubCookie = () =>
+  useOfficialMutation(async (cookie: string) => (await api.put<AihubOfficial>(`${BASE}/official/cookie`, { cookie })).data)
+export const useClearAihubCookie = () =>
+  useOfficialMutation(async () => (await api.delete<AihubOfficial>(`${BASE}/official/cookie`)).data)
+export const useSyncAihubOfficial = () =>
+  useOfficialMutation(async () => (await api.post<AihubOfficial>(`${BASE}/official/sync`)).data)
 
 export function useAihubKeys() {
   return useQuery({ queryKey: AIHUB_KEYS_KEY, queryFn: getAihubKeys, retry: false, refetchInterval: KEYS_REFETCH_MS })

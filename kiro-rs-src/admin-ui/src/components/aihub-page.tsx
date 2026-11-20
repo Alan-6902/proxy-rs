@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { formatLastUsed } from '@/components/credential-card'
 import { AihubModelDialog } from '@/components/aihub-model-dialog'
+import { AihubOfficialPanel } from '@/components/aihub-official-panel'
 import {
   type AihubKey,
   type AihubUsage,
@@ -136,8 +137,18 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
       </div>
 
       <div className="grid grid-cols-2 gap-x-3 gap-y-1 rounded-lg bg-muted/40 px-3 py-2 text-[11px] tabular-nums text-muted-foreground">
-        <span>累计消耗</span>
-        <strong className="text-right text-sm font-semibold text-foreground" title="按响应里的 usage × 官网单价估算，以 AIHub 控制台为准">{formatUsd(k.consumedUsd)}</strong>
+        <span>
+          累计消耗
+          <span className={cn('ml-1 rounded px-1 py-0.5 text-[10px]', k.officialCredits === null ? 'bg-muted' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300')}>
+            {k.officialCredits === null ? '估算' : '官方'}
+          </span>
+        </span>
+        <strong className="text-right text-sm font-semibold text-foreground"
+          title={k.officialCredits === null
+            ? '按响应里的 usage × 官网单价估算；连接控制台后改以官方金额为准'
+            : `官方 ${formatUsd(k.officialCredits)}（${agoFromMs(k.officialSyncedMs)}同步）+ 之后的本地增量 ${formatUsd(Math.max(k.consumedUsd - k.officialCredits, 0))}；本地估算总计 ${formatUsd(k.estimatedUsd)}`}>
+          {formatUsd(k.consumedUsd)}
+        </strong>
         <span>输入 / 输出</span>
         <span className="text-right">{formatTokens(k.usage.input)} / {formatTokens(k.usage.output)}</span>
         <span>缓存读 / 写</span>
@@ -266,7 +277,7 @@ export function AihubPage({ onLogout }: { onLogout: () => void }) {
             <div className="credential-toolbar__stats" aria-label="Key 统计">
               <span className="credential-toolbar__stat"><span>总数</span><strong>{keys.length}</strong></span>
               <span className="credential-toolbar__stat"><span>可用</span><strong className="text-emerald-600 dark:text-emerald-400">{available}</strong></span>
-              <span className="credential-toolbar__stat" title="所有 Key 的累计估算费用，含已禁用的 Key；以 AIHub 控制台为准">
+              <span className="credential-toolbar__stat" title="所有 Key 的累计消耗之和，含已禁用的 Key；连接控制台的 Key 以官方金额为准">
                 <span>累计消耗</span><strong>{formatUsd(consumed)}</strong>
               </span>
               <span className="credential-toolbar__stat"><span>累计 token</span><strong>{formatTokens(tokens)}</strong></span>
@@ -278,6 +289,8 @@ export function AihubPage({ onLogout }: { onLogout: () => void }) {
             </Button>
           </div>
         </section>
+
+        <AihubOfficialPanel />
 
         <section className="control-deck mb-3 p-4" aria-label="添加 AIHub Key">
           <form className="flex flex-col gap-2 sm:flex-row sm:items-end" onSubmit={(e) => { e.preventDefault(); handleAdd() }}>

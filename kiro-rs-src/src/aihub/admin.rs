@@ -58,6 +58,11 @@ struct MoveRequest {
 }
 
 #[derive(Deserialize)]
+struct SetCookieRequest {
+    cookie: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetModelsRequest {
     enabled_model_ids: Vec<String>,
@@ -212,6 +217,39 @@ async fn delete_key(State(state): State<AdminState>, Path(id): Path<i64>) -> Res
     }
 }
 
+fn official_error(e: super::official::OfficialError) -> Response {
+    let status = match e {
+        super::official::OfficialError::Unauthorized | super::official::OfficialError::Invalid(_) => StatusCode::BAD_REQUEST,
+        super::official::OfficialError::Other(_) => StatusCode::BAD_GATEWAY,
+    };
+    (status, Json(AdminErrorResponse::api_error(e.to_string()))).into_response()
+}
+
+async fn get_official(State(state): State<AdminState>) -> Response {
+    Json(state.provider.official_view()).into_response()
+}
+
+async fn set_official_cookie(State(state): State<AdminState>, Json(p): Json<SetCookieRequest>) -> Response {
+    match state.provider.set_official_cookie(&p.cookie).await {
+        Ok(()) => get_official(State(state)).await,
+        Err(e) => official_error(e),
+    }
+}
+
+async fn clear_official_cookie(State(state): State<AdminState>) -> Response {
+    match state.provider.clear_official_cookie() {
+        Ok(()) => get_official(State(state)).await,
+        Err(e) => internal(e),
+    }
+}
+
+async fn sync_official(State(state): State<AdminState>) -> Response {
+    match state.provider.sync_official().await {
+        Ok(()) => get_official(State(state)).await,
+        Err(e) => official_error(e),
+    }
+}
+
 async fn list_models(State(state): State<AdminState>) -> Response {
     match state.provider.catalog_view() {
         Ok(view) => Json(view).into_response(),
@@ -245,6 +283,7 @@ async fn refresh_models(State(state): State<AdminState>) -> Response {
 /// - `PUT /keys/{id}/limit` `{ "limit": 10 }`（USD，`null` 取消）、`POST /keys/{id}/limit/reset`
 /// - `POST /keys/{id}/cooldown/clear` 立即解除冷却、`DELETE /keys/{id}`
 /// - `GET|PUT /models` 模型目录与勾选、`PUT /models/overrides` 别名与上下文、`POST /models/refresh`
+/// - `GET /official` 官方用量状态、`PUT|DELETE /official/cookie` 设置（先验证）或清除控制台 Cookie、`POST /official/sync`
 pub fn create_admin_router(admin_api_key: impl Into<String>, provider: Arc<AihubProvider>) -> Router {
     let state = AdminState { admin_api_key: admin_api_key.into(), provider };
     Router::new()
@@ -259,6 +298,9 @@ pub fn create_admin_router(admin_api_key: impl Into<String>, provider: Arc<Aihub
         .route("/models", get(list_models).put(set_models))
         .route("/models/overrides", put(set_model_overrides))
         .route("/models/refresh", post(refresh_models))
+        .route("/official", get(get_official))
+        .route("/official/cookie", put(set_official_cookie).delete(clear_official_cookie))
+        .route("/official/sync", post(sync_official))
         .layer(middleware::from_fn_with_state(state.clone(), admin_auth))
         .with_state(state)
 }

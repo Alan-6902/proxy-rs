@@ -782,6 +782,17 @@ pub fn is_suspected_prompt_block(body: &str) -> bool {
         && error["details"].as_array().is_none_or(Vec::is_empty)
 }
 
+const GEMINI_MISSING_CALL_SIGNATURE: &str = "Function call is missing a thought_signature";
+const STATUS_INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
+
+/// Gemini 历史 functionCall 缺 thought_signature 的 400；其它 INVALID_ARGUMENT 不能据此重发。
+pub fn is_missing_function_call_signature(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    let error = &v["error"];
+    error["status"].as_str() == Some(STATUS_INVALID_ARGUMENT)
+        && error["message"].as_str().is_some_and(|m| m.starts_with(GEMINI_MISSING_CALL_SIGNATURE))
+}
+
 /// 仅识别历史 thinking 缺必填签名；其它 400 和签名校验失败不能据此重发。
 pub fn is_missing_thinking_signature(body: &str) -> bool {
     let Ok(mut error) = serde_json::from_str::<Value>(body) else { return false };
@@ -1033,6 +1044,19 @@ mod tests {
             assert!(!is_missing_thinking_signature(&body), "{message}");
         }
         assert!(!is_missing_thinking_signature("not JSON"));
+    }
+
+    #[test]
+    fn missing_function_call_signature_matches_gemini_error_only() {
+        let gemini = json!({ "error": { "code": 400, "status": "INVALID_ARGUMENT",
+            "message": "Function call is missing a thought_signature in functionCall parts. Additional data, function call `default_api:ToolSearch` , position 3." } });
+        assert!(is_missing_function_call_signature(&gemini.to_string()));
+        let other = json!({ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Invalid JSON payload" } });
+        assert!(!is_missing_function_call_signature(&other.to_string()));
+        let wrong_status = json!({ "error": { "status": "FAILED_PRECONDITION",
+            "message": "Function call is missing a thought_signature in functionCall parts." } });
+        assert!(!is_missing_function_call_signature(&wrong_status.to_string()));
+        assert!(!is_missing_function_call_signature("not JSON"));
     }
 
     #[test]

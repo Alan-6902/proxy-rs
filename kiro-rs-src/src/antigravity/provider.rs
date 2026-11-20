@@ -880,8 +880,11 @@ impl AntigravityProvider {
                             }
                         }
                         StatusCode::BAD_REQUEST => {
-                            if models::is_claude(model) && client::is_missing_thinking_signature(&detail.body)
-                                && thinking_recovery.take().is_some()
+                            let missing_signature = (models::is_claude(model)
+                                && client::is_missing_thinking_signature(&detail.body))
+                                || (models::is_gemini(model)
+                                    && client::is_missing_function_call_signature(&detail.body));
+                            if missing_signature && thinking_recovery.take().is_some()
                             {
                                 let mut repaired = envelope.clone();
                                 signature_context = signatures::prepare_without_thinking(
@@ -1265,6 +1268,75 @@ mod tests {
                 assert_eq!(&later["request"]["contents"][1]["parts"], &serde_json::json!(parts));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_missing_function_call_signature_recovers_once_with_placeholder() {
+        use axum::{Json, Router, response::IntoResponse};
+        use crate::anthropic::types::MessagesRequest;
+
+        let (_db, mut provider, ids) = provider_with_accounts(&["gemini-signature@test.invalid"]);
+        provider.store.update_project(ids[0], Some("p"), Some("g1-ultra-tier")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.generate_endpoint = Some(format!("http://{}/v1alpha", listener.local_addr().unwrap()));
+        provider.generate_client = Client::builder().no_proxy().build().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = requests.clone();
+        let app = Router::new().fallback(move |Json(body): Json<Value>| {
+            let captured = captured.clone();
+            async move {
+                let mut requests = captured.lock();
+                requests.push(body);
+                if requests.len() > 1 {
+                    return (StatusCode::OK, "ok").into_response();
+                }
+                (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": {
+                    "code": 400, "status": "INVALID_ARGUMENT",
+                    "message": "Function call is missing a thought_signature in functionCall parts. Additional data, function call `default_api:probe` , position 2."
+                } }))).into_response()
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let mut raw = serde_json::json!({
+            "model": "gemini-4-neon", "max_tokens": 4096,
+            "metadata": { "user_id": format!("user_test_session_{}", uuid::Uuid::new_v4()) },
+            "tools": [{ "name": "probe", "input_schema": { "type": "object" } }],
+            "messages": [{ "role": "user", "content": "gemini signature recovery" }]
+        });
+        let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let mut initial = converter::convert(&req, &raw);
+        // 缓存里存着一份工具调用无签名的历史，命中后会覆盖 converter 补的占位签名。
+        signatures::prepare(&mut initial.envelope, &initial.model, ids[0], initial.session_key.as_deref()).unwrap()
+            .remember(&[
+                serde_json::json!({ "text": "answer", "thoughtSignature": "private-text" }),
+                serde_json::json!({ "functionCall": { "name": "probe", "args": {}, "id": "call_gemini" } }),
+            ]);
+        raw["messages"].as_array_mut().unwrap().extend([
+            serde_json::json!({ "role": "assistant", "content": [
+                { "type": "text", "text": "answer" },
+                { "type": "tool_use", "id": "call_gemini", "name": "probe", "input": {} }
+            ] }),
+            serde_json::json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "call_gemini", "content": "ok" }
+            ] }),
+        ]);
+        let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let converted = converter::convert(&req, &raw);
+        let (response, _) = provider
+            .stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), &req, &raw)
+            .await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        server.abort();
+        let _ = server.await;
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2);
+        let call = |body: &Value| {
+            let contents = body.get("contents").unwrap_or(&body["request"]["contents"]);
+            contents[1]["parts"].as_array().unwrap().iter()
+                .find(|part| part.get("functionCall").is_some()).cloned().unwrap()
+        };
+        assert!(call(&requests[0]).get("thoughtSignature").is_none());
+        assert_eq!(call(&requests[1])["thoughtSignature"], super::super::consts::PLACEHOLDER_THOUGHT_SIGNATURE);
     }
 
     fn first_candidate(p: &AntigravityProvider, session: Option<&str>) -> i64 {

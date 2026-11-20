@@ -746,9 +746,11 @@ fn build_contents(messages: &[(String, Vec<Value>)], thinking: bool, model: &str
                         .filter(|s| signature_matches_model(s, model))
                         .map(str::to_string)
                         .or_else(|| last_signature.clone());
+                    // Gemini 上游对历史里每个 functionCall 都强制要 thought_signature，
+                    // 不论本次是否开 thinking、模型是否在已知列表里（如新出的 gemini-4-neon）。
                     parts.push(match sig {
                         Some(sig) => with_signature(part, &sig),
-                        None if thinking || keeps_without_sig => {
+                        None if thinking || keeps_without_sig || allow_dummy_thought => {
                             with_signature(part, PLACEHOLDER_THOUGHT_SIGNATURE)
                         }
                         None => part,
@@ -1084,6 +1086,25 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["fr", "fr", "text", "img", "img"]);
+    }
+
+    #[test]
+    fn unknown_gemini_model_gets_placeholder_on_unsigned_tool_history() {
+        let out = convert_json(json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 4000,
+            "messages": [
+                { "role": "user", "content": "go" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_unsigned", "name": "ToolSearch", "input": {} }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_unsigned", "content": "ok" }
+                ]}
+            ]
+        }));
+        let call = &out.envelope["request"]["contents"][1]["parts"][0];
+        assert_eq!(call["thoughtSignature"], PLACEHOLDER_THOUGHT_SIGNATURE);
     }
 
     #[test]

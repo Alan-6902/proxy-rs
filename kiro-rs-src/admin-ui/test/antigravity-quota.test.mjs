@@ -115,7 +115,7 @@ test('只勾选合成的 Claude Opus 5.5 Max 时，通过 upstreamModelId 匹配
   }])
   assert.deepEqual(rows[0].windows, [
     { label: '5h', fraction: null, resetTime: null },
-    { label: '周', fraction: 0, resetTime: opusWeeklyReset },
+    { label: 'Weekly', fraction: 0, resetTime: opusWeeklyReset },
   ])
 })
 
@@ -150,9 +150,9 @@ test('Gemini 4 Argon 只展示独立周额桶，不并入 Gemini 周额', () => 
   assert.deepEqual(rows.map((row) => [row.key, row.windows]), [
     ['gemini', [
       { label: '5h', fraction: 1, resetTime: fiveHourReset },
-      { label: '周', fraction: 0.73, resetTime: gemWeeklyReset },
+      { label: 'Weekly', fraction: 0.73, resetTime: gemWeeklyReset },
     ]],
-    ['argon', [{ label: '周', fraction: 0.6, resetTime: argonReset }]],
+    ['argon', [{ label: 'Weekly', fraction: 0.6, resetTime: argonReset }]],
   ])
 })
 
@@ -191,11 +191,11 @@ test('Gemini 与 Claude 都展示 5h / 周双窗口；Claude 周池耗尽时单�
 
   assert.deepEqual(rows[0].windows, [
     { label: '5h', fraction: 0.81, resetTime: gem5hReset },
-    { label: '周', fraction: 0.88, resetTime: gemWeeklyReset },
+    { label: 'Weekly', fraction: 0.88, resetTime: gemWeeklyReset },
   ])
   assert.deepEqual(rows[1].windows, [
     { label: '5h', fraction: 1, resetTime: fiveHourReset },
-    { label: '周', fraction: 0, resetTime: opusWeeklyReset },
+    { label: 'Weekly', fraction: 0, resetTime: opusWeeklyReset },
   ])
 })
 
@@ -211,7 +211,7 @@ test('Claude 池合并 3p 分组桶与单模型桶，各窗口取最紧约束', 
   }, ['claude-opus-5-5-high'], NOW_MS)
   assert.deepEqual(rows[0].windows, [
     { label: '5h', fraction: 0.97984, resetTime: fiveHourReset },
-    { label: '周', fraction: 0.65, resetTime: legacy46Reset },
+    { label: 'Weekly', fraction: 0.65, resetTime: legacy46Reset },
   ])
 })
 
@@ -242,7 +242,7 @@ test('周额临近重置不足 5h 时，单模型投影按同源 resetTime 归�
 
   assert.deepEqual(rows[0].windows, [
     { label: '5h', fraction: 1, resetTime: fiveHourReset },
-    { label: '周', fraction: 0.12, resetTime: soonWeeklyReset },
+    { label: 'Weekly', fraction: 0.12, resetTime: soonWeeklyReset },
   ])
 })
 

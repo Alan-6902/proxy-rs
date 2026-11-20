@@ -291,7 +291,7 @@ export function AntigravityPage({ onLogout }: AntigravityPageProps) {
         ) : accounts.length === 0 ? (
           <div className="control-deck border-dashed py-14 text-center text-sm text-muted-foreground">还没有账号，点「添加账号」用 Google 登录</div>
         ) : (
-          <div className="credential-grid grid gap-3">
+          <div className="credential-grid ag-card-grid grid gap-4">
             {sortedAccounts.map((a, index) => (
               <AntigravityAccountCard
                 key={a.id}

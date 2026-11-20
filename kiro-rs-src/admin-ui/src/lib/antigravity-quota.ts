@@ -30,7 +30,7 @@ const POOL_LABELS: Record<PoolKey, string> = {
 }
 const ARGON_MODEL_PREFIX = 'gemini-4-argon'
 const LABEL_FIVE_HOUR = '5h'
-const LABEL_WEEKLY = '周'
+const LABEL_WEEKLY = 'Weekly'
 
 /** 一个共享额度池；池内同款模型合并为一个开关。 */
 export interface QuotaRow {

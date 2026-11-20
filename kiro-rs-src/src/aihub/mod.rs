@@ -8,6 +8,7 @@
 mod admin;
 pub mod catalog;
 mod handlers;
+mod images;
 mod official;
 mod provider;
 mod store;

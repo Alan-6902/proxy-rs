@@ -20,6 +20,7 @@ use futures::{StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
 
 use super::catalog::{ModelTest, ModelTestInfo, Protocol, Usage, reported_context_window, valid_custom_model_id};
+use super::images;
 use super::provider::{AihubProvider, Failure, classify, is_business_error};
 use super::store::{AihubKey, RequestRecord};
 use crate::anthropic::types::{CountTokensRequest, CountTokensResponse, ErrorResponse};
@@ -178,6 +179,13 @@ fn prepare(provider: &AihubProvider, protocol: Protocol, raw: &Bytes) -> Result<
         .ok_or_else(|| Failure::Client { status: 400, message: "请求体缺少 model".into() })?;
     let upstream_model = provider.resolve_model(requested);
     value["model"] = Value::String(upstream_model.clone());
+    if images::applies_to(&upstream_model) {
+        let dropped = images::cap_images_per_turn(protocol, &mut value);
+        if dropped > 0 {
+            tracing::info!("AIHub 上游 {upstream_model} 单轮最多收 {} 张图片，已把较早的 {dropped} 张换成文字占位",
+                images::MAX_IMAGES_PER_TURN);
+        }
+    }
     let stream = value["stream"].as_bool().unwrap_or(false);
     // 流式对话默认不带 usage，要显式打开才能记账
     if protocol == Protocol::Chat && stream {
@@ -563,5 +571,27 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(Protocol::Chat.is_error_event(&events[0]));
         assert!(!Protocol::Chat.is_error_event(&json!({"choices":[]})));
+    }
+
+    #[test]
+    fn prepare_caps_images_per_turn_only_for_fermi_kiro_upstreams() {
+        use super::super::{AihubStore, DEFAULT_DB_FILE_NAME, Upstream, vault::MemoryVault};
+        let directory = std::env::temp_dir().join(format!("aihub-prepare-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let store = Arc::new(AihubStore::open_or_create(&directory.join(DEFAULT_DB_FILE_NAME), Arc::new(MemoryVault::default())).unwrap());
+        let upstreams = vec![Upstream { label: "test".into(), base_url: "http://127.0.0.1:1".into() }];
+        let provider = AihubProvider::with_upstreams(store, upstreams).unwrap();
+        let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}});
+        let images_sent = |model: &str| {
+            let raw = Bytes::from(serde_json::to_vec(&json!({"model": model,
+                "messages":[{"role":"user","content":vec![image.clone(); images::MAX_IMAGES_PER_TURN + 1]}]})).unwrap());
+            let body: Value = serde_json::from_slice(&prepare(&provider, Protocol::Anthropic, &raw).unwrap().body).unwrap();
+            body["messages"][0]["content"].as_array().unwrap().iter().filter(|b| b["type"] == "image").count()
+        };
+        assert_eq!(images_sent("fermi-kiro-claude-opus-5-5"), images::MAX_IMAGES_PER_TURN);
+        assert_eq!(images_sent("qwen-plus"), images::MAX_IMAGES_PER_TURN + 1);
+        let trash = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::rename(&directory, trash.join(directory.file_name().unwrap())).unwrap();
     }
 }

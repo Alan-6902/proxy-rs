@@ -1493,6 +1493,7 @@ mod tests {
 
         // (会话, 期望上游请求次数)：首次先被拦一次再挪；同会话再来直接挪；换个会话重新试
         let (raw, req, converted) = request("gemini-4-carbon-high");
+        let mut demoted = Vec::new();
         for (session, expected_requests) in [("session-a", 2), ("session-a", 1), ("session-b", 2)] {
             requests.lock().clear();
             let result = provider.stream_generate(&converted.envelope, &converted.model, Some(session), &req, &raw).await;
@@ -1502,7 +1503,10 @@ mod tests {
             let sent = &requests[expected_requests - 1]["request"];
             assert_eq!(sent["systemInstruction"]["parts"][0]["text"], super::super::consts::DEFAULT_IDENTITY, "{session}");
             assert!(sent["contents"][0]["parts"][0]["text"].as_str().unwrap().contains(MARKER), "{session}");
+            demoted.push(requests[expected_requests - 1].clone());
         }
+        // 直接挪与先被拦再挪，发给上游的请求体完全一致
+        assert_eq!(demoted[0], demoted[1]);
 
         // Claude 不走挪系统提示的兜底：同一会话也照原样发
         let (raw, req, converted) = request("claude-opus-5-5-high");

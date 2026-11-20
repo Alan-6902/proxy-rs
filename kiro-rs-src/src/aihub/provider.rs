@@ -35,6 +35,8 @@ const CATALOG_RETRY_SECS: u64 = 600;
 const OFFICIAL_SYNC_SECS: u64 = 600;
 /// 启动后等多久做第一次同步（先让服务就绪）
 const OFFICIAL_FIRST_SYNC_DELAY_SECS: u64 = 5;
+/// 补齐本地估算时最多翻几页逐次调用明细（每页 100 条）
+const MAX_CALL_PAGES: u32 = 10;
 const KEY_INVALID_COOLDOWN_SECS: i64 = 1800;
 const RATE_LIMIT_COOLDOWN_SECS: i64 = 60;
 const CREDITS_COOLDOWN_SECS: i64 = 3600;
@@ -373,7 +375,8 @@ impl AihubProvider {
     }
 
     /// 用给定 Cookie 拉一次官方用量并写进各 Key；Cookie 无效时不改已有数据。
-    /// `candidate` 为真表示在验证一个新粘贴的 Cookie：失败不影响已保存连接的状态，成功则重新取邮箱
+    /// `candidate` 为真表示在验证一个新粘贴的 Cookie：失败不影响已保存连接的状态，成功则重新取邮箱。
+    /// 每个 Key 的官方金额从它加入本反代那天（北京时间）算起，不含加入前的历史用量
     async fn sync_with(&self, cookie: &str, candidate: bool) -> Result<(), OfficialError> {
         let _running = self.official_sync.lock().await;
         let result = official::fetch_usage(&self.catalog_client, cookie).await;
@@ -395,32 +398,105 @@ impl AihubProvider {
         if status.email.is_none() {
             status.email = official::fetch_email(&self.catalog_client, cookie).await;
         }
-        self.apply_official_usage(status, &usage).map_err(|e| OfficialError::Other(e.to_string()))
-    }
-
-    /// 把一次官方结果对应到本地 Key 并落库
-    fn apply_official_usage(&self, mut status: OfficialStatus, usage: &official::OfficialUsage) -> anyhow::Result<()> {
-        let now = now_ms();
-        let keys = self.store.snapshot()?;
-        let mut matched = HashMap::<i64, f64>::new();
-        let mut unmatched = Vec::new();
-        for row in &usage.keys {
-            match official::match_prefix(&row.key_prefix, keys.iter().map(|k| (k.id, k.secret.as_str()))) {
-                Some(id) => *matched.entry(id).or_default() += row.total_credits,
-                None => unmatched.push(row.clone()),
+        let matched = self.matched_official_keys(&usage).map_err(|e| OfficialError::Other(e.to_string()))?;
+        let today = official::console_today();
+        // 同一天加入的 Key 共用一次区间查询
+        let mut by_date: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (key, row) in &matched {
+            by_date.entry(official::console_date(key.created_ms)).or_default().push(row.id.clone());
+        }
+        let mut since_added = HashMap::new();
+        for (date, ids) in by_date {
+            match official::fetch_usage_between(&self.catalog_client, cookie, &date, &today).await {
+                Ok(window) => since_added.extend(window.keys.into_iter()
+                    .filter(|row| ids.contains(&row.id)).map(|row| (row.id, row.total_credits))),
+                Err(e) => tracing::warn!("拉取 {date} 起的 AIHub 官方用量失败: {e}"),
             }
         }
-        for (id, credits) in &matched {
-            self.store.apply_official(*id, *credits, now)?;
+        for (key, _) in &matched {
+            if let Err(e) = self.settle_pending(key, cookie, &today).await {
+                tracing::warn!("AIHub Key #{} 按官方扣费补齐本地估算失败: {e}", key.id);
+            }
+        }
+        self.apply_official_usage(status, &usage, &since_added).map_err(|e| OfficialError::Other(e.to_string()))
+    }
+
+    /// 官方记录与本地 Key 的唯一对应（按 Key 片段）
+    fn matched_official_keys(&self, usage: &official::OfficialUsage) -> anyhow::Result<Vec<(Arc<AihubKey>, OfficialKeyUsage)>> {
+        let keys = self.store.snapshot()?;
+        Ok(usage.keys.iter().filter_map(|row| {
+            let id = official::match_prefix(&row.key_prefix, keys.iter().map(|k| (k.id, k.secret.as_str())))?;
+            Some((keys.iter().find(|k| k.id == id)?.clone(), row.clone()))
+        }).collect())
+    }
+
+    /// 没有公开单价的请求留了底：对上这个 Key 的官方逐次调用后，用官方扣费补齐本地估算。
+    /// 留底之前的未计价请求只在条数与 token 都对得上时整体补齐
+    async fn settle_pending(&self, key: &AihubKey, cookie: &str, today: &str) -> Result<(), OfficialError> {
+        let other = |e: anyhow::Error| OfficialError::Other(e.to_string());
+        let pending = self.store.pending_unpriced(key.id).map_err(other)?;
+        let legacy = (key.unpriced_count - pending.len() as i64).max(0);
+        if pending.is_empty() && legacy == 0 {
+            return Ok(());
+        }
+        let earliest = if legacy > 0 { key.created_ms } else { pending.iter().map(|p| p.at_ms).min().unwrap_or(key.created_ms) };
+        let floor_ms = earliest.max(key.created_ms) - official::MATCH_WINDOW_MS;
+        let start = official::console_date(floor_ms);
+        let mut calls = Vec::new();
+        for page in 1..=MAX_CALL_PAGES {
+            let batch = official::fetch_call_page(&self.catalog_client, cookie, &key.secret, &start, today, page).await?;
+            let last = batch.rows < official::CALL_PAGE_SIZE as usize || batch.oldest_ms.is_some_and(|t| t < floor_ms);
+            calls.extend(batch.calls);
+            if last {
+                break;
+            }
+        }
+        let mut used = vec![false; calls.len()];
+        let settled = official::match_pending(&pending, &calls, &mut used);
+        self.store.settle_unpriced(key.id, &settled).map_err(other)?;
+        if legacy > 0 {
+            let ledger_since = self.store.unpriced_ledger_since().map_err(other)?.unwrap_or(0);
+            let candidates: Vec<&official::OfficialCall> = calls.iter().zip(&used)
+                .filter(|(c, taken)| !**taken && c.at_ms < ledger_since && c.at_ms >= key.created_ms - official::MATCH_WINDOW_MS
+                    && !self.has_public_price(&c.model))
+                .map(|(c, _)| c).collect();
+            if let Some(cost) = official::legacy_cost(legacy, &candidates, &key.usage) {
+                self.store.settle_legacy_unpriced(key.id, legacy, cost).map_err(other)?;
+            }
+        }
+        if !settled.is_empty() {
+            tracing::info!("AIHub Key #{} 按官方扣费补齐 {} 次未计价请求", key.id, settled.len());
+        }
+        Ok(())
+    }
+
+    fn has_public_price(&self, model: &str) -> bool {
+        self.catalog.read().as_ref().is_some_and(|catalog| catalog.models.iter()
+            .any(|m| (m.model_name == model || m.alias == model) && m.input_price.is_some() && m.output_price.is_some()))
+    }
+
+    /// 把一次官方结果对应到本地 Key 并落库。`since_added` 是各 Key 加入本反代以来的官方金额（按控制台 Key ID），
+    /// 没拿到的 Key 保留上次的数据
+    fn apply_official_usage(&self, mut status: OfficialStatus, usage: &official::OfficialUsage,
+        since_added: &HashMap<String, f64>) -> anyhow::Result<()> {
+        let now = now_ms();
+        let matched = self.matched_official_keys(usage)?;
+        let matched_ids: std::collections::HashSet<&str> = matched.iter().map(|(_, row)| row.id.as_str()).collect();
+        let mut applied = 0;
+        for (key, row) in &matched {
+            if let Some(credits) = since_added.get(&row.id) {
+                self.store.apply_official(key.id, *credits, now)?;
+                applied += 1;
+            }
         }
         status.credits_balance = Some(usage.credits_balance);
         status.total_credits_used = Some(usage.total_credits_used);
         status.synced_ms = Some(now);
         status.last_error = None;
         status.expired = false;
-        status.matched_keys = matched.len();
-        status.unmatched = unmatched;
-        tracing::info!("AIHub 官方用量已同步：对上 {} 个 Key，余额 {:.4}", matched.len(), usage.credits_balance);
+        status.matched_keys = applied;
+        status.unmatched = usage.keys.iter().filter(|row| !matched_ids.contains(row.id.as_str())).cloned().collect();
+        tracing::info!("AIHub 官方用量已同步：对上 {applied} 个 Key，余额 {:.4}", usage.credits_balance);
         self.save_official_status(status);
         Ok(())
     }
@@ -478,13 +554,12 @@ impl AihubProvider {
                     Err(_) => return None,
                 };
                 let mut found = Self::read_model_metadata(response, name).await.unwrap_or_default();
-                if found.context_window.is_none() || found.pricing.is_none() {
-                    if let Ok(response) = self.client.get(list).bearer_auth(&key.secret).send().await
-                        && let Some(listed) = Self::read_model_metadata(response, name).await
-                    {
-                        found.context_window = found.context_window.or(listed.context_window);
-                        found.pricing = found.pricing.or(listed.pricing);
-                    }
+                if (found.context_window.is_none() || found.pricing.is_none())
+                    && let Ok(response) = self.client.get(list).bearer_auth(&key.secret).send().await
+                    && let Some(listed) = Self::read_model_metadata(response, name).await
+                {
+                    found.context_window = found.context_window.or(listed.context_window);
+                    found.pricing = found.pricing.or(listed.pricing);
                 }
                 return (found.context_window.is_some() || found.pricing.is_some()).then_some(found);
             }
@@ -716,9 +791,9 @@ impl AihubProvider {
     pub fn settle(self: &Arc<Self>, key_id: i64, upstream_model: &str, usage: Usage, success: bool) {
         let cost = self.usage_cost(upstream_model, &usage);
         if cost.is_none() && !usage.is_empty() {
-            tracing::warn!("AIHub 模型 {upstream_model} 在目录里没有单价，本次只记 token 不记费用");
+            tracing::warn!("AIHub 模型 {upstream_model} 没有公开单价，先记 token，同步官方用量时按逐次扣费补齐");
         }
-        self.record(key_id, RequestRecord { success, usage, cost }, None);
+        self.record(key_id, RequestRecord { success, usage, cost, model: Some(upstream_model.to_string()) }, None);
     }
 
     pub fn clear_cooldown(&self, key_id: i64) {
@@ -760,15 +835,17 @@ mod tests {
             Arc::new(crate::aihub::vault::MemoryVault::default())).unwrap());
         let a = store.add("sk-alpha-0001", None).unwrap().unwrap();
         let b = store.add("sk-beta-0002", None).unwrap().unwrap();
-        store.record(a, &RequestRecord { success: true, usage: Usage::default(), cost: Some(1.0) }).unwrap();
+        store.record(a, &RequestRecord { success: true, cost: Some(1.0), ..Default::default() }).unwrap();
         let provider = AihubProvider::new(store.clone()).unwrap();
         let usage = official::OfficialUsage { credits_balance: 40.0, total_credits_used: 9.0, keys: vec![
-            OfficialKeyUsage { key_prefix: "sk-alpha…".into(), name: None, total_credits: 5.0, total_tokens: 0, total_requests: 0 },
-            OfficialKeyUsage { key_prefix: "sk-other…".into(), name: Some("别处".into()), total_credits: 4.0, total_tokens: 0, total_requests: 0 },
+            OfficialKeyUsage { id: "c-alpha".into(), key_prefix: "sk-alpha…".into(), name: None, total_credits: 50.0, total_tokens: 0, total_requests: 0 },
+            OfficialKeyUsage { id: "c-other".into(), key_prefix: "sk-other…".into(), name: Some("别处".into()), total_credits: 4.0, total_tokens: 0, total_requests: 0 },
         ]};
-        provider.apply_official_usage(OfficialStatus::default(), &usage).unwrap();
+        // 历史总额 50 不计入；只用这个 Key 加入以来的 5
+        let since = HashMap::from([("c-alpha".to_string(), 5.0)]);
+        provider.apply_official_usage(OfficialStatus::default(), &usage, &since).unwrap();
         // 同步后又估算了 0.5
-        store.record(a, &RequestRecord { success: true, usage: Usage::default(), cost: Some(0.5) }).unwrap();
+        store.record(a, &RequestRecord { success: true, cost: Some(0.5), ..Default::default() }).unwrap();
         let views = provider.key_views().unwrap();
         let va = views.iter().find(|v| v.id == a).unwrap();
         let vb = views.iter().find(|v| v.id == b).unwrap();

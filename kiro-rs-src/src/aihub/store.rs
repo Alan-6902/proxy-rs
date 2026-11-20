@@ -74,7 +74,25 @@ ALTER TABLE keys ADD COLUMN official_synced_ms INTEGER;
 ALTER TABLE keys ADD COLUMN local_at_sync REAL NOT NULL DEFAULT 0;
 ";
 
-const MIGRATIONS: [&str; 2] = [MIGRATION_0001, MIGRATION_0002];
+/// v3：没有单价的请求逐条留底（带模型名），同步官方用量时按 AIHub 逐次扣费补齐本地估算。
+/// 记下开始留底的时间：在此之前的未计价请求没有模型名，只能整体对账
+const MIGRATION_0003: &str = "
+CREATE TABLE unpriced_requests (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    key_id             INTEGER NOT NULL,
+    model              TEXT NOT NULL,
+    input_tokens       INTEGER NOT NULL,
+    output_tokens      INTEGER NOT NULL,
+    cache_read_tokens  INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    at_ms              INTEGER NOT NULL
+);
+CREATE INDEX unpriced_requests_key ON unpriced_requests(key_id);
+INSERT INTO settings (key, value) VALUES ('unpriced_ledger_since_ms', CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+";
+
+const MIGRATIONS: [&str; 3] = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003];
+const UNPRICED_LEDGER_SINCE_KEY: &str = "unpriced_ledger_since_ms";
 
 /// 实时累计消耗的 SQL 表达式，与 [`AihubKey::consumed`] 一致
 const CONSUMED_SQL: &str = "CASE WHEN official_credits IS NULL THEN consumed_usd \
@@ -284,12 +302,23 @@ fn row_to_key(row: &Row<'_>) -> rusqlite::Result<AihubKey> {
 }
 
 /// 一次请求结束后的记账
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RequestRecord {
     pub success: bool,
     pub usage: Usage,
     /// None：目录里查不到单价
     pub cost: Option<f64>,
+    /// 上游模型名；没有单价时据此留底，等官方逐次扣费补齐
+    pub model: Option<String>,
+}
+
+/// 一条等待按官方扣费补齐的未计价请求
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingRequest {
+    pub id: i64,
+    pub model: String,
+    pub usage: Usage,
+    pub at_ms: i64,
 }
 
 pub struct AihubStore {
@@ -486,16 +515,19 @@ impl AihubStore {
             let hash: Option<String> = conn.query_row("SELECT key_hash FROM keys WHERE id = ?1", [id], |r| r.get(0)).optional()?;
             let Some(hash) = hash else { return Ok(false) };
             self.update_secrets(|m| { m.remove(&hash); })?;
+            conn.execute("DELETE FROM unpriced_requests WHERE key_id = ?1", [id])?;
             conn.execute("DELETE FROM keys WHERE id = ?1", [id])?;
             Ok(true)
         })
     }
 
-    /// 一次请求的计数、token 与费用累加；成功时清掉上次错误
+    /// 一次请求的计数、token 与费用累加；成功时清掉上次错误。没有单价的请求另外逐条留底
     pub fn record(&self, id: i64, r: &RequestRecord) -> anyhow::Result<()> {
         let now = now_ms();
+        let unpriced = r.cost.is_none() && !r.usage.is_empty();
         self.write(|conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "UPDATE keys SET
                      success_count = success_count + ?2, failure_count = failure_count + ?3,
                      input_tokens = input_tokens + ?4, output_tokens = output_tokens + ?5,
@@ -506,8 +538,80 @@ impl AihubStore {
                  WHERE id = ?1",
                 params![id, r.success as i64, (!r.success) as i64,
                     r.usage.input, r.usage.output, r.usage.cache_read, r.usage.cache_write,
-                    r.cost.unwrap_or(0.0), (r.cost.is_none() && !r.usage.is_empty()) as i64, now],
+                    r.cost.unwrap_or(0.0), unpriced as i64, now],
             )?;
+            if unpriced && let Some(model) = &r.model {
+                tx.execute(
+                    "INSERT INTO unpriced_requests (key_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![id, model, r.usage.input, r.usage.output, r.usage.cache_read, r.usage.cache_write, now],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// 这个 Key 留底待补齐的未计价请求
+    pub fn pending_unpriced(&self, id: i64) -> anyhow::Result<Vec<PendingRequest>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, at_ms
+             FROM unpriced_requests WHERE key_id = ?1 ORDER BY at_ms",
+        )?;
+        let rows = stmt.query_map([id], |r| Ok(PendingRequest {
+            id: r.get(0)?,
+            model: r.get(1)?,
+            usage: Usage { input: r.get(2)?, output: r.get(3)?, cache_read: r.get(4)?, cache_write: r.get(5)? },
+            at_ms: r.get(6)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 开始逐条留底的时间；在此之前的未计价请求没有模型名
+    pub fn unpriced_ledger_since(&self) -> anyhow::Result<Option<i64>> {
+        self.setting(UNPRICED_LEDGER_SINCE_KEY)
+    }
+
+    /// 按官方扣费补齐本地估算。这些请求早于本次同步、官方金额里已包含，
+    /// 所以同步基线一起上调，实时累计不变
+    fn add_settled_cost(tx: &rusqlite::Transaction<'_>, id: i64, requests: i64, cost: f64) -> rusqlite::Result<usize> {
+        tx.execute(
+            "UPDATE keys SET consumed_usd = consumed_usd + ?2,
+                 local_at_sync = local_at_sync + CASE WHEN official_credits IS NULL THEN 0 ELSE ?2 END,
+                 unpriced_count = MAX(unpriced_count - ?3, 0)
+             WHERE id = ?1",
+            params![id, cost, requests],
+        )
+    }
+
+    /// 留底的请求对上官方逐次扣费后补齐，并删掉留底
+    pub fn settle_unpriced(&self, id: i64, settled: &[(i64, f64)]) -> anyhow::Result<()> {
+        if settled.is_empty() {
+            return Ok(());
+        }
+        self.write(|conn| {
+            let tx = conn.transaction()?;
+            let mut requests = 0;
+            let mut cost = 0.0;
+            for (row, row_cost) in settled {
+                if tx.execute("DELETE FROM unpriced_requests WHERE id = ?1 AND key_id = ?2", params![row, id])? > 0 {
+                    requests += 1;
+                    cost += row_cost;
+                }
+            }
+            Self::add_settled_cost(&tx, id, requests, cost)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// 留底之前的未计价请求整体对上官方扣费后补齐
+    pub fn settle_legacy_unpriced(&self, id: i64, requests: i64, cost: f64) -> anyhow::Result<()> {
+        self.write(|conn| {
+            let tx = conn.transaction()?;
+            Self::add_settled_cost(&tx, id, requests, cost)?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -676,8 +780,8 @@ mod tests {
         assert_eq!(keys[0].secret, "sk-aaaa1111");
         assert_eq!(keys[0].key_tail, "1111");
 
-        store.record(a, &RequestRecord { success: true, usage: Usage { input: 10, output: 5, cache_read: 2, cache_write: 1 }, cost: Some(0.75) }).unwrap();
-        store.record(a, &RequestRecord { success: false, usage: Usage { input: 3, ..Default::default() }, cost: None }).unwrap();
+        store.record(a, &RequestRecord { success: true, usage: Usage { input: 10, output: 5, cache_read: 2, cache_write: 1 }, cost: Some(0.75), model: None }).unwrap();
+        store.record(a, &RequestRecord { success: false, usage: Usage { input: 3, ..Default::default() }, cost: None, model: None }).unwrap();
         let k = store.get(a).unwrap().unwrap();
         assert_eq!((k.success_count, k.failure_count, k.unpriced_count), (1, 1, 1));
         assert_eq!(k.usage, Usage { input: 13, output: 5, cache_read: 2, cache_write: 1 });
@@ -701,9 +805,9 @@ mod tests {
         // 官方同步：之后本地再估算 0.25，实时值 = 官方 2.0 + 0.25
         let b_key = store.get(b).unwrap().unwrap();
         assert_eq!(b_key.consumed(), 0.0);
-        store.record(b, &RequestRecord { success: true, usage: Usage::default(), cost: Some(0.5) }).unwrap();
+        store.record(b, &RequestRecord { success: true, cost: Some(0.5), ..Default::default() }).unwrap();
         store.apply_official(b, 2.0, 1).unwrap();
-        store.record(b, &RequestRecord { success: true, usage: Usage::default(), cost: Some(0.25) }).unwrap();
+        store.record(b, &RequestRecord { success: true, cost: Some(0.25), ..Default::default() }).unwrap();
         let b_key = store.get(b).unwrap().unwrap();
         assert!((b_key.consumed() - 2.25).abs() < 1e-9 && (b_key.consumed_usd - 0.75).abs() < 1e-9);
         store.set_spend_limit(b, Some(2.0)).unwrap();
@@ -717,6 +821,24 @@ mod tests {
         assert_eq!(store.snapshot().unwrap().len(), 1);
         store.set_official_cookie(None).unwrap();
         assert_eq!(store.official_cookie(), None);
+
+        // 没有单价的请求逐条留底；对上官方扣费后补齐估算并删留底，实时累计不变
+        assert!(store.unpriced_ledger_since().unwrap().is_some());
+        let before = store.get(b).unwrap().unwrap();
+        let usage = Usage { input: 1899, output: 1, ..Default::default() };
+        store.record(b, &RequestRecord { success: true, usage, cost: None, model: Some("internal-opus".into()) }).unwrap();
+        let pending = store.pending_unpriced(b).unwrap();
+        assert_eq!((pending.len(), pending[0].model.as_str(), pending[0].usage), (1, "internal-opus", usage));
+        assert_eq!(store.get(b).unwrap().unwrap().unpriced_count, before.unpriced_count + 1);
+        let live = store.get(b).unwrap().unwrap().consumed();
+        store.settle_unpriced(b, &[(pending[0].id, 0.0008)]).unwrap();
+        let after = store.get(b).unwrap().unwrap();
+        assert!(store.pending_unpriced(b).unwrap().is_empty());
+        assert_eq!(after.unpriced_count, before.unpriced_count);
+        assert!((after.consumed_usd - before.consumed_usd - 0.0008).abs() < 1e-12);
+        assert!((after.consumed() - live).abs() < 1e-12, "已同步的 Key：补齐的是官方已含的用量，实时值不重复累加");
+        store.settle_unpriced(b, &[(pending[0].id, 0.0008)]).unwrap();
+        assert!((store.get(b).unwrap().unwrap().consumed_usd - after.consumed_usd).abs() < 1e-12, "同一条不会补两次");
 
         store.set_enabled_model_ids(&["qwen-plus".into()]).unwrap();
         assert_eq!(store.enabled_model_ids().unwrap(), Some(vec!["qwen-plus".to_string()]));

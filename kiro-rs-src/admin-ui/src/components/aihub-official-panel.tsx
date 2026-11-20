@@ -83,7 +83,7 @@ export function AihubOfficialPanel() {
         {data?.creditsBalance !== null && data?.creditsBalance !== undefined && (
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
             <span>账户余额 <strong className="text-sm text-foreground">{usd(data.creditsBalance)}</strong></span>
-            <span>账户拉取消耗 <strong className="text-sm text-foreground">{usd(data.totalCreditsUsed)}</strong></span>
+            <span title="账户下全部 Key 的历史总扣费，含未加到本反代的 Key 和加入前的用量">账户历史总消耗 <strong className="text-sm text-foreground">{usd(data.totalCreditsUsed)}</strong></span>
             <span>对上 {data.matchedKeys} 个 Key</span>
           </div>
         )}
@@ -114,7 +114,7 @@ export function AihubOfficialPanel() {
       )}
       {data && data.unmatched.length > 0 && (
         <p className="mt-2 text-xs text-muted-foreground">
-          控制台里还有 {data.unmatched.length} 个 Key 没加到这里：
+          控制台里还有 {data.unmatched.length} 个 Key 没加到这里（历史总额）：
           {data.unmatched.map((k) => `${k.name ?? k.keyPrefix}（${usd(k.totalCredits)}）`).join('、')}
         </p>
       )}

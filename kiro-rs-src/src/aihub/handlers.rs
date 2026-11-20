@@ -308,7 +308,9 @@ async fn request_model_test(
     let usage = protocol.usage(&value);
     let recorded_usage = usage.unwrap_or_default();
     let key_id = key.id;
-    let record = RequestRecord { success: true, usage: recorded_usage, cost: provider.usage_cost(model, &recorded_usage) };
+    let record = RequestRecord {
+        success: true, usage: recorded_usage, cost: provider.usage_cost(model, &recorded_usage), model: Some(model.to_string()),
+    };
     // 返回测试结果前落库，页面随后刷新 Key 统计时可以直接拿到这笔用量。
     let ledger = provider.clone();
     match tokio::task::spawn_blocking(move || ledger.store().record(key_id, &record)).await {

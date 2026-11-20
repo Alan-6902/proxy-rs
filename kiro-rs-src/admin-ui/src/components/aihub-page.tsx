@@ -29,8 +29,9 @@ import { cn, extractErrorMessage } from '@/lib/utils'
 const MIN_KEY_CHARS = 8
 const THOUSAND = 1_000
 const MILLION = 1_000_000
+/** 与 AIHub 控制台一致保留 6 位小数，便于两边对数 */
 const USD_SUMMARY_FORMAT = new Intl.NumberFormat('en-US', {
-  style: 'currency', currency: 'USD', maximumFractionDigits: 8,
+  style: 'currency', currency: 'USD', maximumFractionDigits: 6,
 })
 
 export const formatUsd = (n: number) => USD_SUMMARY_FORMAT.format(n)
@@ -39,6 +40,10 @@ export const formatTokens = (n: number) =>
   n >= MILLION ? `${(n / MILLION).toFixed(2)}M` : n >= THOUSAND ? `${(n / THOUSAND).toFixed(1)}K` : String(n)
 
 const agoFromMs = (ms: number | null) => formatLastUsed(ms ? new Date(ms).toISOString() : null)
+
+/** 控制台按北京时间切日期，官方金额从加入当天算起 */
+const SINCE_DATE_FORMAT = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric' })
+const sinceDate = (ms: number) => SINCE_DATE_FORMAT.format(new Date(ms))
 
 const totalTokens = (u: AihubUsage) => u.input + u.output + u.cacheRead + u.cacheWrite
 
@@ -150,8 +155,9 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
           <strong className="text-base font-semibold tracking-tight tabular-nums text-foreground">
             {k.officialCredits === null ? '—' : formatUsd(k.officialCredits)}
           </strong>
-          <span className="truncate text-[11px] text-muted-foreground">
-            {k.officialSyncedMs === null ? '连接控制台后自动拉取' : `${agoFromMs(k.officialSyncedMs)}拉取`}
+          <span className="truncate text-[11px] text-muted-foreground"
+            title="AIHub 控制台记录的这个 Key 的扣费，从加入本反代当天（北京时间）算起，不含加入前的历史用量">
+            {k.officialSyncedMs === null ? '连接控制台后自动拉取' : `自 ${sinceDate(k.createdMs)} 起 · ${agoFromMs(k.officialSyncedMs)}拉取`}
           </span>
         </div>
         <div className="flex min-h-[4.5rem] flex-col justify-between rounded-lg border border-border/70 bg-muted/35 px-3 py-2">
@@ -169,8 +175,8 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
       </div>
       {k.unpricedCount > 0 && (
         <div className="flex items-center justify-between rounded-md bg-amber-500/10 px-2.5 py-1 text-xs text-amber-800 dark:text-amber-200"
-          title="目录里查不到这些模型的单价，本地只记了 token">
-          <span>未计价请求</span>
+          title="内部模型没有公开单价，先只记 token；连接控制台后每 10 分钟按 AIHub 逐次扣费补齐">
+          <span>待按官方扣费补齐</span>
           <strong className="tabular-nums">{k.unpricedCount} 次</strong>
         </div>
       )}
@@ -295,7 +301,7 @@ export function AihubPage({ onLogout }: { onLogout: () => void }) {
             <div className="credential-toolbar__stats" aria-label="Key 统计">
               <span className="credential-toolbar__stat"><span>总数</span><strong>{keys.length}</strong></span>
               <span className="credential-toolbar__stat"><span>可用</span><strong className="text-emerald-600 dark:text-emerald-400">{available}</strong></span>
-              <span className="credential-toolbar__stat" title="已匹配到 AIHub 控制台的本地 Key，含停用 Key 的历史消耗">
+              <span className="credential-toolbar__stat" title="已匹配到 AIHub 控制台的本地 Key 从加入当天起的官方扣费，含已停用的 Key">
                 <span>AIHub 拉取消耗</span><strong>{syncedKeys.length ? formatUsd(pulled) : '未同步'}</strong>
                 {syncedKeys.length > 0 && <span>{syncedKeys.length}/{keys.length} 个 Key</span>}
               </span>

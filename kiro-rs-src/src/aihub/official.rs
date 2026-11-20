@@ -2,9 +2,9 @@
 //!
 //! 这个接口只认网页登录态（飞书授权后种下的 Cookie），API Key 查不了；
 //! Cookie 由用户从浏览器复制粘贴，只存钥匙串。返回按 Key 汇总的官方计费金额（1 积分 = 1 USD）。
-//! 控制台按北京时间切分日期；逐次调用明细带每次请求的官方扣费，用来补齐没有公开单价的模型。
+//! 控制台的日期区间和调用时间都按 UTC；逐次调用明细带每次请求的官方扣费，用来补齐没有公开单价的模型。
 
-use chrono::{FixedOffset, NaiveDateTime, TimeZone};
+use chrono::{NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -18,8 +18,6 @@ const ME_URL: &str = "https://aihub.yeahmobi.com/api/auth/me";
 pub const ALL_TIME_START_DATE: &str = "2024-01-01";
 /// 调用明细每页条数（控制台接受的上限）
 pub const CALL_PAGE_SIZE: u32 = 100;
-/// 控制台的日期和调用时间都是北京时间
-const CONSOLE_UTC_OFFSET_SECS: i32 = 8 * 3600;
 const CONSOLE_DATE_FORMAT: &str = "%Y-%m-%d";
 const CALL_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const CALL_SUCCESS: &str = "SUCCESS";
@@ -99,18 +97,13 @@ fn request(client: &reqwest::Client, url: &str, cookie: &str) -> reqwest::Reques
     with_auth(client.get(url), cookie)
 }
 
-fn console_offset() -> FixedOffset {
-    FixedOffset::east_opt(CONSOLE_UTC_OFFSET_SECS).expect("北京时间偏移合法")
-}
-
-/// 毫秒时间戳对应的控制台日期（北京时间）
+/// 毫秒时间戳对应的控制台日期。控制台按 UTC 切日（北京时间 8 点换日）
 pub fn console_date(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default()
-        .with_timezone(&console_offset()).format(CONSOLE_DATE_FORMAT).to_string()
+    chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default().format(CONSOLE_DATE_FORMAT).to_string()
 }
 
 pub fn console_today() -> String {
-    console_date(chrono::Utc::now().timestamp_millis())
+    console_date(Utc::now().timestamp_millis())
 }
 
 async fn get_json(request: reqwest::RequestBuilder) -> Result<Value, OfficialError> {
@@ -152,7 +145,7 @@ pub async fn fetch_usage(client: &reqwest::Client, cookie: &str) -> Result<Offic
     fetch_usage_between(client, cookie, ALL_TIME_START_DATE, &console_today()).await
 }
 
-/// 拉取指定日期区间（北京时间，含首尾）的用量
+/// 拉取指定日期区间（UTC 日期，含首尾）的用量
 pub async fn fetch_usage_between(client: &reqwest::Client, cookie: &str, start: &str, end: &str) -> Result<OfficialUsage, OfficialError> {
     let url = format!("{USAGE_URL}?startDate={start}&endDate={end}");
     parse_usage(&get_json(request(client, &url, cookie)).await?)
@@ -180,8 +173,9 @@ pub struct CallPage {
 }
 
 fn call_time(row: &Value) -> Option<i64> {
+    // reTime 是不带时区的 UTC 时间
     let at = NaiveDateTime::parse_from_str(row["reTime"].as_str()?, CALL_TIME_FORMAT).ok()?;
-    Some(console_offset().from_local_datetime(&at).single()?.timestamp_millis())
+    Some(Utc.from_utc_datetime(&at).timestamp_millis())
 }
 
 pub fn parse_calls(body: &Value) -> Result<CallPage, OfficialError> {
@@ -328,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_calls_in_beijing_time_and_skips_failures() {
+    fn parses_calls_as_utc_and_skips_failures() {
         let body = json!({"success": true, "data": {"total": 3, "items": [
             call("m-haiku", "2026-11-20 15:10:15", 1899, 1, 0.000024),
             {"reTime": "2026-11-20 10:30:00", "model": "m-haiku", "status": "ERROR", "costUsd": 0.0},
@@ -336,13 +330,15 @@ mod tests {
         ]}});
         let page = parse_calls(&body).unwrap();
         assert_eq!((page.rows, page.calls.len()), (3, 2), "失败调用不参与对账，但计入分页条数");
-        let expected = chrono::DateTime::parse_from_rfc3339("2026-11-20T10:28:23+08:00").unwrap().timestamp_millis();
+        // 控制台的 10:28:23 是北京时间 18:28:23
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-11-20T18:28:23+08:00").unwrap().timestamp_millis();
         assert_eq!(page.calls[1].at_ms, expected);
         assert_eq!(page.oldest_ms, Some(expected));
         assert_eq!(console_date(expected), "2026-11-20");
-        // 北京时间 0 点前后跨日
-        let late = chrono::DateTime::parse_from_rfc3339("2026-11-20T23:59:00+08:00").unwrap().timestamp_millis();
-        assert_eq!(console_date(late + 60_000), "2026-11-21");
+        // 按 UTC 换日：北京时间 7:59 还算前一天，8:00 才是新的一天
+        let before = chrono::DateTime::parse_from_rfc3339("2026-11-21T07:59:00+08:00").unwrap().timestamp_millis();
+        assert_eq!(console_date(before), "2026-11-20");
+        assert_eq!(console_date(before + 60_000), "2026-11-21");
         assert!(parse_calls(&json!({"success": true, "data": {}})).is_err());
     }
 
@@ -354,14 +350,15 @@ mod tests {
             call("m-opus", "2026-11-20 10:28:23", 1899, 1, 0.000777),
         ]}})).unwrap().calls;
         let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap().timestamp_millis();
+        // 本地记账时间是真实时刻；控制台的 10:28:23 (UTC) 即北京时间 18:28:23
         let usage = |input, output| Usage { input, output, ..Default::default() };
         let pending = vec![
-            PendingRequest { id: 1, model: "m-opus".into(), usage: usage(1899, 1), at_ms: at("2026-11-20T10:28:26+08:00") },
-            PendingRequest { id: 2, model: "m-haiku".into(), usage: usage(1898, 1), at_ms: at("2026-11-20T10:28:34+08:00") },
+            PendingRequest { id: 1, model: "m-opus".into(), usage: usage(1899, 1), at_ms: at("2026-11-20T18:28:26+08:00") },
+            PendingRequest { id: 2, model: "m-haiku".into(), usage: usage(1898, 1), at_ms: at("2026-11-20T18:28:34+08:00") },
             // 时间差超过窗口：不对应
-            PendingRequest { id: 3, model: "m-haiku".into(), usage: usage(1899, 1), at_ms: at("2026-11-20T16:00:00+08:00") },
+            PendingRequest { id: 3, model: "m-haiku".into(), usage: usage(1899, 1), at_ms: at("2026-11-21T00:00:00+08:00") },
             // 模型不同：不对应
-            PendingRequest { id: 4, model: "m-sonnet".into(), usage: usage(1899, 1), at_ms: at("2026-11-20T15:10:16+08:00") },
+            PendingRequest { id: 4, model: "m-sonnet".into(), usage: usage(1899, 1), at_ms: at("2026-11-20T23:10:16+08:00") },
         ];
         let mut used = vec![false; calls.len()];
         assert_eq!(match_pending(&pending, &calls, &mut used), vec![(1, 0.000777), (2, 0.000023)]);

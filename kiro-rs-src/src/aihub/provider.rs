@@ -376,7 +376,7 @@ impl AihubProvider {
 
     /// 用给定 Cookie 拉一次官方用量并写进各 Key；Cookie 无效时不改已有数据。
     /// `candidate` 为真表示在验证一个新粘贴的 Cookie：失败不影响已保存连接的状态，成功则重新取邮箱。
-    /// 每个 Key 的官方金额从它加入本反代那天（北京时间）算起，不含加入前的历史用量
+    /// 每个 Key 的官方金额从它加入本反代那天（控制台按 UTC 切日）算起，不含加入前的历史用量
     async fn sync_with(&self, cookie: &str, candidate: bool) -> Result<(), OfficialError> {
         let _running = self.official_sync.lock().await;
         let result = official::fetch_usage(&self.catalog_client, cookie).await;

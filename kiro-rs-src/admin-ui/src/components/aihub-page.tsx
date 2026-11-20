@@ -41,8 +41,8 @@ export const formatTokens = (n: number) =>
 
 const agoFromMs = (ms: number | null) => formatLastUsed(ms ? new Date(ms).toISOString() : null)
 
-/** 控制台按北京时间切日期，官方金额从加入当天算起 */
-const SINCE_DATE_FORMAT = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric' })
+/** 控制台按 UTC 切日期（北京时间 8 点换日），官方金额从加入当天算起 */
+const SINCE_DATE_FORMAT = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', month: 'numeric', day: 'numeric' })
 const sinceDate = (ms: number) => SINCE_DATE_FORMAT.format(new Date(ms))
 
 const totalTokens = (u: AihubUsage) => u.input + u.output + u.cacheRead + u.cacheWrite
@@ -156,7 +156,7 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
             {k.officialCredits === null ? '—' : formatUsd(k.officialCredits)}
           </strong>
           <span className="truncate text-[11px] text-muted-foreground"
-            title="AIHub 控制台记录的这个 Key 的扣费，从加入本反代当天（北京时间）算起，不含加入前的历史用量">
+            title="AIHub 控制台记录的这个 Key 的扣费，从加入本反代当天算起（控制台按 UTC 切日，即北京时间 8 点换日），不含更早的历史用量">
             {k.officialSyncedMs === null ? '连接控制台后自动拉取' : `自 ${sinceDate(k.createdMs)} 起 · ${agoFromMs(k.officialSyncedMs)}拉取`}
           </span>
         </div>

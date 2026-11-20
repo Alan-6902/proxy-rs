@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { Plus, RefreshCw, Search } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Plus, RefreshCw, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -69,7 +69,12 @@ const sameDraft = (a: Draft, b: Draft) =>
 const validPrice = (value: string) => !value.trim() || (Number.isFinite(Number(value)) && Number(value) >= 0)
 const validWindow = (value: string) => !value.trim() || (Number.isSafeInteger(Number(value)) && Number(value) > 0)
 
-const price = (n?: number) => (n === undefined ? '—' : `$${n}`)
+const price = (n?: number) => {
+  if (n === undefined) return '—'
+  if (n === 0) return '$0'
+  const decimals = n < 0.01 ? 6 : 4
+  return `$${Number(n.toFixed(decimals))}`
+}
 
 /** 「输入 $x · 输出 $y / 百万 token」，有阶梯或折扣时附注 */
 function PriceText({ m }: { m: AihubCatalogModel }) {
@@ -168,7 +173,6 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
   const [expanded, setExpanded] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [channel, setChannel] = useState(ALL_CHANNELS)
-  const [onlySelected, setOnlySelected] = useState(false)
   const [adding, setAdding] = useState(false)
   const [modelName, setModelName] = useState('')
   const [protocol, setProtocol] = useState(DEFAULT_AIHUB_TEST_PROTOCOL)
@@ -221,7 +225,6 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
         setModelName('')
         setSearch(action.modelName)
         setChannel(ALL_CHANNELS)
-        setOnlySelected(false)
         setExpanded(action.modelName)
       }
       if (action.kind === 'remove') {
@@ -255,11 +258,10 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
     const words = search.trim().toLowerCase().split(/\s+/).filter(Boolean)
     return models.filter((m) => {
       if (channel !== ALL_CHANNELS && m.channel !== channel) return false
-      if (onlySelected && !selected.has(m.modelName)) return false
       const haystack = `${m.modelName} ${m.alias} ${drafts.get(m.modelName)?.alias ?? ''}`.toLowerCase()
       return words.every((w) => haystack.includes(w))
     })
-  }, [models, search, channel, onlySelected, selected, drafts])
+  }, [models, search, channel, drafts])
 
   const selectionChanged = models.some((m) => m.enabled !== selected.has(m.modelName))
   const overridesChanged = models.some((m) => !sameDraft(drafts.get(m.modelName) ?? toDraft(m.override), toDraft(m.override)))
@@ -284,7 +286,7 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
 
   return (
     <Dialog open={open} onOpenChange={(value) => { if (!save.isPending && !custom.isPending) onOpenChange(value) }}>
-      <DialogContent className="flex max-h-[90dvh] flex-col gap-3 overflow-y-auto p-4 sm:max-w-3xl sm:p-6">
+      <DialogContent className="flex max-h-[90dvh] flex-col gap-3 overflow-y-auto p-4 sm:max-w-6xl sm:p-6">
         <DialogHeader>
           <DialogTitle>AIHub 模型目录</DialogTitle>
           <DialogDescription>
@@ -331,22 +333,15 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
             <option value={ALL_CHANNELS}>全部渠道</option>
             {channels.map((c) => <option key={c} value={c}>{channelLabel(c)}</option>)}
           </select>
-          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Checkbox checked={onlySelected} onCheckedChange={(v) => setOnlySelected(v === true)} aria-label="只看已勾选" />只看已勾选
-          </label>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" onClick={() => setMany(visible.map((m) => m.modelName), true)} disabled={busy || !data}>勾选当前列表</Button>
-          <Button size="sm" variant="outline" onClick={() => setMany(visible.map((m) => m.modelName), false)} disabled={busy || !data}>取消当前列表</Button>
           <span className="text-xs text-muted-foreground" role="status">
             显示 {visible.length} · 已选 {models.filter((m) => selected.has(m.modelName)).length} / {models.length}
           </span>
           <div className="ml-auto flex flex-wrap gap-2">
-            <Button size="sm" variant="ghost" className="h-11" onClick={() => refresh.mutate()} disabled={busy}
+            <Button size="sm" variant="ghost" className="h-9" onClick={() => refresh.mutate()} disabled={busy}
               title={data?.fetchedMs ? `上次更新 ${new Date(data.fetchedMs).toLocaleString()}` : '还没有拉取过目录'}>
               <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${refresh.isPending ? 'motion-safe:animate-spin' : ''}`} />更新目录
             </Button>
-            <Button size="sm" variant="outline" className="h-11" aria-expanded={adding} disabled={busy || adding}
+            <Button size="sm" variant="outline" className="h-9" aria-expanded={adding} disabled={busy || adding}
               onClick={() => { custom.reset(); setAdding(true) }}>
               <Plus className="mr-1.5 h-3.5 w-3.5" />添加自定义
             </Button>
@@ -359,66 +354,97 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
         ) : error ? (
           <p className="text-sm text-destructive" role="alert">加载失败：{extractErrorMessage(error)}</p>
         ) : (
-          <div className="min-h-20 max-h-[52vh] min-w-0 space-y-1.5 overflow-y-auto pr-1">
-            {visible.length === 0 && <p className="py-4 text-sm text-muted-foreground">{models.length ? '没有符合条件的模型。' : '目录为空，可更新公开目录或添加自定义模型。'}</p>}
-            {visible.map((m) => {
-              const draft = drafts.get(m.modelName) ?? toDraft(m.override)
-              const changeDraft = (patch: Partial<Draft>) => setDrafts((previous) => new Map(previous).set(m.modelName, { ...draft, ...patch }))
-              const isOpen = expanded === m.modelName
-              const alias = draft.alias.trim()
-              const id = `aihub-model-${m.modelName}`
+          <div className="grid min-h-20 gap-3 lg:grid-cols-2">
+            {([false, true] as const).map((isSelected) => {
+              const grouped = visible.filter((m) => selected.has(m.modelName) === isSelected)
               return (
-                <div key={m.modelName} className="rounded-lg border px-3 py-2">
-                  <div className="grid min-h-9 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 sm:flex">
-                    <Checkbox checked={selected.has(m.modelName)} disabled={busy} aria-label={`选择 ${m.modelName}`}
-                      onCheckedChange={(checked) => setMany([m.modelName], checked === true)} />
-                    <span className="min-w-0 flex-1">
-                      <span className="block break-all font-mono text-sm font-medium">
-                        {alias ? <>{alias} <span className="font-normal text-muted-foreground">← {m.modelName}</span></> : m.modelName}
-                      </span>
-                      <span className="block break-all text-xs text-muted-foreground">
-                        {channelLabel(m.channel)}{m.alias && ` · ${m.alias}`}
-                        {m.custom && <> · {m.test?.info ? '测试通过' : m.test?.error ? '测试未通过' : '待测试'}</>}
-                        {m.isThinking && <span className="ml-1.5 rounded bg-muted px-1 py-0.5">思考</span>}
-                        {draft.contextWindow && validWindow(draft.contextWindow) && <span className="ml-1.5 rounded bg-primary/10 px-1 py-0.5 text-primary">上下文 {Number(draft.contextWindow).toLocaleString()}</span>}
-                      </span>
-                    </span>
-                    <span className="col-start-2 row-start-2 min-w-0 sm:max-w-[40%] sm:text-right"><PriceText m={m} /></span>
-                    <Button size="sm" variant="ghost" className="col-start-3 row-start-1 h-11 shrink-0" aria-expanded={isOpen} aria-controls={`${id}-settings`}
-                      onClick={() => setExpanded(isOpen ? null : m.modelName)} disabled={busy}>
-                      {isOpen ? '收起' : '设置'}
+                <section key={isSelected ? 'selected' : 'available'} className="flex min-w-0 flex-col rounded-xl border bg-muted/20 p-2.5" aria-labelledby={`aihub-group-${isSelected}`}>
+                  <div className="mb-2 flex items-center justify-between gap-2 px-1">
+                    <div className="flex items-center gap-2">
+                      <h3 id={`aihub-group-${isSelected}`} className="text-sm font-semibold">
+                        {isSelected ? '已勾选（对外提供）' : '未勾选（可选模型）'}
+                      </h3>
+                      <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">{grouped.length}</span>
+                    </div>
+                    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                      disabled={busy || !data || grouped.length === 0}
+                      onClick={() => setMany(grouped.map((m) => m.modelName), !isSelected)}>
+                      {isSelected ? <><ArrowLeft className="mr-1 h-3.5 w-3.5" />全部移出</> : <>全部移入<ArrowRight className="ml-1 h-3.5 w-3.5" /></>}
                     </Button>
                   </div>
-                  {isOpen && (
-                    <div id={`${id}-settings`} className="mt-2 grid gap-3 sm:grid-cols-2">
-                      <div className="space-y-1">
-                        <label htmlFor={`${id}-alias`} className="text-xs text-muted-foreground">对外模型名</label>
-                        <Input id={`${id}-alias`} className="h-9 font-mono" placeholder={m.modelName} value={draft.alias} maxLength={MAX_ALIAS_CHARS}
-                          disabled={busy} onChange={(e) => changeDraft({ alias: e.target.value })} />
-                      </div>
-                      <div className="space-y-1">
-                        <label htmlFor={`${id}-window`} className="text-xs text-muted-foreground">上下文窗口（tokens，可空）</label>
-                        <Input id={`${id}-window`} className="h-9 tabular-nums" inputMode="numeric" placeholder={String(m.test?.info?.contextWindow ?? '如 200000')}
-                          value={draft.contextWindow} aria-invalid={!validWindow(draft.contextWindow)}
-                          disabled={busy} onChange={(e) => changeDraft({ contextWindow: e.target.value.replace(/\D/g, '') })} />
-                      </div>
-                      {m.custom && m.channel === CUSTOM_CHANNEL && <>
-                        {([['inputPrice', '输入单价'], ['outputPrice', '输出单价']] as const).map(([field, label]) => (
-                          <div key={field} className="space-y-1">
-                            <label htmlFor={`${id}-${field}`} className="text-xs text-muted-foreground">{label}（USD / 百万 Token）</label>
-                            <Input id={`${id}-${field}`} className="h-9 tabular-nums" inputMode="decimal" placeholder="未配置"
-                              value={draft[field]} aria-invalid={!validPrice(draft[field])}
-                              disabled={busy} onChange={(e) => changeDraft({ [field]: e.target.value })} />
+                  <div className="max-h-[48vh] min-h-[12rem] flex-1 space-y-1.5 overflow-y-auto pr-1">
+                    {grouped.length === 0 && (
+                      <p className="px-2 py-8 text-center text-xs text-muted-foreground">
+                        {isSelected ? '还没有勾选模型，点击左侧复选框加入。' : '当前筛选没有未勾选模型。'}
+                      </p>
+                    )}
+                    {grouped.map((m) => {
+                      const draft = drafts.get(m.modelName) ?? toDraft(m.override)
+                      const changeDraft = (patch: Partial<Draft>) => setDrafts((previous) => new Map(previous).set(m.modelName, { ...draft, ...patch }))
+                      const isOpen = expanded === m.modelName
+                      const alias = draft.alias.trim()
+                      const id = `aihub-model-${m.modelName}`
+                      return (
+                        <div key={m.modelName} className="rounded-lg border bg-background px-3 py-2 transition-colors hover:border-foreground/20">
+                          <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2.5 gap-y-1">
+                            <Checkbox checked={isSelected} disabled={busy} aria-label={`${isSelected ? '取消选择' : '选择'} ${m.modelName}`}
+                              className="mt-0.5"
+                              onCheckedChange={(checked) => setMany([m.modelName], checked === true)} />
+                            <span className="min-w-0">
+                              <span className="block break-all font-mono text-sm font-medium leading-snug">
+                                {alias ? <>{alias} <span className="font-normal text-muted-foreground">← {m.modelName}</span></> : m.modelName}
+                              </span>
+                              <span className="mt-0.5 block break-all text-xs text-muted-foreground">
+                                {channelLabel(m.channel)}{m.alias && ` · ${m.alias}`}
+                                {m.custom && <> · <span className={m.test?.info ? 'text-emerald-600 dark:text-emerald-400' : m.test?.error ? 'text-destructive' : ''}>{m.test?.info ? '测试通过' : m.test?.error ? '测试未通过' : '待测试'}</span></>}
+                                {m.isThinking && <span className="ml-1.5 rounded bg-muted px-1 py-0.5 text-[10px]">思考</span>}
+                                {draft.contextWindow && validWindow(draft.contextWindow) && (
+                                  <span className="ml-1.5 rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">
+                                    上下文 {Number(draft.contextWindow).toLocaleString()}
+                                  </span>
+                                )}
+                              </span>
+                              <div className="mt-1"><PriceText m={m} /></div>
+                            </span>
+                            <Button size="sm" variant="ghost" className="h-8 shrink-0 px-2 text-xs" aria-expanded={isOpen} aria-controls={`${id}-settings`}
+                              onClick={() => setExpanded(isOpen ? null : m.modelName)} disabled={busy}>
+                              {isOpen ? '收起' : '设置'}
+                            </Button>
                           </div>
-                        ))}
-                        <p className="text-xs text-muted-foreground sm:col-span-2">填齐输入和输出单价后可本地估算后续请求的费用。</p>
-                      </>}
-                      {m.custom && <CustomModelTest model={m} busy={busy}
-                        pending={custom.isPending && custom.variables?.kind === 'test' && custom.variables.modelName === m.modelName}
-                        onAction={(action) => custom.mutate(action)} />}
-                    </div>
-                  )}
-                </div>
+                          {isOpen && (
+                            <div id={`${id}-settings`} className="mt-2 grid gap-3">
+                              <div className="space-y-1">
+                                <label htmlFor={`${id}-alias`} className="text-xs text-muted-foreground">对外模型名</label>
+                                <Input id={`${id}-alias`} className="h-9 font-mono" placeholder={m.modelName} value={draft.alias} maxLength={MAX_ALIAS_CHARS}
+                                  disabled={busy} onChange={(e) => changeDraft({ alias: e.target.value })} />
+                              </div>
+                              <div className="space-y-1">
+                                <label htmlFor={`${id}-window`} className="text-xs text-muted-foreground">上下文窗口（tokens，可空）</label>
+                                <Input id={`${id}-window`} className="h-9 tabular-nums" inputMode="numeric" placeholder={String(m.test?.info?.contextWindow ?? '如 200000')}
+                                  value={draft.contextWindow} aria-invalid={!validWindow(draft.contextWindow)}
+                                  disabled={busy} onChange={(e) => changeDraft({ contextWindow: e.target.value.replace(/\D/g, '') })} />
+                              </div>
+                              {m.custom && m.channel === CUSTOM_CHANNEL && <>
+                                {([['inputPrice', '输入单价'], ['outputPrice', '输出单价']] as const).map(([field, label]) => (
+                                  <div key={field} className="space-y-1">
+                                    <label htmlFor={`${id}-${field}`} className="text-xs text-muted-foreground">{label}（USD / 百万 Token）</label>
+                                    <Input id={`${id}-${field}`} className="h-9 tabular-nums" inputMode="decimal" placeholder="未配置"
+                                      value={draft[field]} aria-invalid={!validPrice(draft[field])}
+                                      disabled={busy} onChange={(e) => changeDraft({ [field]: e.target.value })} />
+                                  </div>
+                                ))}
+                                <p className="text-xs text-muted-foreground">填齐输入和输出单价后可本地估算后续请求的费用。</p>
+                              </>}
+                              {m.custom && <CustomModelTest model={m} busy={busy}
+                                pending={custom.isPending && custom.variables?.kind === 'test' && custom.variables.modelName === m.modelName}
+                                onAction={(action) => custom.mutate(action)} />}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </section>
               )
             })}
           </div>

@@ -69,11 +69,12 @@ function SpendLimitRow({ k }: { k: AihubKey }) {
   }
 
   return (
-    <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-      <span className="shrink-0 font-semibold" title="采用上次 AIHub 拉取金额加同步后的本地增量，或采用未同步 Key 的本地自统计金额">消耗限额</span>
-      <span className="tabular-nums">{formatUsd(k.limitUsed)} / $</span>
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-1.5 text-xs text-muted-foreground">
+      <span className="shrink-0 font-medium text-foreground/80" title="采用上次 AIHub 拉取金额加同步后的本地增量，或采用未同步 Key 的本地自统计金额">消耗限额</span>
+      <span className="tabular-nums font-medium text-foreground">{formatUsd(k.limitUsed)}</span>
+      <span>/ $</span>
       <Input value={draft} inputMode="decimal" placeholder="不限" aria-label="消耗上限（美元）" disabled={setLimit.isPending}
-        className="h-7 w-24 px-2 text-xs tabular-nums"
+        className="h-7 w-20 px-2 text-xs tabular-nums"
         onChange={(e) => setDraft(e.target.value)} onBlur={commit}
         onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
       <Button size="sm" variant="ghost" className="ml-auto h-7 px-2 text-xs" disabled={reset.isPending}
@@ -137,23 +138,42 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
           })} />
       </div>
 
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 rounded-lg bg-muted/40 px-3 py-2 text-xs tabular-nums text-muted-foreground">
-        <span>AIHub 拉取消耗</span>
-        <div className="text-right">
-          <strong className="text-sm font-semibold text-foreground">{k.officialCredits === null ? '未同步' : formatUsd(k.officialCredits)}</strong>
-          {k.officialSyncedMs !== null && <div>{agoFromMs(k.officialSyncedMs)}拉取</div>}
+      <div className="grid grid-cols-2 gap-2">
+        <div className="flex min-h-[4.5rem] flex-col justify-between rounded-lg border border-border/70 bg-muted/35 px-3 py-2">
+          <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
+            <span>AIHub 拉取消耗</span>
+            <span className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium',
+              k.officialCredits === null ? 'bg-muted text-muted-foreground' : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300')}>
+              {k.officialCredits === null ? '未同步' : '官方'}
+            </span>
+          </div>
+          <strong className="text-base font-semibold tracking-tight tabular-nums text-foreground">
+            {k.officialCredits === null ? '—' : formatUsd(k.officialCredits)}
+          </strong>
+          <span className="truncate text-[11px] text-muted-foreground">
+            {k.officialSyncedMs === null ? '连接控制台后自动拉取' : `${agoFromMs(k.officialSyncedMs)}拉取`}
+          </span>
         </div>
-        <span>本地自统计消耗</span>
-        <strong className="text-right text-sm font-semibold text-foreground">{formatUsd(k.estimatedUsd)}</strong>
-        <span>输入 / 输出</span>
-        <span className="text-right">{formatTokens(k.usage.input)} / {formatTokens(k.usage.output)}</span>
-        <span>缓存读 / 写</span>
-        <span className="text-right">{formatTokens(k.usage.cacheRead)} / {formatTokens(k.usage.cacheWrite)}</span>
-        {k.unpricedCount > 0 && <>
-          <span className="text-amber-700 dark:text-amber-300">未计价请求</span>
-          <span className="text-right text-amber-700 dark:text-amber-300" title="目录里查不到这些模型的单价，只记了 token">{k.unpricedCount}</span>
-        </>}
+        <div className="flex min-h-[4.5rem] flex-col justify-between rounded-lg border border-border/70 bg-muted/35 px-3 py-2">
+          <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
+            <span>本地自统计消耗</span>
+            <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">自统计</span>
+          </div>
+          <strong className="text-base font-semibold tracking-tight tabular-nums text-foreground">
+            {formatUsd(k.estimatedUsd)}
+          </strong>
+          <span className="truncate text-[11px] tabular-nums text-muted-foreground" title={`输入 ${k.usage.input.toLocaleString()} / 输出 ${k.usage.output.toLocaleString()} · 缓存读 ${k.usage.cacheRead.toLocaleString()} / 写 ${k.usage.cacheWrite.toLocaleString()}`}>
+            {formatTokens(k.usage.input)}/{formatTokens(k.usage.output)} · 缓存 {formatTokens(k.usage.cacheRead)}/{formatTokens(k.usage.cacheWrite)}
+          </span>
+        </div>
       </div>
+      {k.unpricedCount > 0 && (
+        <div className="flex items-center justify-between rounded-md bg-amber-500/10 px-2.5 py-1 text-xs text-amber-800 dark:text-amber-200"
+          title="目录里查不到这些模型的单价，本地只记了 token">
+          <span>未计价请求</span>
+          <strong className="tabular-nums">{k.unpricedCount} 次</strong>
+        </div>
+      )}
 
       <SpendLimitRow key={k.spendLimit ?? 'none'} k={k} />
 
@@ -322,7 +342,7 @@ export function AihubPage({ onLogout }: { onLogout: () => void }) {
         ) : keys.length === 0 ? (
           <div className="control-deck border-dashed py-14 text-center text-sm text-muted-foreground">还没有 Key，在上方粘贴添加</div>
         ) : (
-          <div className="credential-grid grid gap-3">
+          <div className="credential-grid grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {keys.map((k, i) => <KeyCard key={k.id} k={k} index={i} count={keys.length} />)}
           </div>
         )}

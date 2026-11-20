@@ -196,9 +196,14 @@ async fn set_limit(State(state): State<AdminState>, Path(id): Path<i64>, Json(p)
 }
 
 async fn reset_limit(State(state): State<AdminState>, Path(id): Path<i64>) -> Response {
-    match state.provider.store().reset_limit(id) {
+    let store = state.provider.store();
+    match store.reset_limit(id) {
         Ok(true) => key_view(&state, id),
-        Ok(false) => not_found(id),
+        Ok(false) => match store.get(id) {
+            Ok(Some(_)) => bad_request("还没有官方消耗，请同步后再清零"),
+            Ok(None) => not_found(id),
+            Err(e) => internal(e),
+        },
         Err(e) => internal(e),
     }
 }

@@ -8,9 +8,9 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::catalog::{self, CatalogModel, ModelMetadata, ModelTest, Usage};
+use super::catalog::{self, CatalogModel, ModelMetadata, ModelTest};
 use super::official::{self, OfficialError, OfficialKeyUsage};
-use super::store::{AihubKey, AihubKeyView, AihubStore, CatalogCache, ModelOverride, ModelOverrides, RequestRecord};
+use super::store::{AihubKey, AihubKeyView, AihubStore, CatalogCache, ModelOverride, ModelOverrides};
 use crate::kiro::account_store::now_ms;
 
 /// 上游地址，按优先级排列：内网优先，外网备用（两者都是明文 HTTP）
@@ -35,8 +35,6 @@ const CATALOG_RETRY_SECS: u64 = 600;
 const OFFICIAL_SYNC_SECS: u64 = 600;
 /// 启动后等多久做第一次同步（先让服务就绪）
 const OFFICIAL_FIRST_SYNC_DELAY_SECS: u64 = 5;
-/// 补齐本地估算时最多翻几页逐次调用明细（每页 100 条）
-const MAX_CALL_PAGES: u32 = 10;
 const KEY_INVALID_COOLDOWN_SECS: i64 = 1800;
 const RATE_LIMIT_COOLDOWN_SECS: i64 = 60;
 const CREDITS_COOLDOWN_SECS: i64 = 3600;
@@ -249,15 +247,6 @@ pub struct AihubProvider {
     official_sync: tokio::sync::Mutex<()>,
 }
 
-fn custom_model_pricing(name: &str, metadata: &ModelMetadata, overrides: Option<&ModelOverride>) -> CatalogModel {
-    if let Some(overrides) = overrides
-        && (overrides.input_price.is_some() || overrides.output_price.is_some())
-    {
-        return CatalogModel::custom(name, overrides.input_price, overrides.output_price);
-    }
-    metadata.pricing.clone().unwrap_or_else(|| CatalogModel::custom(name, None, None))
-}
-
 impl AihubProvider {
     pub fn new(store: Arc<AihubStore>) -> anyhow::Result<Self> {
         Self::with_upstreams(store, default_upstreams())
@@ -413,11 +402,6 @@ impl AihubProvider {
                 Err(e) => tracing::warn!("拉取 {date} 起的 AIHub 官方用量失败: {e}"),
             }
         }
-        for (key, _) in &matched {
-            if let Err(e) = self.settle_pending(key, cookie, &today).await {
-                tracing::warn!("AIHub Key #{} 按官方扣费补齐本地估算失败: {e}", key.id);
-            }
-        }
         self.apply_official_usage(status, &usage, &since_added).map_err(|e| OfficialError::Other(e.to_string()))
     }
 
@@ -428,51 +412,6 @@ impl AihubProvider {
             let id = official::match_prefix(&row.key_prefix, keys.iter().map(|k| (k.id, k.secret.as_str())))?;
             Some((keys.iter().find(|k| k.id == id)?.clone(), row.clone()))
         }).collect())
-    }
-
-    /// 没有公开单价的请求留了底：对上这个 Key 的官方逐次调用后，用官方扣费补齐本地估算。
-    /// 留底之前的未计价请求只在条数与 token 都对得上时整体补齐
-    async fn settle_pending(&self, key: &AihubKey, cookie: &str, today: &str) -> Result<(), OfficialError> {
-        let other = |e: anyhow::Error| OfficialError::Other(e.to_string());
-        let pending = self.store.pending_unpriced(key.id).map_err(other)?;
-        let legacy = (key.unpriced_count - pending.len() as i64).max(0);
-        if pending.is_empty() && legacy == 0 {
-            return Ok(());
-        }
-        let earliest = if legacy > 0 { key.created_ms } else { pending.iter().map(|p| p.at_ms).min().unwrap_or(key.created_ms) };
-        let floor_ms = earliest.max(key.created_ms) - official::MATCH_WINDOW_MS;
-        let start = official::console_date(floor_ms);
-        let mut calls = Vec::new();
-        for page in 1..=MAX_CALL_PAGES {
-            let batch = official::fetch_call_page(&self.catalog_client, cookie, &key.secret, &start, today, page).await?;
-            let last = batch.rows < official::CALL_PAGE_SIZE as usize || batch.oldest_ms.is_some_and(|t| t < floor_ms);
-            calls.extend(batch.calls);
-            if last {
-                break;
-            }
-        }
-        let mut used = vec![false; calls.len()];
-        let settled = official::match_pending(&pending, &calls, &mut used);
-        self.store.settle_unpriced(key.id, &settled).map_err(other)?;
-        if legacy > 0 {
-            let ledger_since = self.store.unpriced_ledger_since().map_err(other)?.unwrap_or(0);
-            let candidates: Vec<&official::OfficialCall> = calls.iter().zip(&used)
-                .filter(|(c, taken)| !**taken && c.at_ms < ledger_since && c.at_ms >= key.created_ms - official::MATCH_WINDOW_MS
-                    && !self.has_public_price(&c.model))
-                .map(|(c, _)| c).collect();
-            if let Some(cost) = official::legacy_cost(legacy, &candidates, &key.usage) {
-                self.store.settle_legacy_unpriced(key.id, legacy, cost).map_err(other)?;
-            }
-        }
-        if !settled.is_empty() {
-            tracing::info!("AIHub Key #{} 按官方扣费补齐 {} 次未计价请求", key.id, settled.len());
-        }
-        Ok(())
-    }
-
-    fn has_public_price(&self, model: &str) -> bool {
-        self.catalog.read().as_ref().is_some_and(|catalog| catalog.models.iter()
-            .any(|m| (m.model_name == model || m.alias == model) && m.input_price.is_some() && m.output_price.is_some()))
     }
 
     /// 把一次官方结果对应到本地 Key 并落库。`since_added` 是各 Key 加入本反代以来的官方金额（按控制台 Key ID），
@@ -516,7 +455,7 @@ impl AihubProvider {
         self.store.set_official_cookie(Some(&cookie)).map_err(|e| OfficialError::Other(e.to_string()))
     }
 
-    /// 清除 Cookie：已同步的官方数据保留，之后按本地增量继续累计
+    /// 清除 Cookie 后保留上次同步到的官方数据
     pub fn clear_official_cookie(&self) -> anyhow::Result<()> {
         self.store.set_official_cookie(None)?;
         let mut status = self.official.lock().clone();
@@ -582,22 +521,6 @@ impl AihubProvider {
         catalog::gateway_model_metadata(&serde_json::from_slice(&data).ok()?, name)
     }
 
-    /// 公开端点有同 ID 报价时优先采用；自定义模型默认使用其上游报价，也允许显式覆盖。
-    pub fn priced_model(&self, upstream_model: &str) -> Option<CatalogModel> {
-        let public = self.catalog.read().as_ref().and_then(|catalog| {
-            catalog.models.iter().find(|m| m.model_name == upstream_model || m.alias == upstream_model).cloned()
-        });
-        if public.is_some() {
-            return public;
-        }
-        if !self.store.has_custom_model(upstream_model).ok()? {
-            return None;
-        }
-        let metadata = self.store.model_metadata(upstream_model).ok().flatten().unwrap_or_default();
-        let overrides = self.store.model_overrides().ok()?;
-        Some(custom_model_pricing(upstream_model, &metadata, overrides.get(upstream_model)))
-    }
-
     /// 客户端请求的模型名换成 AIHub 调用名：命中本地别名就换，否则原样（AIHub 的短名和别名都能直接用）
     pub fn resolve_model(&self, requested: &str) -> String {
         let overrides = self.store.model_overrides().unwrap_or_default();
@@ -620,9 +543,9 @@ impl AihubProvider {
             }
         };
         let public_names: std::collections::HashSet<_> = models.iter().map(|m| m.model_name.clone()).collect();
-        let no_metadata = ModelMetadata::default();
         models.extend(custom.keys().filter(|name| !public_names.contains(*name)).map(|name| {
-            custom_model_pricing(name, metadata.get(name).unwrap_or(&no_metadata), overrides.get(name))
+            metadata.get(name).and_then(|meta| meta.pricing.clone())
+                .unwrap_or_else(|| CatalogModel::custom(name, None, None))
         }));
         let models = models.into_iter().map(|mut model| {
             let test = custom.remove(&model.model_name);
@@ -677,13 +600,7 @@ impl AihubProvider {
             if let Some(w) = o.context_window && w <= 0 {
                 return Err(format!("{name} 的上下文窗口必须大于 0"));
             }
-            if [o.input_price, o.output_price].into_iter().flatten().any(|p| !p.is_finite() || p < 0.0) {
-                return Err(format!("{name} 的单价必须为非负数字"));
-            }
-            if (o.input_price.is_some() || o.output_price.is_some()) && !custom.contains_key(name) {
-                return Err(format!("只有自定义模型可以配置本地计价单价：{name}"));
-            }
-            let o = ModelOverride { alias, ..o.clone() };
+            let o = ModelOverride { alias, context_window: o.context_window };
             if !o.is_empty() {
                 cleaned.insert(name.clone(), o);
             }
@@ -711,7 +628,13 @@ impl AihubProvider {
         let cooldowns = self.cooldowns.lock();
         let usable: Vec<Arc<AihubKey>> = keys.iter().filter(|k| k.schedulable()).cloned().collect();
         if usable.is_empty() {
-            let message = if keys.is_empty() { "还没有添加 AIHub Key" } else { "所有 AIHub Key 都已禁用或达到消耗上限" };
+            let message = if keys.is_empty() {
+                "还没有添加 AIHub Key"
+            } else if keys.iter().any(|k| !k.disabled && !k.secret.is_empty() && k.limit_pending_sync()) {
+                "没有可用的 AIHub Key：设置消耗限额的 Key 需要先同步官方用量"
+            } else {
+                "所有 AIHub Key 都已禁用或达到消耗上限"
+            };
             return Err(Failure::NoKeys { message: message.into(), retry_after_secs: None });
         }
         let ready: Vec<Arc<AihubKey>> = usable.iter()
@@ -761,39 +684,20 @@ impl AihubProvider {
             self.cooldowns.lock().insert(key_id, Cooldown { until_ms, reason: failure.message().to_string() });
         }
         tracing::warn!("AIHub Key #{key_id} 请求失败：{}", failure.message());
-        let message = failure.message().to_string();
-        self.record(key_id, RequestRecord { success: false, ..Default::default() }, Some(message));
+        self.record(key_id, false, Some(failure.message().to_string()));
     }
 
-    /// 计数与费用落库（放到阻塞线程，不占异步调度）
-    pub fn record(self: &Arc<Self>, key_id: i64, record: RequestRecord, error: Option<String>) {
-        if record.success {
+    /// 在阻塞线程写入请求结果与最近使用时间
+    pub fn record(self: &Arc<Self>, key_id: i64, success: bool, error: Option<String>) {
+        if success {
             self.cooldowns.lock().remove(&key_id);
         }
-        let provider = self.clone();
+        let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = provider.store.record(key_id, &record) {
-                tracing::error!("AIHub Key #{key_id} 记账失败: {e}");
-            }
-            if let Some(message) = error
-                && let Err(e) = provider.store.set_error(key_id, Some(&message))
-            {
-                tracing::error!("AIHub Key #{key_id} 记录错误失败: {e}");
+            if let Err(e) = store.record(key_id, success, error.as_deref()) {
+                tracing::error!("AIHub Key #{key_id} 记录请求状态失败: {e}");
             }
         });
-    }
-
-    pub fn usage_cost(&self, upstream_model: &str, usage: &Usage) -> Option<f64> {
-        self.priced_model(upstream_model).and_then(|m| m.cost(usage))
-    }
-
-    /// 成功请求的记账：按目录单价估算费用
-    pub fn settle(self: &Arc<Self>, key_id: i64, upstream_model: &str, usage: Usage, success: bool) {
-        let cost = self.usage_cost(upstream_model, &usage);
-        if cost.is_none() && !usage.is_empty() {
-            tracing::warn!("AIHub 模型 {upstream_model} 没有公开单价，先记 token，同步官方用量时按逐次扣费补齐");
-        }
-        self.record(key_id, RequestRecord { success, usage, cost, model: Some(upstream_model.to_string()) }, None);
     }
 
     pub fn clear_cooldown(&self, key_id: i64) {
@@ -828,35 +732,39 @@ mod tests {
     }
 
     #[test]
-    fn official_usage_overrides_estimate_and_keeps_counting() {
+    fn only_official_sync_changes_key_spending() {
         let dir = std::env::temp_dir().join(format!("aihub-official-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let store = Arc::new(AihubStore::open_or_create(&dir.join("aihub.sqlite3"),
             Arc::new(crate::aihub::vault::MemoryVault::default())).unwrap());
         let a = store.add("sk-alpha-0001", None).unwrap().unwrap();
         let b = store.add("sk-beta-0002", None).unwrap().unwrap();
-        store.record(a, &RequestRecord { success: true, cost: Some(1.0), ..Default::default() }).unwrap();
+        store.record(a, true, None).unwrap();
         let provider = AihubProvider::new(store.clone()).unwrap();
         let usage = official::OfficialUsage { credits_balance: 40.0, total_credits_used: 9.0, keys: vec![
             OfficialKeyUsage { id: "c-alpha".into(), key_prefix: "sk-alpha…".into(), name: None, total_credits: 50.0, total_tokens: 0, total_requests: 0 },
             OfficialKeyUsage { id: "c-other".into(), key_prefix: "sk-other…".into(), name: Some("别处".into()), total_credits: 4.0, total_tokens: 0, total_requests: 0 },
         ]};
-        // 历史总额 50 不计入；只用这个 Key 加入以来的 5
+        // 按 Key 加入日期的区间金额计费，账户历史金额只用于展示。
         let since = HashMap::from([("c-alpha".to_string(), 5.0)]);
         provider.apply_official_usage(OfficialStatus::default(), &usage, &since).unwrap();
-        // 同步后又估算了 0.5
-        store.record(a, &RequestRecord { success: true, cost: Some(0.5), ..Default::default() }).unwrap();
+        store.record(a, true, None).unwrap();
         let views = provider.key_views().unwrap();
         let va = views.iter().find(|v| v.id == a).unwrap();
         let vb = views.iter().find(|v| v.id == b).unwrap();
-        assert!((va.consumed_usd - 5.5).abs() < 1e-9, "官方 5 + 同步后增量 0.5");
-        assert!((va.estimated_usd - 1.5).abs() < 1e-9);
         assert_eq!(va.official_credits, Some(5.0));
-        assert_eq!((vb.official_credits, vb.consumed_usd), (None, 0.0), "对不上的 Key 保持本地估算");
+        assert_eq!(va.limit_used, Some(5.0));
+        assert_eq!(va.success_count, 2);
+        assert_eq!((vb.official_credits, vb.limit_used), (None, None));
         let view = provider.official_view();
         assert_eq!((view.status.matched_keys, view.status.unmatched.len()), (1, 1));
         assert_eq!(view.status.credits_balance, Some(40.0));
         assert!(!view.cookie_set);
+        // 本次没有拿到区间数据时，仍展示上次拉取的金额和时间。
+        provider.apply_official_usage(view.status, &usage, &HashMap::new()).unwrap();
+        let retained = store.get(a).unwrap().unwrap();
+        assert_eq!(retained.official_credits, va.official_credits);
+        assert_eq!(retained.official_synced_ms, va.official_synced_ms);
         drop(provider);
         drop(store);
         let bin = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash");

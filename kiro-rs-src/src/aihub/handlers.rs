@@ -1,4 +1,4 @@
-//! 对外端点：三种协议原样转发给 AIHub，只换模型名、换 Key，并从响应里取 usage 记账
+//! 对外端点：三种协议转发给 AIHub，映射模型名、轮换 Key 并记录请求状态。
 //!
 //! - `POST /v1/messages`（Anthropic）、`POST /v1/messages/count_tokens`（本地估算）
 //! - `POST /v1/chat/completions`（OpenAI）
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::catalog::{ModelTest, ModelTestInfo, Protocol, Usage, reported_context_window, valid_custom_model_id};
 use super::images;
 use super::provider::{AihubProvider, Failure, classify, is_business_error};
-use super::store::{AihubKey, RequestRecord};
+use super::store::AihubKey;
 use crate::anthropic::types::{CountTokensRequest, CountTokensResponse, ErrorResponse};
 use crate::token;
 
@@ -58,7 +58,7 @@ impl Protocol {
         }
     }
 
-    /// 从一个 JSON 响应体或 SSE 事件里取 usage
+    /// 读取模型测试响应附带的用量。
     pub fn usage(self, v: &Value) -> Option<Usage> {
         let int = |v: &Value| v.as_i64().unwrap_or_default().max(0);
         match self {
@@ -168,7 +168,6 @@ pub async fn post_responses(State(state): State<AihubState>, headers: HeaderMap,
 /// 准备好的上游请求体
 struct Prepared {
     body: Bytes,
-    upstream_model: String,
     stream: bool,
 }
 
@@ -178,7 +177,6 @@ fn prepare(provider: &AihubProvider, protocol: Protocol, raw: &Bytes) -> Result<
     let requested = value["model"].as_str().filter(|m| !m.trim().is_empty())
         .ok_or_else(|| Failure::Client { status: 400, message: "请求体缺少 model".into() })?;
     let upstream_model = provider.resolve_model(requested);
-    value["model"] = Value::String(upstream_model.clone());
     if images::applies_to(&upstream_model) {
         let dropped = images::cap_images_per_turn(protocol, &mut value);
         if dropped > 0 {
@@ -186,14 +184,11 @@ fn prepare(provider: &AihubProvider, protocol: Protocol, raw: &Bytes) -> Result<
                 images::MAX_IMAGES_PER_TURN);
         }
     }
+    value["model"] = Value::String(upstream_model);
     let stream = value["stream"].as_bool().unwrap_or(false);
-    // 流式对话默认不带 usage，要显式打开才能记账
-    if protocol == Protocol::Chat && stream {
-        value["stream_options"]["include_usage"] = Value::Bool(true);
-    }
     let body = serde_json::to_vec(&value).map(Bytes::from)
         .map_err(|e| Failure::Client { status: 400, message: e.to_string() })?;
-    Ok(Prepared { body, upstream_model, stream })
+    Ok(Prepared { body, stream })
 }
 
 fn build_request(
@@ -314,17 +309,13 @@ async fn request_model_test(
         return Err("AIHub 未返回预期的文本结果，请核对测试协议".into());
     }
     let usage = protocol.usage(&value);
-    let recorded_usage = usage.unwrap_or_default();
     let key_id = key.id;
-    let record = RequestRecord {
-        success: true, usage: recorded_usage, cost: provider.usage_cost(model, &recorded_usage), model: Some(model.to_string()),
-    };
-    // 返回测试结果前落库，页面随后刷新 Key 统计时可以直接拿到这笔用量。
-    let ledger = provider.clone();
-    match tokio::task::spawn_blocking(move || ledger.store().record(key_id, &record)).await {
+    // 测试返回前写入 Key 的成功计数，测试详情单独展示上游返回的用量。
+    let provider = provider.clone();
+    match tokio::task::spawn_blocking(move || provider.store().record(key_id, true, None)).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::error!("AIHub Key #{key_id} 的测试用量写入失败: {e}"),
-        Err(e) => tracing::error!("AIHub Key #{key_id} 的测试记账任务失败: {e}"),
+        Ok(Err(e)) => tracing::error!("AIHub Key #{key_id} 的测试状态写入失败: {e}"),
+        Err(e) => tracing::error!("AIHub Key #{key_id} 的测试状态写入任务失败: {e}"),
     }
     Ok(ModelTestInfo {
         returned_model: value["model"].as_str()
@@ -370,7 +361,7 @@ async fn attempt(
     let is_sse = response.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with(SSE_CONTENT_TYPE));
     if (200..300).contains(&status) && is_sse {
-        return stream_attempt(provider, protocol, key, prepared, response).await;
+        return stream_attempt(provider, protocol, key, response).await;
     }
     let raw = match response.bytes().await {
         Ok(b) => b,
@@ -380,8 +371,7 @@ async fn attempt(
     if !(200..300).contains(&status) || is_business_error(&value) {
         return Attempt::Failed(classify(status, &value, &String::from_utf8_lossy(&raw), retry));
     }
-    let usage = protocol.usage(&value).unwrap_or_default();
-    provider.settle(key.id, &prepared.upstream_model, usage, true);
+    provider.record(key.id, true, None);
     let mut out = Response::new(Body::from(raw));
     *out.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     out.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(JSON_CONTENT_TYPE));
@@ -392,7 +382,6 @@ async fn attempt(
 #[derive(Default)]
 struct SseTap {
     buffer: BytesMut,
-    usage: Usage,
     errored: bool,
 }
 
@@ -417,35 +406,27 @@ impl SseTap {
     }
 
     fn observe(&mut self, protocol: Protocol, events: &[Value]) {
-        for event in events {
-            if let Some(u) = protocol.usage(event) {
-                self.usage.merge_max(u);
-            }
-            if protocol.is_error_event(event) {
-                self.errored = true;
-            }
-        }
+        self.errored |= events.iter().any(|event| protocol.is_error_event(event));
     }
 }
 
-/// 流结束（正常、出错或客户端断开）时记一次账；断开也按已产生的 usage 记
-struct Settle {
+/// 流结束、出错或下游断开时更新一次请求状态。
+struct StreamOutcome {
     provider: Arc<AihubProvider>,
     key_id: i64,
-    model: String,
     tap: SseTap,
     done: bool,
 }
 
-impl Settle {
+impl StreamOutcome {
     fn finish(&mut self) {
         if !std::mem::replace(&mut self.done, true) {
-            self.provider.settle(self.key_id, &self.model, self.tap.usage, !self.tap.errored);
+            self.provider.record(self.key_id, !self.tap.errored, None);
         }
     }
 }
 
-impl Drop for Settle {
+impl Drop for StreamOutcome {
     fn drop(&mut self) {
         self.finish();
     }
@@ -455,7 +436,6 @@ async fn stream_attempt(
     provider: &Arc<AihubProvider>,
     protocol: Protocol,
     key: &Arc<AihubKey>,
-    prepared: &Prepared,
     response: reqwest::Response,
 ) -> Attempt {
     let mut upstream: BoxStream<'static, reqwest::Result<Bytes>> = response.bytes_stream().boxed();
@@ -482,26 +462,26 @@ async fn stream_attempt(
         return Attempt::Failed(Failure::Upstream("AIHub 返回了空的流".into()));
     }
     tap.observe(protocol, &first_events);
-    let settle = Settle { provider: provider.clone(), key_id: key.id, model: prepared.upstream_model.clone(), tap, done: false };
+    let outcome = StreamOutcome { provider: provider.clone(), key_id: key.id, tap, done: false };
     let head = futures::stream::once(async move { Ok::<Bytes, std::io::Error>(prefix.freeze()) });
-    let rest = futures::stream::unfold((upstream, settle), move |(mut upstream, mut settle)| async move {
-        if settle.done {
+    let rest = futures::stream::unfold((upstream, outcome), move |(mut upstream, mut outcome)| async move {
+        if outcome.done {
             return None;
         }
         match upstream.next().await {
             Some(Ok(chunk)) => {
-                let events = settle.tap.feed(&chunk);
-                settle.tap.observe(protocol, &events);
-                Some((Ok(chunk), (upstream, settle)))
+                let events = outcome.tap.feed(&chunk);
+                outcome.tap.observe(protocol, &events);
+                Some((Ok(chunk), (upstream, outcome)))
             }
             Some(Err(e)) => {
                 tracing::warn!("AIHub 流中断: {e}");
-                settle.tap.errored = true;
-                settle.finish();
-                Some((Err(std::io::Error::other(e)), (upstream, settle)))
+                outcome.tap.errored = true;
+                outcome.finish();
+                Some((Err(std::io::Error::other(e)), (upstream, outcome)))
             }
             None => {
-                settle.finish();
+                outcome.finish();
                 None
             }
         }
@@ -556,15 +536,14 @@ mod tests {
     }
 
     #[test]
-    fn sse_tap_merges_anthropic_usage_and_spots_errors() {
+    fn sse_tap_tracks_errors_across_chunks() {
         let mut tap = SseTap::default();
-        let part1 = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_bl";
-        let events = tap.feed(part1);
-        tap.observe(Protocol::Anthropic, &events);
-        let events = tap.feed(b"ock_delta\"}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n");
-        tap.observe(Protocol::Anthropic, &events);
-        assert_eq!(tap.usage, Usage { input: 12, output: 42, cache_read: 0, cache_write: 0 });
+        let first = tap.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\ndata: {\"type\":\"err");
+        tap.observe(Protocol::Anthropic, &first);
         assert!(!tap.errored);
+        let last = tap.feed(b"or\",\"error\":{\"type\":\"api_error\"}}\n\n");
+        tap.observe(Protocol::Anthropic, &last);
+        assert!(tap.errored);
 
         let mut chat = SseTap::default();
         let events = chat.feed(b"data: {\"error\":true,\"code\":\"COST_ERROR\",\"message\":\"x\"}\n\ndata: [DONE]\n\n");

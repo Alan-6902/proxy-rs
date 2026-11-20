@@ -39,8 +39,6 @@ const channelLabel = (channel: string) => channel === CUSTOM_CHANNEL ? '自定�
 interface Draft {
   alias: string
   contextWindow: string
-  inputPrice: string
-  outputPrice: string
 }
 
 type CustomAction =
@@ -51,24 +49,18 @@ type CustomAction =
 const toDraft = (o?: AihubModelOverride): Draft => ({
   alias: o?.alias ?? '',
   contextWindow: String(o?.contextWindow ?? ''),
-  inputPrice: String(o?.inputPrice ?? ''),
-  outputPrice: String(o?.outputPrice ?? ''),
 })
 
 const fromDraft = (d: Draft): AihubModelOverride => {
   const o: AihubModelOverride = {}
   if (d.alias.trim()) o.alias = d.alias.trim()
   if (d.contextWindow.trim()) o.contextWindow = Number(d.contextWindow)
-  if (d.inputPrice.trim()) o.inputPrice = Number(d.inputPrice)
-  if (d.outputPrice.trim()) o.outputPrice = Number(d.outputPrice)
   return o
 }
 
 const sameDraft = (a: Draft, b: Draft) =>
   a.alias.trim() === b.alias.trim() && a.contextWindow.trim() === b.contextWindow.trim()
-  && a.inputPrice.trim() === b.inputPrice.trim() && a.outputPrice.trim() === b.outputPrice.trim()
 
-const validPrice = (value: string) => !value.trim() || (Number.isFinite(Number(value)) && Number(value) >= 0)
 const validWindow = (value: string) => !value.trim() || (Number.isSafeInteger(Number(value)) && Number(value) > 0)
 
 const price = (n?: number) => {
@@ -268,7 +260,7 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
 
   const selectionChanged = models.some((m) => m.enabled !== selected.has(m.modelName))
   const overridesChanged = models.some((m) => !sameDraft(drafts.get(m.modelName) ?? toDraft(m.override), toDraft(m.override)))
-  const invalidDraft = [...drafts.values()].some((d) => !validWindow(d.contextWindow) || !validPrice(d.inputPrice) || !validPrice(d.outputPrice))
+  const invalidDraft = [...drafts.values()].some((d) => !validWindow(d.contextWindow))
   const busy = save.isPending || isFetching || refresh.isPending || custom.isPending
   const newModelName = modelName.trim()
   const validName = MODEL_ID.test(newModelName) && newModelName.length <= MAX_MODEL_ID_CHARS
@@ -387,7 +379,6 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
                       const isOpen = expanded === m.modelName
                       const alias = draft.alias.trim()
                       const contextWindow = draft.contextWindow && validWindow(draft.contextWindow) ? Number(draft.contextWindow) : m.contextWindow
-                      const manualPrice = m.channel === CUSTOM_CHANNEL && (m.override?.inputPrice !== undefined || m.override?.outputPrice !== undefined)
                       const readingMetadata = custom.isPending && custom.variables?.kind === 'metadata' && custom.variables.modelName === m.modelName
                       const id = `aihub-model-${m.modelName}`
                       return (
@@ -438,7 +429,7 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
                                       <dt className="text-muted-foreground">单价（USD / 百万 Token）</dt>
                                       <dd className="mt-0.5">
                                         <PriceText m={m} />
-                                        {(manualPrice || m.hasUpstreamPrice) && <span className="ml-2 text-muted-foreground">{manualPrice ? '手动覆盖' : 'AIHub 报价'}</span>}
+                                        {m.hasUpstreamPrice && <span className="ml-2 text-muted-foreground">AIHub 报价</span>}
                                       </dd>
                                     </div>
                                   </dl>
@@ -457,16 +448,6 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
                                     value={draft.contextWindow} aria-invalid={!validWindow(draft.contextWindow)}
                                     disabled={busy} onChange={(e) => changeDraft({ contextWindow: e.target.value.replace(/\D/g, '') })} />
                                 </div>
-                                {m.custom && m.channel === CUSTOM_CHANNEL && <>
-                                  {([['inputPrice', '输入单价'], ['outputPrice', '输出单价']] as const).map(([field, label]) => (
-                                    <div key={field} className="space-y-1">
-                                      <label htmlFor={`${id}-${field}`} className="text-xs text-muted-foreground">{label}（USD / 百万 Token）</label>
-                                      <Input id={`${id}-${field}`} className="h-9 tabular-nums" inputMode="decimal" placeholder="自动"
-                                        value={draft[field]} aria-invalid={!validPrice(draft[field])}
-                                        disabled={busy} onChange={(e) => changeDraft({ [field]: e.target.value })} />
-                                    </div>
-                                  ))}
-                                </>}
                               </details>
                               {m.custom && <CustomModelTest model={m} busy={busy}
                                 pending={custom.isPending && custom.variables?.kind === 'test' && custom.variables.modelName === m.modelName}
@@ -483,7 +464,7 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
           </div>
         )}
         {data && selected.size === 0 && <p className="text-xs text-amber-700 dark:text-amber-300">保存后 /v1/models 将为空。</p>}
-        {invalidDraft && <p className="text-xs text-destructive" role="alert">上下文窗口须为正整数，单价须为非负数字。</p>}
+        {invalidDraft && <p className="text-xs text-destructive" role="alert">上下文窗口须为正整数。</p>}
         <DialogFooter className="gap-2">
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={save.isPending || custom.isPending}>关闭</Button>
           <Button onClick={submit} disabled={!data || !!error || !(selectionChanged || overridesChanged) || busy || invalidDraft}>

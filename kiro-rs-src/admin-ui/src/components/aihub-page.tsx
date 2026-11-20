@@ -12,7 +12,6 @@ import { AihubModelDialog } from '@/components/aihub-model-dialog'
 import { AihubOfficialPanel } from '@/components/aihub-official-panel'
 import {
   type AihubKey,
-  type AihubUsage,
   useAddAihubKey,
   useAihubKeys,
   useClearAihubCooldown,
@@ -27,8 +26,6 @@ import { cn, extractErrorMessage } from '@/lib/utils'
 
 /** 与后端校验一致：Key 至少 8 个字符 */
 const MIN_KEY_CHARS = 8
-const THOUSAND = 1_000
-const MILLION = 1_000_000
 /** 与 AIHub 控制台一致保留 6 位小数，便于两边对数 */
 const USD_SUMMARY_FORMAT = new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', maximumFractionDigits: 6,
@@ -36,16 +33,11 @@ const USD_SUMMARY_FORMAT = new Intl.NumberFormat('en-US', {
 
 export const formatUsd = (n: number) => USD_SUMMARY_FORMAT.format(n)
 
-export const formatTokens = (n: number) =>
-  n >= MILLION ? `${(n / MILLION).toFixed(2)}M` : n >= THOUSAND ? `${(n / THOUSAND).toFixed(1)}K` : String(n)
-
 const agoFromMs = (ms: number | null) => formatLastUsed(ms ? new Date(ms).toISOString() : null)
 
 /** 控制台按 UTC 切日期（北京时间 8 点换日），官方金额从加入当天算起 */
 const SINCE_DATE_FORMAT = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', month: 'numeric', day: 'numeric' })
 const sinceDate = (ms: number) => SINCE_DATE_FORMAT.format(new Date(ms))
-
-const totalTokens = (u: AihubUsage) => u.input + u.output + u.cacheRead + u.cacheWrite
 
 const keyTitle = (k: AihubKey) => k.name || `Key …${k.keyTail}`
 
@@ -75,15 +67,15 @@ function SpendLimitRow({ k }: { k: AihubKey }) {
 
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-1.5 text-xs text-muted-foreground">
-      <span className="shrink-0 font-medium text-foreground/80" title="采用上次 AIHub 拉取金额加同步后的本地增量，或采用未同步 Key 的本地自统计金额">消耗限额</span>
-      <span className="tabular-nums font-medium text-foreground">{formatUsd(k.limitUsed)}</span>
+      <span className="shrink-0 font-medium text-foreground/80" title="按最近一次同步的官方扣费计算。下次同步后计入新增扣费。">消耗限额</span>
+      <span className="tabular-nums font-medium text-foreground">{k.limitUsed === null ? '—' : formatUsd(k.limitUsed)}</span>
       <span>/ $</span>
       <Input value={draft} inputMode="decimal" placeholder="不限" aria-label="消耗上限（美元）" disabled={setLimit.isPending}
         className="h-7 w-20 px-2 text-xs tabular-nums"
         onChange={(e) => setDraft(e.target.value)} onBlur={commit}
         onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
-      <Button size="sm" variant="ghost" className="ml-auto h-7 px-2 text-xs" disabled={reset.isPending}
-        title="把限额用量清零，累计消耗不变"
+      <Button size="sm" variant="ghost" className="ml-auto h-7 px-2 text-xs" disabled={reset.isPending || k.limitUsed === null}
+        title={k.limitUsed === null ? '首次同步官方金额后可清零' : '用最近一次官方扣费作为清零基线'}
         onClick={() => reset.mutate(k.id, {
           onSuccess: () => toast.success('限额用量已清零'),
           onError: (e) => toast.error(`清零失败：${extractErrorMessage(e)}`),
@@ -130,6 +122,7 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
           <div className="mt-0.5 truncate pl-1 font-mono text-xs text-muted-foreground">…{k.keyTail}</div>
           <div className="mt-1.5 flex flex-wrap gap-1">
             {k.limitReached && <Badge variant="destructive" className="text-[11px]">已到消耗限额</Badge>}
+            {k.limitPendingSync && <Badge variant="outline" className="text-[11px]">待同步 · 暂停调度</Badge>}
             {cooling && (
               <Badge variant="outline" className="text-[11px] text-amber-700 dark:text-amber-300" title={k.cooldownReason ?? undefined}>
                 <Timer className="mr-1 h-3 w-3" />冷却到 {new Date(k.cooldownUntilMs!).toLocaleTimeString()}
@@ -143,43 +136,16 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
           })} />
       </div>
 
-      <div className="grid grid-cols-2 gap-2">
-        <div className="flex min-h-[4.5rem] flex-col justify-between rounded-lg border border-border/70 bg-muted/35 px-3 py-2">
-          <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
-            <span>AIHub 拉取消耗</span>
-            <span className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium',
-              k.officialCredits === null ? 'bg-muted text-muted-foreground' : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300')}>
-              {k.officialCredits === null ? '未同步' : '官方'}
-            </span>
-          </div>
-          <strong className="text-base font-semibold tracking-tight tabular-nums text-foreground">
-            {k.officialCredits === null ? '—' : formatUsd(k.officialCredits)}
-          </strong>
-          <span className="truncate text-[11px] text-muted-foreground"
-            title="AIHub 控制台记录的这个 Key 的扣费，从加入本反代当天算起（控制台按 UTC 切日，即北京时间 8 点换日），不含更早的历史用量">
-            {k.officialSyncedMs === null ? '连接控制台后自动拉取' : `自 ${sinceDate(k.createdMs)} 起 · ${agoFromMs(k.officialSyncedMs)}拉取`}
-          </span>
-        </div>
-        <div className="flex min-h-[4.5rem] flex-col justify-between rounded-lg border border-border/70 bg-muted/35 px-3 py-2">
-          <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
-            <span>本地自统计消耗</span>
-            <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">自统计</span>
-          </div>
-          <strong className="text-base font-semibold tracking-tight tabular-nums text-foreground">
-            {formatUsd(k.estimatedUsd)}
-          </strong>
-          <span className="truncate text-[11px] tabular-nums text-muted-foreground" title={`输入 ${k.usage.input.toLocaleString()} / 输出 ${k.usage.output.toLocaleString()} · 缓存读 ${k.usage.cacheRead.toLocaleString()} / 写 ${k.usage.cacheWrite.toLocaleString()}`}>
-            {formatTokens(k.usage.input)}/{formatTokens(k.usage.output)} · 缓存 {formatTokens(k.usage.cacheRead)}/{formatTokens(k.usage.cacheWrite)}
-          </span>
-        </div>
+      <div className="flex min-h-[4.5rem] flex-col justify-between rounded-lg border border-border/70 bg-muted/35 px-3 py-2">
+        <span className="text-[11px] text-muted-foreground">AIHub 官方消耗</span>
+        <strong className="text-base font-semibold tracking-tight tabular-nums text-foreground">
+          {k.officialCredits === null ? '—' : formatUsd(k.officialCredits)}
+        </strong>
+        <span className="text-[11px] text-muted-foreground"
+          title="AIHub 控制台记录的这个 Key 的扣费，从加入本反代当天算起（控制台按 UTC 切日，即北京时间 8 点换日）">
+          {k.officialSyncedMs === null ? '尚未同步，连接控制台后可拉取' : `自 ${sinceDate(k.createdMs)} 起 · ${agoFromMs(k.officialSyncedMs)}拉取`}
+        </span>
       </div>
-      {k.unpricedCount > 0 && (
-        <div className="flex items-center justify-between rounded-md bg-amber-500/10 px-2.5 py-1 text-xs text-amber-800 dark:text-amber-200"
-          title="内部模型没有公开单价，先只记 token；连接控制台后每 10 分钟按 AIHub 逐次扣费补齐">
-          <span>待按官方扣费补齐</span>
-          <strong className="tabular-nums">{k.unpricedCount} 次</strong>
-        </div>
-      )}
 
       <SpendLimitRow key={k.spendLimit ?? 'none'} k={k} />
 
@@ -215,7 +181,7 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
         <DialogContent>
           <DialogHeader>
             <DialogTitle>删除 Key</DialogTitle>
-            <DialogDescription>确定删除 {title}？Key 会从钥匙串移除，累计消耗记录一并删除。</DialogDescription>
+            <DialogDescription>确定删除 {title}？本地 Key 和同步记录会一并移除。</DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmDelete(false)}>取消</Button>
@@ -230,10 +196,7 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
   )
 }
 
-/**
- * AIHub 网关独立反代：多个 Key 按顺序使用、出错切下一个；
- * 每次请求按 usage × 官网单价估算费用，按 Key 累计。
- */
+/** AIHub Key 管理与官方消耗。 */
 export function AihubPage({ onLogout }: { onLogout: () => void }) {
   const { data, isLoading, error, refetch, isFetching } = useAihubKeys()
   const add = useAddAihubKey()
@@ -243,12 +206,10 @@ export function AihubPage({ onLogout }: { onLogout: () => void }) {
   const [darkMode, setDarkMode] = useState(() => document.documentElement.classList.contains('dark'))
 
   const keys = data?.keys ?? []
-  const available = keys.filter((k) => !k.disabled && !k.limitReached && !isCooling(k)).length
+  const available = keys.filter((k) => !k.disabled && !k.limitReached && !k.limitPendingSync && !isCooling(k)).length
   // 已停用的 Key 也保留历史消耗。官方汇总只包含已匹配的本地 Key。
   const syncedKeys = keys.filter((k) => k.officialCredits !== null)
   const pulled = syncedKeys.reduce((sum, k) => sum + (k.officialCredits ?? 0), 0)
-  const estimated = keys.reduce((sum, k) => sum + k.estimatedUsd, 0)
-  const tokens = keys.reduce((sum, k) => sum + totalTokens(k.usage), 0)
   const keyValid = key.trim().length >= MIN_KEY_CHARS && !/\s/.test(key.trim())
 
   const toggleDarkMode = () => {
@@ -302,13 +263,9 @@ export function AihubPage({ onLogout }: { onLogout: () => void }) {
               <span className="credential-toolbar__stat"><span>总数</span><strong>{keys.length}</strong></span>
               <span className="credential-toolbar__stat"><span>可用</span><strong className="text-emerald-600 dark:text-emerald-400">{available}</strong></span>
               <span className="credential-toolbar__stat" title="已匹配到 AIHub 控制台的本地 Key 从加入当天起的官方扣费，含已停用的 Key">
-                <span>AIHub 拉取消耗</span><strong>{syncedKeys.length ? formatUsd(pulled) : '未同步'}</strong>
+                <span>AIHub 官方消耗</span><strong>{syncedKeys.length ? formatUsd(pulled) : '未同步'}</strong>
                 {syncedKeys.length > 0 && <span>{syncedKeys.length}/{keys.length} 个 Key</span>}
               </span>
-              <span className="credential-toolbar__stat" title="经过本地反代且有单价可估算的请求">
-                <span>本地自统计消耗</span><strong>{formatUsd(estimated)}</strong>
-              </span>
-              <span className="credential-toolbar__stat"><span>累计 token</span><strong>{formatTokens(tokens)}</strong></span>
             </div>
           </div>
           <div className="credential-toolbar__actions [&_button]:rounded-lg">

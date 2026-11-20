@@ -1,9 +1,8 @@
 //! AIHub 反代：Anthropic / OpenAI / Responses 请求原样转发到 AIHub 网关
 //!
 //! 独立进程 `aihub-rs`、独立端口（默认 12891）、独立 Key 库 `aihub.sqlite3`。
-//! 多个 Key 按顺序使用、出错切下一个；模型目录取自官网公开模型页；
-//! 每次请求按响应里的 usage × 目录单价估算费用，按 Key 累计；
-//! 设置控制台 Cookie 后定时同步官方用量，累计消耗以官方为准。
+//! 多个 Key 按顺序使用、出错切下一个，模型目录取自官网公开模型页。
+//! 设置控制台 Cookie 后定时同步官方用量，累计消耗和限额均以官方金额为准。
 
 mod admin;
 pub mod catalog;
@@ -112,7 +111,7 @@ mod tests {
                         "usage":{"prompt_tokens":6,"completion_tokens":2}})).into_response();
                 }
                 if body["stream"] == true {
-                    assert_eq!(body["stream_options"]["include_usage"], true);
+                    assert!(body.get("stream_options").is_none(), "代理不主动要求用量数据");
                     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
                                data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":1000000}}\n\ndata: [DONE]\n\n";
                     return ([("content-type", "text/event-stream")], sse).into_response();
@@ -160,7 +159,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forwards_rotates_keys_and_accounts_usage() {
+    async fn forwards_rotates_keys_and_records_request_status() {
         let directory = std::env::temp_dir().join(format!("aihub-routes-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let store = Arc::new(AihubStore::open_or_create(&directory.join(DEFAULT_DB_FILE_NAME), Arc::new(vault::MemoryVault::default())).unwrap());
@@ -228,14 +227,16 @@ mod tests {
         assert_eq!(r.status(), 400);
         assert!(r.json::<Value>().await.unwrap()["error"]["message"].as_str().unwrap().contains("Unknown model"));
 
-        // Anthropic 流式：usage 来自 message_start + message_delta
+        // Anthropic 流式：上游的事件与用量原样透传给客户端
         let r = client.post(format!("{url}/v1/messages")).header("x-api-key", "test-api-key")
             .json(&json!({"model":"qwen-plus","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}))
             .send().await.unwrap();
         assert_eq!(r.status(), 200);
-        assert!(r.text().await.unwrap().contains("message_stop"));
+        let stream = r.text().await.unwrap();
+        assert!(stream.contains("message_stop"));
+        assert!(stream.contains("\"output_tokens\":1000000"));
 
-        // 记账在阻塞线程里异步落库，等一下再查
+        // 请求状态在阻塞线程里异步落库，等一下再查
         let mut keys = Value::Null;
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -248,10 +249,18 @@ mod tests {
         assert!(budget["cooldownUntilMs"].as_i64().is_some());
         assert!(budget["lastError"].as_str().unwrap().contains("COST_ERROR"));
         assert_eq!(good["successCount"], 3);
-        // 非流式 1M 输入 = $1；流式 1M 输入 + 1M 输出 = $3；Anthropic 流式同样 $3
-        assert!((good["consumedUsd"].as_f64().unwrap() - 7.0).abs() < 1e-9, "{good}");
-        assert_eq!(good["usage"]["input"], 3_000_000);
-        assert_eq!(good["usage"]["output"], 2_000_000);
+        assert!(good["officialCredits"].is_null());
+        assert!(good["limitUsed"].is_null());
+        for field in ["usage", "consumedUsd", "estimatedUsd", "unpricedCount"] {
+            assert!(good.get(field).is_none(), "Key 摘要仍返回本地统计字段 {field}");
+        }
+        let good_id = good["id"].as_i64().unwrap();
+        let reset = || client.post(admin(&format!("/keys/{good_id}/limit/reset"))).header("x-api-key", "test-admin-key");
+        assert_eq!(reset().send().await.unwrap().status(), 400);
+        store.apply_official(good_id, 2.5, crate::kiro::account_store::now_ms()).unwrap();
+        let view: Value = reset().send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(view["officialCredits"], 2.5);
+        assert_eq!(view["limitUsed"], 0.0);
 
         // 解除冷却
         let id = budget["id"].as_i64().unwrap();
@@ -273,7 +282,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_models_can_be_tested_published_and_metered_separately() {
+    async fn custom_models_can_be_tested_and_published_without_estimating_usage() {
         let directory = std::env::temp_dir().join(format!("aihub-custom-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let db = directory.join(DEFAULT_DB_FILE_NAME);
@@ -329,11 +338,11 @@ mod tests {
         assert_eq!(entry["test"]["info"]["returnedModel"], REPORTED_MODEL);
         assert_eq!(entry["test"]["info"]["usage"]["input"], 6);
         let first = store.get(key_id).unwrap().unwrap();
-        assert_eq!(first.unpriced_count, 0);
-        assert!((first.consumed_usd - 0.000048).abs() < 1e-12);
+        assert_eq!(first.success_count, 1);
+        assert_eq!(first.official_credits, None);
         assert_eq!(seen.lock().len(), 1);
 
-        let settings = json!({"overrides":{(INTERNAL_MODEL):{"alias":"my-private","inputPrice":1.0,"outputPrice":2.0}}});
+        let settings = json!({"overrides":{(INTERNAL_MODEL):{"alias":"my-private"}}});
         admin(reqwest::Method::PUT, "/models/overrides").json(&settings)
             .send().await.unwrap().error_for_status().unwrap();
         admin(reqwest::Method::PUT, "/models").json(&json!({"enabledModelIds":[INTERNAL_MODEL]}))
@@ -351,8 +360,8 @@ mod tests {
         let keys: Value = admin(reqwest::Method::GET, "/keys").send().await.unwrap().json().await.unwrap();
         let key = &keys["keys"][0];
         assert_eq!(key["officialCredits"], 0.25);
-        assert!((key["estimatedUsd"].as_f64().unwrap() - 0.000058).abs() < 1e-12);
-        assert_eq!(key["usage"]["output"], 4);
+        assert_eq!(key["limitUsed"], 0.25);
+        assert_eq!(key["successCount"], 2);
         assert_eq!(provider.resolve_model("my-private"), INTERNAL_MODEL);
         let reopened = AihubStore::open_or_create(&db, vault).unwrap();
         let saved = reopened.custom_models().unwrap();
@@ -364,7 +373,7 @@ mod tests {
         assert!(!store.has_custom_model(INTERNAL_MODEL).unwrap());
         assert_eq!(provider.resolve_model("my-private"), "my-private");
         assert!(store.enabled_model_ids().unwrap().unwrap().is_empty());
-        assert_eq!(store.get(key_id).unwrap().unwrap().usage.output, 4);
+        assert_eq!(store.get(key_id).unwrap().unwrap().official_credits, Some(0.25));
 
         server.abort();
         fake.abort();

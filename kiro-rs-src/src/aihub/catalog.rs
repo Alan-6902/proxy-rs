@@ -1,4 +1,4 @@
-//! AIHub 模型目录与计价
+//! AIHub 模型目录与上游报价
 //!
 //! 目录来自官网模型页背后的公开定价接口（`/api/models/pricing`），不需要 Key 或登录。
 //! 价格单位是 USD / 百万 token，`discount` 是折扣系数（缺省为 1）。
@@ -13,9 +13,6 @@ pub const CHAT_MODEL_TYPE: &str = "LLM";
 const CUSTOM_CHANNEL: &str = "CUSTOM";
 /// 与管理页的 ID 输入长度一致。
 pub const MAX_CUSTOM_MODEL_ID_BYTES: usize = 200;
-/// 峰谷分档里的峰时档：时段划分页面上没给，按峰时价估，宁高勿低
-const PEAK_TIER_LABEL: &str = "peak";
-const TOKENS_PER_PRICE_UNIT: f64 = 1_000_000.0;
 
 /// 页面里缺省字段写成字符串 `"$undefined"`；数字以外的值一律当缺省
 fn lenient_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
@@ -159,39 +156,6 @@ pub struct Usage {
     pub cache_write: i64,
 }
 
-impl Usage {
-    pub fn is_empty(&self) -> bool {
-        self.input == 0 && self.output == 0 && self.cache_read == 0 && self.cache_write == 0
-    }
-
-    /// 流式事件里同一项会出现多次（如 message_start 与 message_delta），取各项最大值
-    pub fn merge_max(&mut self, other: Usage) {
-        self.input = self.input.max(other.input);
-        self.output = self.output.max(other.output);
-        self.cache_read = self.cache_read.max(other.cache_read);
-        self.cache_write = self.cache_write.max(other.cache_write);
-    }
-
-    fn prompt_total(&self) -> i64 {
-        self.input.saturating_add(self.cache_read).saturating_add(self.cache_write)
-    }
-}
-
-/// 选档：按输入长度分档的取命中区间；峰谷分档取峰时；都没有就用基础价
-fn tier_price(tiers: &[PriceTier], prompt_tokens: i64, base: Option<f64>) -> Option<f64> {
-    if tiers.is_empty() {
-        return base;
-    }
-    if let Some(peak) = tiers.iter().find(|t| t.label.as_deref() == Some(PEAK_TIER_LABEL)) {
-        return Some(peak.price);
-    }
-    tiers.iter()
-        .find(|t| prompt_tokens > t.min_tokens && (t.max_tokens == 0 || prompt_tokens <= t.max_tokens))
-        .or_else(|| tiers.last())
-        .map(|t| t.price)
-        .or(base)
-}
-
 impl CatalogModel {
     pub fn custom(name: &str, input_price: Option<f64>, output_price: Option<f64>) -> Self {
         Self {
@@ -213,21 +177,6 @@ impl CatalogModel {
 
     pub fn is_chat(&self) -> bool {
         self.model_type == CHAT_MODEL_TYPE
-    }
-
-    /// 估算费用（USD）；没有输入或输出单价时返回 None（不记费用，只记 token）
-    pub fn cost(&self, usage: &Usage) -> Option<f64> {
-        let prompt = usage.prompt_total();
-        let input = tier_price(&self.input_tiers, prompt, self.input_price)?;
-        let output = tier_price(&self.output_tiers, prompt, self.output_price)?;
-        let cache_read = self.cached_input_price.unwrap_or(input);
-        let cache_write = self.cached_write_price.unwrap_or(input);
-        let raw = usage.input as f64 * input
-            + usage.output as f64 * output
-            + usage.cache_read as f64 * cache_read
-            + usage.cache_write as f64 * cache_write;
-        let cost = raw / TOKENS_PER_PRICE_UNIT * self.discount.unwrap_or(1.0);
-        (cost.is_finite() && cost >= 0.0).then_some(cost)
     }
 }
 
@@ -256,10 +205,6 @@ mod tests {
         assert!(gateway_model_metadata(&body, "opus").is_none());
     }
 
-    fn model(json: Value) -> CatalogModel {
-        serde_json::from_value(json).unwrap()
-    }
-
     #[test]
     fn parses_pricing_api_response() {
         let body = serde_json::json!({"success":true,"data":{"total":1,"models":[{"modelName":"qwen-plus","alias":"alibaba/qwen-plus",
@@ -275,32 +220,6 @@ mod tests {
         assert!(models[0].is_chat());
         assert!(parse_catalog(&serde_json::json!({"success":false,"error":"x"})).is_err());
         assert!(parse_catalog(&serde_json::json!({"success":true,"data":{"models":[]}})).is_err());
-    }
-
-    #[test]
-    fn cost_uses_cache_prices_discount_and_tiers() {
-        let m = model(serde_json::json!({"modelName":"m","inputPrice":2.0,"outputPrice":10.0,
-            "cachedInputPrice":0.2,"cachedWritePrice":2.5,"discount":0.5}));
-        let usage = Usage { input: 1_000_000, output: 100_000, cache_read: 1_000_000, cache_write: 0 };
-        // (2 + 1 + 0.2) * 0.5
-        assert!((m.cost(&usage).unwrap() - 1.6).abs() < 1e-9);
-
-        let tiered = model(serde_json::json!({"modelName":"t","inputPrice":2.0,"outputPrice":10.0,
-            "inputTiers":[{"price":2,"minTokens":0,"maxTokens":272000},{"price":4,"minTokens":272000,"maxTokens":1000000}],
-            "outputTiers":[{"price":10,"minTokens":0,"maxTokens":272000},{"price":15,"minTokens":272000,"maxTokens":1000000}]}));
-        let long = Usage { input: 300_000, output: 1_000_000, ..Default::default() };
-        assert!((tiered.cost(&long).unwrap() - (0.3 * 4.0 + 15.0)).abs() < 1e-9);
-        let short = Usage { input: 1_000_000 / 10, output: 0, ..Default::default() };
-        assert!((tiered.cost(&short).unwrap() - 0.2).abs() < 1e-9);
-
-        let peak = model(serde_json::json!({"modelName":"p","inputPrice":0.15,"outputPrice":0.6,
-            "inputTiers":[{"label":"off_peak","price":0.15},{"label":"peak","price":0.3}],
-            "outputTiers":[{"label":"off_peak","price":0.6},{"label":"peak","price":1.2}]}));
-        let u = Usage { input: 1_000_000, output: 1_000_000, ..Default::default() };
-        assert!((peak.cost(&u).unwrap() - 1.5).abs() < 1e-9);
-
-        let unpriced = model(serde_json::json!({"modelName":"x","outputPrice":1.0}));
-        assert_eq!(unpriced.cost(&u), None);
     }
 }
 

@@ -19,19 +19,13 @@ export interface AihubKey {
   lastUsedMs: number | null
   successCount: number
   failureCount: number
-  usage: AihubUsage
-  /** 实时累计消耗（USD）：官方金额 + 同步后的本地增量；没有官方数据时为本地估算 */
-  consumedUsd: number
-  /** 纯本地估算的累计 */
-  estimatedUsd: number
-  /** 上次同步到的官方金额；null 表示这个 Key 还没对上控制台 */
+  /** 上次同步到的官方金额；null 表示这个 Key 还没有官方用量。 */
   officialCredits: number | null
   officialSyncedMs: number | null
-  /** 目录里查不到单价、只记了 token 的请求数 */
-  unpricedCount: number
   spendLimit: number | null
-  limitUsed: number
+  limitUsed: number | null
   limitReached: boolean
+  limitPendingSync: boolean
   createdMs: number
   cooldownUntilMs: number | null
   cooldownReason: string | null
@@ -58,8 +52,6 @@ export interface AihubPriceTier {
 export interface AihubModelOverride {
   alias?: string
   contextWindow?: number
-  inputPrice?: number
-  outputPrice?: number
 }
 
 export const AIHUB_TEST_PROTOCOLS = {

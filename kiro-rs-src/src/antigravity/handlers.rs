@@ -171,8 +171,8 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
     );
     let stream_response_requested = req.stream;
     let shared = Arc::new((converted, req, raw));
-    let (upstream, signature_context) = match timeout_at(first_deadline, state.provider.stream_generate(
-        &shared.0.envelope, &shared.0.model, shared.0.session_key.as_deref(), &shared.1, &shared.2,
+    let (upstream, signature_context, account_id) = match timeout_at(first_deadline, state.provider.stream_generate(
+        &shared.0.envelope, &shared.0.model, shared.0.session_key.as_deref(), &shared.1, &shared.2, &[],
     )).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
@@ -199,8 +199,8 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
         async move {
             let (converted, req, raw) = &*shared;
             let envelope = converter::continuation_envelope(&converted.envelope);
-            match provider.stream_generate(&envelope, &converted.model, converted.session_key.as_deref(), req, raw).await {
-                Ok((resp, _)) => {
+            match provider.stream_generate(&envelope, &converted.model, converted.session_key.as_deref(), req, raw, &[]).await {
+                Ok((resp, _, _)) => {
                     log_upstream_shape(&resp, &request_id);
                     Some(upstream_body(resp.bytes_stream()))
                 },
@@ -212,15 +212,20 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
         }.boxed()
     });
     let provider = state.provider.clone();
+    // 本请求出过空流的号：同一请求在同一账号上空流往往必现，重试优先换号
+    let empty_accounts = Arc::new(parking_lot::Mutex::new(vec![account_id]));
     let empty_retry: EmptyRetry = Box::new(move || {
         let provider = provider.clone();
         let shared = shared.clone();
         let request_id = request_id.clone();
+        let empty_accounts = empty_accounts.clone();
         async move {
             let (converted, req, raw) = &*shared;
-            match provider.stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), req, raw).await {
-                Ok((resp, sig_ctx)) => {
+            let avoid = empty_accounts.lock().clone();
+            match provider.stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), req, raw, &avoid).await {
+                Ok((resp, sig_ctx, account_id)) => {
                     log_upstream_shape(&resp, &request_id);
+                    empty_accounts.lock().push(account_id);
                     Some((upstream_body(resp.bytes_stream()), sig_ctx))
                 }
                 Err(e) => {
@@ -273,7 +278,7 @@ type GenerationEvents = futures::stream::BoxStream<'static, Result<Vec<SseEvent>
 type UpstreamBody = futures::stream::BoxStream<'static, Result<Bytes, ()>>;
 /// 只思考、不出正文时发起的续跑请求；拿不到上游响应时返回 None
 type Continuation = Box<dyn FnMut() -> BoxFuture<'static, Option<UpstreamBody>> + Send>;
-/// 上游 200 后未产出任何内容块就结束时，原样重发一次原始请求
+/// 上游 200 后未产出任何内容块就结束时重发原始请求，优先换到本请求还没出过空流的账号
 type EmptyRetry = Box<dyn FnMut() -> BoxFuture<'static, Option<(UpstreamBody, Option<SignatureContext>)>> + Send>;
 
 const CONTINUATION_ERROR: &str = "上游续跑请求失败，本次生成没有正文或工具调用";
@@ -437,7 +442,7 @@ fn generation_events_with_retry(
     }).boxed()
 }
 
-/// 上游 200 后未产出任何内容块就结束时原样重试，避免瞬态空流直接报 502。
+/// 上游 200 后未产出任何内容块就结束时重试（优先换号），避免空流直接报 502。
 async fn retry_empty_stream(g: &mut Generation, limits: Limits) -> Result<bool, &'static str> {
     if !g.st.should_retry_empty() || g.empty_retries_used >= MAX_EMPTY_RETRIES {
         return Ok(false);
@@ -454,7 +459,8 @@ async fn retry_empty_stream(g: &mut Generation, limits: Limits) -> Result<bool, 
         attempt = next_attempt,
         max_attempts = MAX_EMPTY_RETRIES,
         elapsed_ms = elapsed_ms(limits.first),
-        "Antigravity 上游返回空流，自动重试原始请求"
+        frames = %g.st.empty_outline(),
+        "Antigravity 上游返回空流，重试（优先换号）"
     );
     g.empty_retries_used = next_attempt;
     match timeout_at(limits.total, retry()).await {

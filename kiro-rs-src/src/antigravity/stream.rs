@@ -121,6 +121,23 @@ struct ResponseShape {
     finish_message: bool,
 }
 
+/// 空流诊断最多记录出现内容前的几帧
+const MAX_OUTLINE_FRAMES: usize = 3;
+
+/// 空流诊断专用：只保留键名、数字、布尔和字符串长度，不含任何文本内容；
+/// 仅在出现正文或工具调用之前采集，正常响应不会写进日志
+fn outline(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let fields: Vec<String> = map.iter().map(|(key, v)| format!("{key}:{}", outline(v))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(outline).collect::<Vec<_>>().join(",")),
+        Value::String(s) => format!("str({})", s.len()),
+        other => other.to_string(),
+    }
+}
+
 fn diagnostic_reason(reason: &str) -> &'static str {
     match reason {
         "STOP" => "STOP",
@@ -155,6 +172,8 @@ pub struct StreamState {
     completed_usage: Usage,
     prompt_block: Option<&'static str>,
     shape: ResponseShape,
+    /// 出现正文或工具调用之前前几帧的结构摘要，空流时写进日志
+    pre_content_frames: Vec<String>,
 }
 
 impl StreamState {
@@ -177,6 +196,7 @@ impl StreamState {
             completed_usage: Usage::default(),
             prompt_block: None,
             shape: ResponseShape::default(),
+            pre_content_frames: Vec::new(),
         }
     }
 
@@ -230,6 +250,9 @@ impl StreamState {
 
     /// 处理一个上游响应块
     pub fn process(&mut self, chunk: &Value) -> Vec<SseEvent> {
+        if !self.has_content() && self.pre_content_frames.len() < MAX_OUTLINE_FRAMES {
+            self.pre_content_frames.push(outline(chunk));
+        }
         let resp = unwrap_response(chunk);
         self.shape.frames += 1;
         self.shape.wrapped |= chunk.get("response").is_some();
@@ -447,6 +470,7 @@ impl StreamState {
         self.prompt_block = None;
         self.upstream_error = false;
         self.shape = ResponseShape::default();
+        self.pre_content_frames.clear();
         self.replay_parts.clear();
         self.signature_context = signature_context;
     }
@@ -464,14 +488,20 @@ impl StreamState {
         self.usage.thinking
     }
 
+    /// 空流诊断：出现内容前各帧的结构摘要
+    pub fn empty_outline(&self) -> String {
+        self.pre_content_frames.join(" | ")
+    }
+
     pub fn log_outcome(&self, error: Option<&str>) {
         let usage = self.total_usage();
+        let frames = (!self.has_content()).then(|| self.empty_outline());
         tracing::info!(
             request_id = %self.message_id, model = %self.model,
             candidate_tokens = usage.output, thinking_tokens = usage.thinking,
             finish_reason = ?self.finish_reason.as_deref().map(diagnostic_reason),
             prompt_block = ?self.prompt_block, shape = ?self.shape,
-            has_content = self.has_content(), error,
+            has_content = self.has_content(), error, frames = frames.as_deref(),
             "Antigravity 生成结束"
         );
     }
@@ -943,5 +973,22 @@ mod tests {
         let mut max_tokens = StreamState::new("gemini-4-hydrogen");
         assert!(max_tokens.process(&json!({ "candidates": [{ "finishReason": "MAX_TOKENS" }] })).is_empty());
         assert!(!max_tokens.should_retry_empty());
+    }
+
+    /// 空流诊断摘要保留结构与数字，不带出任何字符串原文；出现内容后不再采集，重试时清空
+    #[test]
+    fn empty_outline_keeps_structure_without_text() {
+        let mut st = StreamState::new("gemini-4-hydrogen");
+        st.process(&json!({ "response": { "candidates": [{ "content": { "role": "model",
+            "parts": [{ "text": "", "thoughtSignature": "secret-signature" }] } }],
+            "usageMetadata": { "promptTokenCount": 42 } } }));
+        let outline = st.empty_outline();
+        assert!(outline.contains("thoughtSignature:str(16)") && outline.contains("promptTokenCount:42"), "{outline}");
+        assert!(!outline.contains("secret") && !outline.contains("model\""), "{outline}");
+        st.process(&json!({ "candidates": [{ "content": { "parts": [{ "text": "answer" }] } }] }));
+        st.process(&json!({ "candidates": [{ "content": { "parts": [{ "text": "more" }] }, "finishReason": "STOP" }] }));
+        assert_eq!(st.empty_outline().matches(" | ").count(), 1, "出现正文后不再采集");
+        st.reset_for_empty_retry(None);
+        assert!(st.empty_outline().is_empty());
     }
 }

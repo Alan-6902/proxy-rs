@@ -743,7 +743,9 @@ impl AntigravityProvider {
     /// 同一账号内：daily 连不上或 5xx 时稍等后改走 sandbox；上游建议的等待很短的 429 在原号等完重试一次。
     /// 账号间：429 / 401 / 403 / 404 换下一个号，换号前随机退避，避免短时间多号连发。
     /// 400 通常直接返回；仅历史 thinking 缺签名时修复历史、原号重试一次。
-    /// `session_key` 只用于生成稳定的上游 `sessionId`；账号选择严格按拖动顺序。
+    /// `session_key` 只用于生成稳定的上游 `sessionId`；账号选择严格按拖动顺序，
+    /// 只把 `avoid` 里的号（本请求已在其上出过空流）挪到最后，全在里面时仍按原顺序回退。
+    /// 成功时一并返回实际处理请求的账号。
     pub async fn stream_generate(
         &self,
         envelope: &Value,
@@ -751,8 +753,10 @@ impl AntigravityProvider {
         session_key: Option<&str>,
         original_request: &crate::anthropic::types::MessagesRequest,
         raw: &Value,
-    ) -> Result<(reqwest::Response, Option<signatures::SignatureContext>), AgError> {
-        let candidates = self.candidates(model, session_key)?;
+        avoid: &[i64],
+    ) -> Result<(reqwest::Response, Option<signatures::SignatureContext>, i64), AgError> {
+        let mut candidates = self.candidates(model, session_key)?;
+        candidates.sort_by_key(|account| avoid.contains(&account.id));
         let mut last_error = AgError::new(StatusCode::BAD_GATEWAY, "Antigravity 上游调用失败");
         let mut all_rate_limited = true;
         let user_agent = client::user_agent();
@@ -853,7 +857,7 @@ impl AntigravityProvider {
                             tracing::warn!("清除 Antigravity 账号 #{} 错误状态失败: {e}", account.id);
                         }
                         tracing::info!("Antigravity 账号 #{}（{}）处理 {model}", account.id, account.email);
-                        return Ok((resp, signature_context));
+                        return Ok((resp, signature_context, account.id));
                     }
                     let text = resp.text().await.unwrap_or_default();
                     let detail = UpstreamError { status: status.as_u16(), body: text };
@@ -1280,9 +1284,9 @@ mod tests {
             ]);
             let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
             let converted = converter::convert(&req, &raw);
-            let result = provider.stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), &req, &raw).await;
+            let result = provider.stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), &req, &raw, &[]).await;
             if missing_signature && succeeds_after_retry {
-                let (response, context) = result.unwrap();
+                let (response, context, _) = result.unwrap();
                 assert!(context.is_some());
                 assert_eq!(response.text().await.unwrap(), "ok");
             } else { assert_eq!(result.err().unwrap().status, StatusCode::BAD_REQUEST); }
@@ -1360,8 +1364,8 @@ mod tests {
         ]);
         let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
         let converted = converter::convert(&req, &raw);
-        let (response, _) = provider
-            .stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), &req, &raw)
+        let (response, _, _) = provider
+            .stream_generate(&converted.envelope, &converted.model, converted.session_key.as_deref(), &req, &raw, &[])
             .await.unwrap();
         assert_eq!(response.text().await.unwrap(), "ok");
         server.abort();
@@ -1428,7 +1432,7 @@ mod tests {
             });
             let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
             let converted = converter::convert(&req, &raw);
-            let result = provider.stream_generate(&converted.envelope, &converted.model, None, &req, &raw).await;
+            let result = provider.stream_generate(&converted.envelope, &converted.model, None, &req, &raw, &[]).await;
             server.abort();
             let _ = server.await;
 
@@ -1496,7 +1500,7 @@ mod tests {
         let mut demoted = Vec::new();
         for (session, expected_requests) in [("session-a", 2), ("session-a", 1), ("session-b", 2)] {
             requests.lock().clear();
-            let result = provider.stream_generate(&converted.envelope, &converted.model, Some(session), &req, &raw).await;
+            let result = provider.stream_generate(&converted.envelope, &converted.model, Some(session), &req, &raw, &[]).await;
             assert!(result.is_ok(), "{session}");
             let requests = requests.lock();
             assert_eq!(requests.len(), expected_requests, "{session}");
@@ -1511,13 +1515,84 @@ mod tests {
         // Claude 不走挪系统提示的兜底：同一会话也照原样发
         let (raw, req, converted) = request("claude-opus-5-5-high");
         requests.lock().clear();
-        let _ = provider.stream_generate(&converted.envelope, &converted.model, Some("session-a"), &req, &raw).await;
+        let _ = provider.stream_generate(&converted.envelope, &converted.model, Some("session-a"), &req, &raw, &[]).await;
         server.abort();
         let _ = server.await;
         let requests = requests.lock();
         assert_eq!(requests.len(), 1);
         let sent = requests[0].to_string();
         assert!(sent.contains(MARKER) && !sent.contains("<system_instructions>"));
+    }
+
+    /// 空流换号：avoid 里的号挪到最后；全在 avoid 里时仍按原顺序回退
+    #[tokio::test]
+    async fn stream_generate_moves_avoided_accounts_last() {
+        use axum::{Router, response::IntoResponse};
+        use crate::anthropic::types::MessagesRequest;
+
+        let (_db, mut provider, ids) = provider_with_accounts(&["avoid-a@test.invalid", "avoid-b@test.invalid"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
+        provider.generate_client = Client::builder().no_proxy().build().unwrap();
+        let app = Router::new().fallback(|| async { (StatusCode::OK, "ok").into_response() });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let raw = serde_json::json!({ "model": "gemini-4-carbon-high", "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "hello" }] });
+        let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let converted = converter::convert(&req, &raw);
+        for (avoid, expected) in [(vec![], ids[0]), (vec![ids[0]], ids[1]), (vec![ids[0], ids[1]], ids[0])] {
+            let (_, _, account) = provider
+                .stream_generate(&converted.envelope, &converted.model, None, &req, &raw, &avoid)
+                .await.unwrap();
+            assert_eq!(account, expected, "{avoid:?}");
+        }
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// 某个号对同一请求必现空流时，空流重试换到下一个号拿到正文，而不是原号重试到 502
+    #[tokio::test]
+    async fn empty_stream_retry_switches_to_next_account() {
+        use axum::{Json, Router, extract::State, http::header::CONTENT_TYPE, response::IntoResponse};
+        use super::super::handlers::{AgState, post_messages};
+
+        const EMPTY: &str = concat!(
+            r#"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"sig"}]}}],"#,
+            r#""usageMetadata":{"promptTokenCount":12}}}"#, "\n\n");
+        const ANSWER: &str = concat!(
+            r#"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"from next account"}]},"#,
+            r#""finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}}}"#, "\n\n");
+        let (_db, mut provider, _ids) = provider_with_accounts(&["empty-a@test.invalid", "empty-b@test.invalid"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
+        provider.generate_client = Client::builder().no_proxy().build().unwrap();
+        // 上游 sessionId 按「账号 + 会话」生成：第一个见到的（第一个号）永远回空流，其它号正常作答
+        let sessions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = sessions.clone();
+        let app = Router::new().fallback(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let session = body["request"]["sessionId"].as_str().unwrap_or_default().to_string();
+                let mut list = seen.lock();
+                list.push(session.clone());
+                let frame = if list[0] == session { EMPTY } else { ANSWER };
+                ([(CONTENT_TYPE, "text/event-stream")], frame).into_response()
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let state = AgState { api_key: String::new(), provider: Arc::new(provider), websearch: None };
+        let raw = serde_json::json!({ "model": "gemini-4-carbon-high", "max_tokens": 256, "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }] });
+        let response = post_messages(State(state), Json(raw)).await;
+        server.abort();
+        let _ = server.await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("from next account"));
+        let sessions = sessions.lock();
+        assert_eq!(sessions.len(), 2, "空流后应只换号重试一次");
+        assert_ne!(sessions[0], sessions[1]);
     }
 
     #[test]

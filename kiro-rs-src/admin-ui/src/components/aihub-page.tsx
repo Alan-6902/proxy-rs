@@ -29,10 +29,11 @@ import { cn, extractErrorMessage } from '@/lib/utils'
 const MIN_KEY_CHARS = 8
 const THOUSAND = 1_000
 const MILLION = 1_000_000
-/** 小额显示到 4 位小数，免得几分钱显示成 $0.00 */
-const SMALL_USD = 1
+const USD_SUMMARY_FORMAT = new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', maximumFractionDigits: 8,
+})
 
-export const formatUsd = (n: number) => `$${n.toFixed(n < SMALL_USD ? 4 : 2)}`
+export const formatUsd = (n: number) => USD_SUMMARY_FORMAT.format(n)
 
 export const formatTokens = (n: number) =>
   n >= MILLION ? `${(n / MILLION).toFixed(2)}M` : n >= THOUSAND ? `${(n / THOUSAND).toFixed(1)}K` : String(n)
@@ -69,7 +70,7 @@ function SpendLimitRow({ k }: { k: AihubKey }) {
 
   return (
     <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-      <span className="shrink-0 font-semibold">消耗限额</span>
+      <span className="shrink-0 font-semibold" title="采用上次 AIHub 拉取金额加同步后的本地增量，或采用未同步 Key 的本地自统计金额">消耗限额</span>
       <span className="tabular-nums">{formatUsd(k.limitUsed)} / $</span>
       <Input value={draft} inputMode="decimal" placeholder="不限" aria-label="消耗上限（美元）" disabled={setLimit.isPending}
         className="h-7 w-24 px-2 text-xs tabular-nums"
@@ -136,19 +137,14 @@ function KeyCard({ k, index, count }: { k: AihubKey; index: number; count: numbe
           })} />
       </div>
 
-      <div className="grid grid-cols-2 gap-x-3 gap-y-1 rounded-lg bg-muted/40 px-3 py-2 text-[11px] tabular-nums text-muted-foreground">
-        <span>
-          累计消耗
-          <span className={cn('ml-1 rounded px-1 py-0.5 text-[10px]', k.officialCredits === null ? 'bg-muted' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300')}>
-            {k.officialCredits === null ? '估算' : '官方'}
-          </span>
-        </span>
-        <strong className="text-right text-sm font-semibold text-foreground"
-          title={k.officialCredits === null
-            ? '按响应里的 usage × 官网单价估算；连接控制台后改以官方金额为准'
-            : `官方 ${formatUsd(k.officialCredits)}（${agoFromMs(k.officialSyncedMs)}同步）+ 之后的本地增量 ${formatUsd(Math.max(k.consumedUsd - k.officialCredits, 0))}；本地估算总计 ${formatUsd(k.estimatedUsd)}`}>
-          {formatUsd(k.consumedUsd)}
-        </strong>
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 rounded-lg bg-muted/40 px-3 py-2 text-xs tabular-nums text-muted-foreground">
+        <span>AIHub 拉取消耗</span>
+        <div className="text-right">
+          <strong className="text-sm font-semibold text-foreground">{k.officialCredits === null ? '未同步' : formatUsd(k.officialCredits)}</strong>
+          {k.officialSyncedMs !== null && <div>{agoFromMs(k.officialSyncedMs)}拉取</div>}
+        </div>
+        <span>本地自统计消耗</span>
+        <strong className="text-right text-sm font-semibold text-foreground">{formatUsd(k.estimatedUsd)}</strong>
         <span>输入 / 输出</span>
         <span className="text-right">{formatTokens(k.usage.input)} / {formatTokens(k.usage.output)}</span>
         <span>缓存读 / 写</span>
@@ -222,8 +218,10 @@ export function AihubPage({ onLogout }: { onLogout: () => void }) {
 
   const keys = data?.keys ?? []
   const available = keys.filter((k) => !k.disabled && !k.limitReached && !isCooling(k)).length
-  // 禁用的 Key 也算：消耗是历史，不随状态消失
-  const consumed = keys.reduce((sum, k) => sum + k.consumedUsd, 0)
+  // 已停用的 Key 也保留历史消耗。官方汇总只包含已匹配的本地 Key。
+  const syncedKeys = keys.filter((k) => k.officialCredits !== null)
+  const pulled = syncedKeys.reduce((sum, k) => sum + (k.officialCredits ?? 0), 0)
+  const estimated = keys.reduce((sum, k) => sum + k.estimatedUsd, 0)
   const tokens = keys.reduce((sum, k) => sum + totalTokens(k.usage), 0)
   const keyValid = key.trim().length >= MIN_KEY_CHARS && !/\s/.test(key.trim())
 
@@ -277,8 +275,12 @@ export function AihubPage({ onLogout }: { onLogout: () => void }) {
             <div className="credential-toolbar__stats" aria-label="Key 统计">
               <span className="credential-toolbar__stat"><span>总数</span><strong>{keys.length}</strong></span>
               <span className="credential-toolbar__stat"><span>可用</span><strong className="text-emerald-600 dark:text-emerald-400">{available}</strong></span>
-              <span className="credential-toolbar__stat" title="所有 Key 的累计消耗之和，含已禁用的 Key；连接控制台的 Key 以官方金额为准">
-                <span>累计消耗</span><strong>{formatUsd(consumed)}</strong>
+              <span className="credential-toolbar__stat" title="已匹配到 AIHub 控制台的本地 Key，含停用 Key 的历史消耗">
+                <span>AIHub 拉取消耗</span><strong>{syncedKeys.length ? formatUsd(pulled) : '未同步'}</strong>
+                {syncedKeys.length > 0 && <span>{syncedKeys.length}/{keys.length} 个 Key</span>}
+              </span>
+              <span className="credential-toolbar__stat" title="经过本地反代且有单价可估算的请求">
+                <span>本地自统计消耗</span><strong>{formatUsd(estimated)}</strong>
               </span>
               <span className="credential-toolbar__stat"><span>累计 token</span><strong>{formatTokens(tokens)}</strong></span>
             </div>

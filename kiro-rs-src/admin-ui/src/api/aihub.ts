@@ -58,6 +58,28 @@ export interface AihubPriceTier {
 export interface AihubModelOverride {
   alias?: string
   contextWindow?: number
+  inputPrice?: number
+  outputPrice?: number
+}
+
+export const AIHUB_TEST_PROTOCOLS = {
+  chat: 'Chat Completions',
+  anthropic: 'Anthropic Messages',
+  responses: 'Responses API',
+} as const
+export type AihubTestProtocol = keyof typeof AIHUB_TEST_PROTOCOLS
+export const DEFAULT_AIHUB_TEST_PROTOCOL: AihubTestProtocol = 'chat'
+
+export interface AihubModelTest {
+  protocol: AihubTestProtocol
+  testedMs: number
+  elapsedMs: number
+  info: {
+    returnedModel: string | null
+    contextWindow: number | null
+    usage: AihubUsage | null
+  } | null
+  error: string | null
 }
 
 export interface AihubCatalogModel {
@@ -74,6 +96,8 @@ export interface AihubCatalogModel {
   inputTiers?: AihubPriceTier[]
   outputTiers?: AihubPriceTier[]
   enabled: boolean
+  custom: boolean
+  test?: AihubModelTest
   override?: AihubModelOverride
 }
 
@@ -127,6 +151,18 @@ export async function setAihubEnabledModels(enabledModelIds: string[]): Promise<
 
 export async function setAihubModelOverrides(overrides: Record<string, AihubModelOverride>): Promise<AihubCatalogResponse> {
   return (await api.put<AihubCatalogResponse>(`${BASE}/models/overrides`, { overrides })).data
+}
+
+export async function addAihubCustomModel(modelName: string, protocol: AihubTestProtocol): Promise<AihubCatalogResponse> {
+  return (await api.post<AihubCatalogResponse>(`${BASE}/models/custom`, { modelName, protocol })).data
+}
+
+export async function testAihubCustomModel(modelName: string, protocol: AihubTestProtocol): Promise<AihubCatalogResponse> {
+  return (await api.post<AihubCatalogResponse>(`${BASE}/models/custom/test`, { modelName, protocol })).data
+}
+
+export async function removeAihubCustomModel(modelName: string): Promise<AihubCatalogResponse> {
+  return (await api.delete<AihubCatalogResponse>(`${BASE}/models/custom`, { data: { modelName } })).data
 }
 
 export function useAihubOfficial() {

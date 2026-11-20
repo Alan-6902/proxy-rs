@@ -6,6 +6,7 @@
 //! 累计消耗以 AIHub 控制台的官方金额为准：同步时记下官方金额与当时的本地估算，
 //! 实时值 = 官方金额 + 同步之后的本地估算增量；从没同步过就只用本地估算。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
-use super::catalog::{CatalogModel, Usage};
+use super::catalog::{CatalogModel, ModelTest, Usage};
 use super::vault::{KeyMap, KeyVault};
 use crate::common::sqlite;
 use crate::kiro::account_store::now_ms;
@@ -23,6 +24,7 @@ use crate::kiro::account_store::now_ms;
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 const ENABLED_MODEL_IDS_KEY: &str = "enabled_model_ids";
 const MODEL_OVERRIDES_KEY: &str = "model_overrides";
+const CUSTOM_MODEL_PREFIX: &str = "model.custom:";
 const CATALOG_CACHE_KEY: &str = "catalog_cache";
 const OFFICIAL_STATUS_KEY: &str = "official_status";
 /// 控制台 Cookie 和 Key 放在同一个钥匙串条目里；Key 的索引是 64 位十六进制哈希，不会撞名
@@ -193,7 +195,7 @@ impl From<&AihubKey> for AihubKeyView {
 }
 
 /// 单个模型的本地配置
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelOverride {
     /// 对外模型名；客户端用这个名字请求时换成 AIHub 的调用名
@@ -202,16 +204,21 @@ pub struct ModelOverride {
     /// `/v1/models` 里报告的上下文窗口（目录不提供，按需手填）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<i64>,
+    /// 自定义模型没有官网单价时使用，单位 USD / 百万 token。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_price: Option<f64>,
 }
 
 impl ModelOverride {
     pub fn is_empty(&self) -> bool {
-        self.alias.is_none() && self.context_window.is_none()
+        self == &Self::default()
     }
 }
 
 /// 调用名 → 配置
-pub type ModelOverrides = std::collections::BTreeMap<String, ModelOverride>;
+pub type ModelOverrides = BTreeMap<String, ModelOverride>;
 
 /// 落盘的目录缓存：启动时官网不可达也能计费
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,20 +511,77 @@ impl AihubStore {
         })
     }
 
-    fn setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
-        let value: Option<String> = self.conn.lock()
+    fn read_setting<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) -> anyhow::Result<Option<T>> {
+        let value: Option<String> = conn
             .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
             .optional()?;
         value.map(|json| serde_json::from_str(&json).with_context(|| format!("读取设置 {key}"))).transpose()
     }
 
-    fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> anyhow::Result<()> {
-        let json = serde_json::to_string(value)?;
-        self.conn.lock().execute(
+    fn setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
+        Self::read_setting(&self.conn.lock(), key)
+    }
+
+    fn write_setting<T: Serialize>(conn: &Connection, key: &str, value: &T) -> anyhow::Result<()> {
+        conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, json],
+            params![key, serde_json::to_string(value)?],
         )?;
         Ok(())
+    }
+
+    fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> anyhow::Result<()> {
+        Self::write_setting(&self.conn.lock(), key, value)
+    }
+
+    pub fn custom_models(&self) -> anyhow::Result<BTreeMap<String, Option<ModelTest>>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT key, value FROM settings WHERE key GLOB ?1")?;
+        let mut rows = stmt.query([format!("{CUSTOM_MODEL_PREFIX}*")])?;
+        let mut models = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            let name = key.strip_prefix(CUSTOM_MODEL_PREFIX).context("自定义模型键无效")?;
+            models.insert(name.to_owned(), serde_json::from_str(&value).context("读取自定义模型测试结果")?);
+        }
+        Ok(models)
+    }
+
+    pub fn has_custom_model(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(self.setting::<Option<ModelTest>>(&format!("{CUSTOM_MODEL_PREFIX}{name}"))?.is_some())
+    }
+
+    pub fn add_custom_model(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(self.conn.lock().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, 'null') ON CONFLICT(key) DO NOTHING",
+            [format!("{CUSTOM_MODEL_PREFIX}{name}")],
+        )? > 0)
+    }
+
+    pub fn save_custom_model_test(&self, name: &str, test: &ModelTest) -> anyhow::Result<bool> {
+        Ok(self.conn.lock().execute(
+            "UPDATE settings SET value = ?2 WHERE key = ?1",
+            params![format!("{CUSTOM_MODEL_PREFIX}{name}"), serde_json::to_string(test)?],
+        )? > 0)
+    }
+
+    pub fn remove_custom_model(&self, name: &str) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if tx.execute("DELETE FROM settings WHERE key = ?1", [format!("{CUSTOM_MODEL_PREFIX}{name}")])? == 0 {
+            return Ok(false);
+        }
+        if let Some(mut ids) = Self::read_setting::<Vec<String>>(&tx, ENABLED_MODEL_IDS_KEY)? {
+            ids.retain(|id| id != name);
+            Self::write_setting(&tx, ENABLED_MODEL_IDS_KEY, &ids)?;
+        }
+        if let Some(mut overrides) = Self::read_setting::<ModelOverrides>(&tx, MODEL_OVERRIDES_KEY)? {
+            overrides.remove(name);
+            Self::write_setting(&tx, MODEL_OVERRIDES_KEY, &overrides)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// None：从没保存过勾选（全部文本模型都进 `/v1/models`）

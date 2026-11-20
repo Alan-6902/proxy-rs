@@ -8,9 +8,9 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::catalog::{self, CatalogModel, Usage};
+use super::catalog::{self, CatalogModel, ModelTest, Usage};
 use super::official::{self, OfficialError, OfficialKeyUsage};
-use super::store::{AihubKey, AihubKeyView, AihubStore, CatalogCache, ModelOverrides, RequestRecord};
+use super::store::{AihubKey, AihubKeyView, AihubStore, CatalogCache, ModelOverride, ModelOverrides, RequestRecord};
 use crate::kiro::account_store::now_ms;
 
 /// 上游地址，按优先级排列：内网优先，外网备用（两者都是明文 HTTP）
@@ -175,10 +175,12 @@ struct Cooldown {
 pub struct CatalogEntry {
     #[serde(flatten)]
     pub model: CatalogModel,
-    /// 是否出现在 `/v1/models`
-    pub enabled: bool,
-    #[serde(skip_serializing_if = "super::store::ModelOverride::is_empty")]
-    pub r#override: super::store::ModelOverride,
+    /// 自定义模型由用户添加，可以重新测试，也可以从本地目录移除。
+    pub custom: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test: Option<ModelTest>,
+    #[serde(skip_serializing_if = "ModelOverride::is_empty")]
+    pub r#override: ModelOverride,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -437,11 +439,27 @@ impl AihubProvider {
         self.catalog.read().as_ref().map(|c| c.models.clone()).unwrap_or_default()
     }
 
-    /// 按调用名或带前缀的别名找目录项（计费用）
+    /// 公开调用名和厂商别名都保留，避免自定义项占用它们。
+    pub fn is_catalog_name(&self, name: &str) -> bool {
+        self.catalog.read().as_ref().is_some_and(|catalog| {
+            catalog.models.iter().any(|model| model.model_name == name || model.alias == name)
+        })
+    }
+
+    /// 有公开定价时优先用官网报价，否则按自定义模型填写的单价估算。
     pub fn priced_model(&self, upstream_model: &str) -> Option<CatalogModel> {
-        self.catalog.read().as_ref()?.models.iter()
-            .find(|m| m.model_name == upstream_model || m.alias == upstream_model)
-            .cloned()
+        let public = self.catalog.read().as_ref().and_then(|catalog| {
+            catalog.models.iter().find(|m| m.model_name == upstream_model || m.alias == upstream_model).cloned()
+        });
+        if public.is_some() {
+            return public;
+        }
+        if !self.store.has_custom_model(upstream_model).ok()? {
+            return None;
+        }
+        let overrides = self.store.model_overrides().ok()?;
+        let prices = overrides.get(upstream_model)?;
+        Some(CatalogModel::custom(upstream_model, prices.input_price, prices.output_price))
     }
 
     /// 客户端请求的模型名换成 AIHub 调用名：命中本地别名就换，否则原样（AIHub 的短名和别名都能直接用）
@@ -456,21 +474,35 @@ impl AihubProvider {
     pub fn catalog_view(&self) -> anyhow::Result<CatalogView> {
         let enabled = self.store.enabled_model_ids()?;
         let overrides = self.store.model_overrides()?;
-        let fetched_ms = self.catalog.read().as_ref().map(|c| c.fetched_ms);
-        let models = self.catalog_models().into_iter().filter(CatalogModel::is_chat).map(|model| CatalogEntry {
-            enabled: enabled.as_ref().is_none_or(|ids| ids.contains(&model.model_name)),
-            r#override: overrides.get(&model.model_name).cloned().unwrap_or_default(),
-            model,
+        let mut custom = self.store.custom_models()?;
+        let (fetched_ms, mut models) = {
+            let catalog = self.catalog.read();
+            match catalog.as_ref() {
+                Some(c) => (Some(c.fetched_ms), c.models.iter().filter(|m| m.is_chat()).cloned().collect()),
+                None => (None, Vec::new()),
+            }
+        };
+        let public_names: std::collections::HashSet<_> = models.iter().map(|m| m.model_name.clone()).collect();
+        models.extend(custom.keys().filter(|name| !public_names.contains(*name)).map(|name| {
+            let prices = overrides.get(name).cloned().unwrap_or_default();
+            CatalogModel::custom(name, prices.input_price, prices.output_price)
+        }));
+        let models = models.into_iter().map(|mut model| {
+            let test = custom.remove(&model.model_name);
+            let r#override = overrides.get(&model.model_name).cloned().unwrap_or_default();
+            // 隐藏新加的内部模型，直到手动勾选。公开目录仍沿用全量展示的默认策略。
+            model.enabled = enabled.as_ref().map_or_else(|| public_names.contains(&model.model_name), |ids| ids.contains(&model.model_name));
+            CatalogEntry { model, custom: test.is_some(), test: test.flatten(), r#override }
         }).collect();
         Ok(CatalogView { models, fetched_ms, last_error: self.catalog_error.lock().clone() })
     }
 
     pub fn public_models(&self) -> Vec<PublicModel> {
         let Ok(view) = self.catalog_view() else { return Vec::new() };
-        view.models.into_iter().filter(|e| e.enabled).map(|e| PublicModel {
-            id: e.r#override.alias.clone().unwrap_or_else(|| e.model.model_name.clone()),
+        view.models.into_iter().filter(|e| e.model.enabled).map(|e| PublicModel {
+            id: e.r#override.alias.unwrap_or_else(|| e.model.model_name.clone()),
             upstream: e.model.model_name,
-            context_window: e.r#override.context_window,
+            context_window: e.r#override.context_window.or_else(|| e.test?.info?.context_window),
         }).collect()
     }
 
@@ -480,7 +512,9 @@ impl AihubProvider {
 
     /// 别名不能重复，也不能和别的模型的调用名撞车（否则请求会被路由到错误的模型）
     pub fn save_model_overrides(&self, overrides: &ModelOverrides) -> Result<(), String> {
-        let names: std::collections::HashSet<String> = self.catalog_models().into_iter().map(|m| m.model_name).collect();
+        let custom = self.store.custom_models().map_err(|e| e.to_string())?;
+        let mut names: std::collections::HashSet<String> = self.catalog_models().into_iter().map(|model| model.model_name).collect();
+        names.extend(custom.keys().cloned());
         let mut seen = std::collections::HashSet::new();
         let mut cleaned = ModelOverrides::new();
         for (name, o) in overrides {
@@ -496,7 +530,13 @@ impl AihubProvider {
             if let Some(w) = o.context_window && w <= 0 {
                 return Err(format!("{name} 的上下文窗口必须大于 0"));
             }
-            let o = super::store::ModelOverride { alias, context_window: o.context_window };
+            if [o.input_price, o.output_price].into_iter().flatten().any(|p| !p.is_finite() || p < 0.0) {
+                return Err(format!("{name} 的单价必须为非负数字"));
+            }
+            if (o.input_price.is_some() || o.output_price.is_some()) && !custom.contains_key(name) {
+                return Err(format!("只有自定义模型可以配置本地计价单价：{name}"));
+            }
+            let o = ModelOverride { alias, ..o.clone() };
             if !o.is_empty() {
                 cleaned.insert(name.clone(), o);
             }
@@ -596,9 +636,13 @@ impl AihubProvider {
         });
     }
 
+    pub fn usage_cost(&self, upstream_model: &str, usage: &Usage) -> Option<f64> {
+        self.priced_model(upstream_model).and_then(|m| m.cost(usage))
+    }
+
     /// 成功请求的记账：按目录单价估算费用
     pub fn settle(self: &Arc<Self>, key_id: i64, upstream_model: &str, usage: Usage, success: bool) {
-        let cost = self.priced_model(upstream_model).and_then(|m| m.cost(&usage));
+        let cost = self.usage_cost(upstream_model, &usage);
         if cost.is_none() && !usage.is_empty() {
             tracing::warn!("AIHub 模型 {upstream_model} 在目录里没有单价，本次只记 token 不记费用");
         }

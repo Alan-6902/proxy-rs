@@ -6,6 +6,7 @@
 //! - `GET /v1/models`
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
@@ -18,9 +19,9 @@ use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
 
-use super::catalog::Usage;
+use super::catalog::{ModelTest, ModelTestInfo, Protocol, Usage, valid_custom_model_id};
 use super::provider::{AihubProvider, Failure, classify, is_business_error};
-use super::store::AihubKey;
+use super::store::{AihubKey, RequestRecord};
 use crate::anthropic::types::{CountTokensRequest, CountTokensResponse, ErrorResponse};
 use crate::token;
 
@@ -35,19 +36,16 @@ const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_FORWARD_HEADERS: [&str; 2] = ["anthropic-version", "anthropic-beta"];
 const SSE_CONTENT_TYPE: &str = "text/event-stream";
 const JSON_CONTENT_TYPE: &str = "application/json";
+// 兼容 Responses 要求的最小输出上限，同时限制测试费用和响应大小。
+const MODEL_TEST_MAX_OUTPUT_TOKENS: u32 = 16;
+const MODEL_TEST_PROMPT: &str = "Reply OK.";
+const MODEL_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MODEL_TEST_RESPONSE_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct AihubState {
     pub api_key: String,
     pub provider: Arc<AihubProvider>,
-}
-
-/// 客户端用的协议：决定上游路径、鉴权头、usage 字段和错误格式
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Protocol {
-    Anthropic,
-    Chat,
-    Responses,
 }
 
 impl Protocol {
@@ -61,7 +59,7 @@ impl Protocol {
 
     /// 从一个 JSON 响应体或 SSE 事件里取 usage
     pub fn usage(self, v: &Value) -> Option<Usage> {
-        let int = |v: &Value| v.as_i64().unwrap_or(0);
+        let int = |v: &Value| v.as_i64().unwrap_or_default().max(0);
         match self {
             Protocol::Anthropic => {
                 let u = [&v["usage"], &v["message"]["usage"]].into_iter().find(|u| u.is_object())?;
@@ -247,6 +245,98 @@ async fn send(
         }
     }
     Err(Failure::Network(format!("连不上 AIHub（{}）", errors.join("；"))))
+}
+
+/// 用指定的上游模型 ID 直接发一次短请求。测试不替换模型名，也不轮流尝试不同的 Key。
+pub async fn test_model(provider: &Arc<AihubProvider>, model: &str, protocol: Protocol) -> ModelTest {
+    let start = Instant::now();
+    let result = tokio::time::timeout(MODEL_TEST_TIMEOUT, request_model_test(provider, model, protocol)).await;
+    let (info, error) = match result {
+        Ok(Ok(info)) => (Some(info), None),
+        Ok(Err(error)) => (None, Some(error)),
+        Err(_) => (None, Some("等待 AIHub 测试响应超时，可稍后重试".into())),
+    };
+    ModelTest {
+        protocol,
+        tested_ms: crate::kiro::account_store::now_ms(),
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        info,
+        error,
+    }
+}
+
+async fn request_model_test(
+    provider: &Arc<AihubProvider>,
+    model: &str,
+    protocol: Protocol,
+) -> Result<ModelTestInfo, String> {
+    let key = provider.candidates().map_err(test_failure)?.into_iter().next()
+        .ok_or_else(|| "没有可用的 AIHub Key".to_owned())?;
+    let messages = json!([{ "role": "user", "content": MODEL_TEST_PROMPT }]);
+    let request = match protocol {
+        Protocol::Chat | Protocol::Anthropic => json!({
+            "model": model, "messages": messages, "max_tokens": MODEL_TEST_MAX_OUTPUT_TOKENS, "stream": false,
+        }),
+        Protocol::Responses => json!({
+            "model": model, "input": MODEL_TEST_PROMPT, "max_output_tokens": MODEL_TEST_MAX_OUTPUT_TOKENS, "stream": false,
+        }),
+    };
+    let request = Bytes::from(request.to_string());
+    let mut response = send(provider, protocol, &key, &HeaderMap::new(), &request).await.map_err(test_failure)?;
+    let status = response.status();
+    let mut raw = BytesMut::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "读取 AIHub 测试响应失败")? {
+        if chunk.len() > MODEL_TEST_RESPONSE_LIMIT - raw.len() {
+            return Err("AIHub 测试响应过大".into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    if !status.is_success() || is_business_error(&value) || protocol.is_error_event(&value) {
+        return Err(test_failure(classify(status.as_u16(), &value, "", None)));
+    }
+    let content = match protocol {
+        Protocol::Chat => &value["choices"],
+        Protocol::Anthropic => &value["content"],
+        Protocol::Responses => &value["output"],
+    };
+    if !content.is_array() || (protocol == Protocol::Responses
+        && matches!(value["status"].as_str(), Some("failed" | "cancelled" | "queued" | "in_progress")))
+    {
+        return Err("AIHub 未返回预期的文本结果，请核对测试协议".into());
+    }
+    let usage = protocol.usage(&value);
+    let recorded_usage = usage.unwrap_or_default();
+    let key_id = key.id;
+    let record = RequestRecord { success: true, usage: recorded_usage, cost: provider.usage_cost(model, &recorded_usage) };
+    // 返回测试结果前落库，页面随后刷新 Key 统计时可以直接拿到这笔用量。
+    let ledger = provider.clone();
+    match tokio::task::spawn_blocking(move || ledger.store().record(key_id, &record)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::error!("AIHub Key #{key_id} 的测试用量写入失败: {e}"),
+        Err(e) => tracing::error!("AIHub Key #{key_id} 的测试记账任务失败: {e}"),
+    }
+    Ok(ModelTestInfo {
+        returned_model: value["model"].as_str()
+            .filter(|id| valid_custom_model_id(id) && !id.contains(&key.secret)).map(str::to_owned),
+        context_window: ["context_window", "context_length"].into_iter()
+            .filter_map(|field| value[field].as_i64()).find(|&count| count > 0),
+        usage,
+    })
+}
+
+/// 上游响应有可能附带凭据或请求内容，测试只落盘分类后的提示。
+fn test_failure(failure: Failure) -> String {
+    match failure {
+        Failure::Client { .. } => "AIHub 拒绝了测试请求，请核对模型 ID、协议和 Key 对该模型的权限",
+        Failure::KeyInvalid(_) => "AIHub 拒绝了当前 Key，请检查 Key 是否有效并有访问权限",
+        Failure::RateLimited { .. } => "AIHub 限流或当前 Key 无权使用该模型，可稍后重试",
+        Failure::Budget(_) => "当前 Key 已超出 AIHub 预算",
+        Failure::Credits(_) => "当前 Key 的 AIHub 积分不足",
+        Failure::Upstream(_) => "AIHub 未能完成测试请求，可稍后重试",
+        Failure::Network(_) => "连接 AIHub 失败，可稍后重试",
+        Failure::NoKeys { .. } => "没有可用的 AIHub Key，请检查 Key 的启用状态、限额和冷却状态",
+    }.into()
 }
 
 /// 一次尝试的结果：要么可以回给客户端，要么是失败

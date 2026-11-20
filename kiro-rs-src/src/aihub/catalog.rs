@@ -10,6 +10,9 @@ use serde_json::Value;
 pub const CATALOG_URL: &str = "https://aihub.yeahmobi.com/api/models/pricing";
 /// 只有文本模型走对话接口，目录里其余类型（图像、视频、向量……）不进 `/v1/models`
 pub const CHAT_MODEL_TYPE: &str = "LLM";
+const CUSTOM_CHANNEL: &str = "CUSTOM";
+/// 与管理页的 ID 输入长度一致。
+pub const MAX_CUSTOM_MODEL_ID_BYTES: usize = 200;
 /// 峰谷分档里的峰时档：时段划分页面上没给，按峰时价估，宁高勿低
 const PEAK_TIER_LABEL: &str = "peak";
 const TOKENS_PER_PRICE_UNIT: f64 = 1_000_000.0;
@@ -74,8 +77,42 @@ fn enabled_default() -> bool {
     true
 }
 
+/// 自定义模型的调用名只接受不含空白的可打印 ASCII，允许渠道前缀、版本和档位后缀。
+pub fn valid_custom_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_CUSTOM_MODEL_ID_BYTES && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// AIHub 支持的三种文本协议。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    Anthropic,
+    #[default]
+    Chat,
+    Responses,
+}
+
+/// 只保存测试返回的模型信息和用量，不保存生成内容或上游错误原文。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTest {
+    pub protocol: Protocol,
+    pub tested_ms: i64,
+    pub elapsed_ms: u64,
+    pub info: Option<ModelTestInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTestInfo {
+    pub returned_model: Option<String>,
+    pub context_window: Option<i64>,
+    pub usage: Option<Usage>,
+}
+
 /// 一次请求的 token 用量，四项互不重叠（`input` 不含缓存读写）
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub input: i64,
@@ -98,7 +135,7 @@ impl Usage {
     }
 
     fn prompt_total(&self) -> i64 {
-        self.input + self.cache_read + self.cache_write
+        self.input.saturating_add(self.cache_read).saturating_add(self.cache_write)
     }
 }
 
@@ -118,6 +155,24 @@ fn tier_price(tiers: &[PriceTier], prompt_tokens: i64, base: Option<f64>) -> Opt
 }
 
 impl CatalogModel {
+    pub fn custom(name: &str, input_price: Option<f64>, output_price: Option<f64>) -> Self {
+        Self {
+            model_name: name.to_owned(),
+            alias: String::new(),
+            model_type: CHAT_MODEL_TYPE.into(),
+            channel: CUSTOM_CHANNEL.into(),
+            is_thinking: false,
+            enabled: false,
+            input_price,
+            output_price,
+            cached_input_price: None,
+            cached_write_price: None,
+            discount: None,
+            input_tiers: vec![],
+            output_tiers: vec![],
+        }
+    }
+
     pub fn is_chat(&self) -> bool {
         self.model_type == CHAT_MODEL_TYPE
     }
@@ -133,7 +188,8 @@ impl CatalogModel {
             + usage.output as f64 * output
             + usage.cache_read as f64 * cache_read
             + usage.cache_write as f64 * cache_write;
-        Some(raw / TOKENS_PER_PRICE_UNIT * self.discount.unwrap_or(1.0))
+        let cost = raw / TOKENS_PER_PRICE_UNIT * self.discount.unwrap_or(1.0);
+        (cost.is_finite() && cost >= 0.0).then_some(cost)
     }
 }
 

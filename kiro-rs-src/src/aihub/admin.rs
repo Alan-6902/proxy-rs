@@ -14,6 +14,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+use super::catalog::{MAX_CUSTOM_MODEL_ID_BYTES, Protocol, valid_custom_model_id};
+use super::handlers::test_model;
 use super::provider::AihubProvider;
 use super::store::ModelOverrides;
 use crate::admin::types::{AdminErrorResponse, SuccessResponse};
@@ -71,6 +73,14 @@ struct SetModelsRequest {
 #[derive(Deserialize)]
 struct SetOverridesRequest {
     overrides: ModelOverrides,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomModelRequest {
+    model_name: String,
+    #[serde(default)]
+    protocol: Protocol,
 }
 
 async fn admin_auth(State(state): State<AdminState>, request: Request<Body>, next: Next) -> Response {
@@ -271,6 +281,47 @@ async fn set_model_overrides(State(state): State<AdminState>, Json(p): Json<SetO
     }
 }
 
+async fn add_custom_model(State(state): State<AdminState>, Json(p): Json<CustomModelRequest>) -> Response {
+    let name = p.model_name.trim();
+    if !valid_custom_model_id(name) {
+        return bad_request(format!("模型 ID 必须为 1–{MAX_CUSTOM_MODEL_ID_BYTES} 个不含空白的 ASCII 字符"));
+    }
+    if state.provider.is_catalog_name(name) || state.provider.resolve_model(name) != name {
+        return bad_request("目录中已有这个模型 ID 或别名");
+    }
+    match state.provider.store().add_custom_model(name) {
+        Ok(true) => run_custom_model_test(state, name, p.protocol).await,
+        Ok(false) => bad_request("这个自定义模型已经添加过了"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn retest_custom_model(State(state): State<AdminState>, Json(p): Json<CustomModelRequest>) -> Response {
+    let name = p.model_name.trim();
+    match state.provider.store().has_custom_model(name) {
+        Ok(true) => run_custom_model_test(state, name, p.protocol).await,
+        Ok(false) => bad_request("请先添加这个自定义模型"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn run_custom_model_test(state: AdminState, name: &str, protocol: Protocol) -> Response {
+    let test = test_model(&state.provider, name, protocol).await;
+    match state.provider.store().save_custom_model_test(name, &test) {
+        Ok(true) => list_models(State(state)).await,
+        Ok(false) => bad_request("这个自定义模型已移除"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn remove_custom_model(State(state): State<AdminState>, Json(p): Json<CustomModelRequest>) -> Response {
+    match state.provider.store().remove_custom_model(p.model_name.trim()) {
+        Ok(true) => list_models(State(state)).await,
+        Ok(false) => bad_request("没有这个自定义模型"),
+        Err(e) => internal(e),
+    }
+}
+
 async fn refresh_models(State(state): State<AdminState>) -> Response {
     match state.provider.refresh_catalog().await {
         Ok(_) => list_models(State(state)).await,
@@ -298,6 +349,8 @@ pub fn create_admin_router(admin_api_key: impl Into<String>, provider: Arc<Aihub
         .route("/models", get(list_models).put(set_models))
         .route("/models/overrides", put(set_model_overrides))
         .route("/models/refresh", post(refresh_models))
+        .route("/models/custom", post(add_custom_model).delete(remove_custom_model))
+        .route("/models/custom/test", post(retest_custom_model))
         .route("/official", get(get_official))
         .route("/official/cookie", put(set_official_cookie).delete(clear_official_cookie))
         .route("/official/sync", post(sync_official))

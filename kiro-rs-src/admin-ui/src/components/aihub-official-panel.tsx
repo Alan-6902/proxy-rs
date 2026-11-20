@@ -74,16 +74,16 @@ export function AihubOfficialPanel() {
           官方用量
           <span className="text-xs font-normal text-muted-foreground">
             {!data?.cookieSet
-              ? '未连接控制台，累计消耗为本地估算'
+              ? (data?.syncedMs ? '已断开控制台，保留上次拉取结果' : '未连接控制台')
               : data.expired
-                ? '登录已过期，暂用「上次官方数 + 本地增量」'
+                ? '登录已过期，显示上次拉取结果'
                 : `已连接${data.email ? ` ${data.email}` : ''} · ${ago(data.syncedMs)}同步`}
           </span>
         </div>
         {data?.creditsBalance !== null && data?.creditsBalance !== undefined && (
-          <div className="flex gap-4 text-xs tabular-nums text-muted-foreground">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
             <span>账户余额 <strong className="text-sm text-foreground">{usd(data.creditsBalance)}</strong></span>
-            <span>官方已用 <strong className="text-sm text-foreground">{usd(data.totalCreditsUsed)}</strong></span>
+            <span>账户拉取消耗 <strong className="text-sm text-foreground">{usd(data.totalCreditsUsed)}</strong></span>
             <span>对上 {data.matchedKeys} 个 Key</span>
           </div>
         )}

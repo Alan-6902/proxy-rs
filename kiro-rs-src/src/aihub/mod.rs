@@ -82,6 +82,10 @@ mod tests {
     use axum::http::HeaderMap;
     use serde_json::{Value, json};
 
+    const INTERNAL_MODEL: &str = "team/private-chat:canary";
+    const REPORTED_MODEL: &str = "upstream/private-chat-2026";
+    const INTERNAL_CONTEXT: i64 = 32_768;
+
     /// 假 AIHub：按请求里的 Key 决定行为，记录收到的模型名
     async fn fake_aihub() -> (String, tokio::task::JoinHandle<()>, Arc<parking_lot::Mutex<Vec<String>>>) {
         let seen: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
@@ -97,6 +101,15 @@ mod tests {
                 if body["model"] == "bad-model" {
                     return Json(json!({"error":true,"code":"INVALID_ARGUMENT","message":"Unknown model"})).into_response();
                 }
+                if body["model"] == INTERNAL_MODEL {
+                    if body["messages"][0]["content"] == "Reply OK." {
+                        assert_eq!(body["max_tokens"], 16);
+                        assert_eq!(body["stream"], false);
+                    }
+                    return Json(json!({"model":REPORTED_MODEL,"context_window":INTERNAL_CONTEXT,
+                        "choices":[{"message":{"content":"ok"}}],
+                        "usage":{"prompt_tokens":6,"completion_tokens":2}})).into_response();
+                }
                 if body["stream"] == true {
                     assert_eq!(body["stream_options"]["include_usage"], true);
                     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
@@ -110,6 +123,12 @@ mod tests {
         let messages = |headers: HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["x-api-key"], "sk-good-1111");
             assert_eq!(headers["anthropic-version"], "2023-06-01");
+            if body["model"] == INTERNAL_MODEL {
+                assert_eq!(body["max_tokens"], 16);
+                return Json(json!({"model":REPORTED_MODEL,"context_length":INTERNAL_CONTEXT,
+                    "content":[{"type":"text","text":"OK"}],
+                    "usage":{"input_tokens":6,"output_tokens":2}})).into_response();
+            }
             let sse = format!("event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"model\":{},\"usage\":{{\"input_tokens\":1000000,\"output_tokens\":1}}}}}}\n\n\
                 event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":1000000}}}}\n\n\
                 event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", body["model"]);
@@ -239,6 +258,101 @@ mod tests {
 
         server.abort();
         fake.abort();
+        let trash = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::rename(&directory, trash.join(directory.file_name().unwrap())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_models_can_be_tested_published_and_metered_separately() {
+        let directory = std::env::temp_dir().join(format!("aihub-custom-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let db = directory.join(DEFAULT_DB_FILE_NAME);
+        let vault = Arc::new(vault::MemoryVault::default());
+        let store = Arc::new(AihubStore::open_or_create(&db, vault.clone()).unwrap());
+        store.set_catalog_cache(&catalog()).unwrap();
+        let (fake_url, fake, seen) = fake_aihub().await;
+        let provider = Arc::new(AihubProvider::with_upstreams(store.clone(), vec![
+            Upstream { label: "测试".into(), base_url: fake_url },
+        ]).unwrap());
+        let app = create_service_router("test-api-key", Some("test-admin-key"), provider.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let admin = |method, path: &str| client.request(method, format!("{url}/api/admin/aihub{path}"))
+            .header("x-api-key", "test-admin-key");
+        let model_body = json!({"modelName": INTERNAL_MODEL});
+        let custom_entry = |view: &Value| view["models"].as_array().unwrap().iter()
+            .find(|m| m["modelName"] == INTERNAL_MODEL).unwrap().clone();
+        let public_models = || client.get(format!("{url}/v1/models")).bearer_auth("test-api-key");
+
+        assert_eq!(client.post(format!("{url}/api/admin/aihub/models/custom"))
+            .bearer_auth("test-api-key").json(&model_body).send().await.unwrap().status(), 401);
+        for model in ["alibaba/qwen-plus", "contains a space"] {
+            assert_eq!(admin(reqwest::Method::POST, "/models/custom").json(&json!({"modelName": model}))
+                .send().await.unwrap().status(), 400);
+        }
+        let added: Value = admin(reqwest::Method::POST, "/models/custom").json(&model_body)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let entry = custom_entry(&added);
+        assert_eq!(entry["custom"], true);
+        assert_eq!(entry["enabled"], false);
+        assert!(entry["test"]["error"].as_str().unwrap().contains("没有可用的 AIHub Key"));
+        assert!(seen.lock().is_empty());
+        assert_eq!(admin(reqwest::Method::POST, "/models/custom").json(&model_body)
+            .send().await.unwrap().status(), 400);
+        let public: Value = public_models().send().await.unwrap().json().await.unwrap();
+        assert_eq!(public["data"].as_array().unwrap().len(), 1);
+
+        let key_id = store.add("sk-good-1111", None).unwrap().unwrap();
+        let tested: Value = admin(reqwest::Method::POST, "/models/custom/test").json(&model_body)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let entry = custom_entry(&tested);
+        assert_eq!(entry["test"]["info"]["returnedModel"], REPORTED_MODEL);
+        assert_eq!(entry["test"]["info"]["usage"]["input"], 6);
+        assert_eq!(store.get(key_id).unwrap().unwrap().unpriced_count, 1);
+        assert_eq!(seen.lock().len(), 1);
+
+        let settings = json!({"overrides":{(INTERNAL_MODEL):{"alias":"my-private","inputPrice":1.0,"outputPrice":2.0}}});
+        admin(reqwest::Method::PUT, "/models/overrides").json(&settings)
+            .send().await.unwrap().error_for_status().unwrap();
+        admin(reqwest::Method::PUT, "/models").json(&json!({"enabledModelIds":[INTERNAL_MODEL]}))
+            .send().await.unwrap().error_for_status().unwrap();
+        let public: Value = public_models().send().await.unwrap().json().await.unwrap();
+        assert_eq!(public["data"].as_array().unwrap().len(), 1);
+        assert_eq!(public["data"][0]["id"], "my-private");
+        assert_eq!(public["data"][0]["context_window"], INTERNAL_CONTEXT);
+
+        store.apply_official(key_id, 0.25, crate::kiro::account_store::now_ms()).unwrap();
+        let retested: Value = admin(reqwest::Method::POST, "/models/custom/test")
+            .json(&json!({"modelName": INTERNAL_MODEL,"protocol":"anthropic"}))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(custom_entry(&retested)["test"]["protocol"], "anthropic");
+        let keys: Value = admin(reqwest::Method::GET, "/keys").send().await.unwrap().json().await.unwrap();
+        let key = &keys["keys"][0];
+        assert_eq!(key["officialCredits"], 0.25);
+        assert!((key["estimatedUsd"].as_f64().unwrap() - 0.00001).abs() < 1e-12);
+        assert_eq!(key["usage"]["output"], 4);
+        assert_eq!(provider.resolve_model("my-private"), INTERNAL_MODEL);
+        let reopened = AihubStore::open_or_create(&db, vault).unwrap();
+        let saved = reopened.custom_models().unwrap();
+        assert_eq!(saved[INTERNAL_MODEL].as_ref().unwrap().info.as_ref().unwrap().context_window, Some(INTERNAL_CONTEXT));
+        drop(reopened);
+
+        admin(reqwest::Method::DELETE, "/models/custom").json(&model_body)
+            .send().await.unwrap().error_for_status().unwrap();
+        assert!(!store.has_custom_model(INTERNAL_MODEL).unwrap());
+        assert_eq!(provider.resolve_model("my-private"), "my-private");
+        assert!(store.enabled_model_ids().unwrap().unwrap().is_empty());
+        assert_eq!(store.get(key_id).unwrap().unwrap().usage.output, 4);
+
+        server.abort();
+        fake.abort();
+        let _ = server.await;
+        let _ = fake.await;
+        drop(provider);
+        drop(store);
         let trash = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash");
         std::fs::create_dir_all(&trash).unwrap();
         std::fs::rename(&directory, trash.join(directory.file_name().unwrap())).unwrap();

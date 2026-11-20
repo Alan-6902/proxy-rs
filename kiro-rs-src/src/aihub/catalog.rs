@@ -111,6 +111,44 @@ pub struct ModelTestInfo {
     pub usage: Option<Usage>,
 }
 
+/// 针对同一个上游模型 ID 查到的规格和报价。未知值留空。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelMetadata {
+    pub context_window: Option<i64>,
+    pub pricing: Option<CatalogModel>,
+}
+
+pub fn reported_context_window(row: &Value) -> Option<i64> {
+    ["max_input_tokens", "maxInputTokens", "context_window", "contextWindow", "context_length", "contextLength"]
+        .into_iter().filter_map(|field| row[field].as_i64()).filter(|&tokens| tokens > 0).min()
+}
+
+/// 兼容模型详情和列表，只采信精确 ID / 别名。公开价形状中的 TOKEN/USD 表示美元每百万 token。
+pub fn gateway_model_metadata(body: &Value, name: &str) -> Option<ModelMetadata> {
+    let matches = |row: &&Value| {
+        ["id", "modelName", "alias"].into_iter().any(|field| row[field].as_str() == Some(name))
+    };
+    let data = body.get("data").unwrap_or(body);
+    let row = match data.as_array().or_else(|| data["models"].as_array()) {
+        Some(rows) => rows.iter().find(matches)?,
+        None => std::iter::once(data).find(matches)?,
+    };
+    let context_window = reported_context_window(row);
+    let pricing = (|| {
+        if row["currency"] != "USD" || row["chargingMethod"] != "TOKEN" {
+            return None;
+        }
+        let price = |field: &str| row[field].as_f64().filter(|&v| v.is_finite() && v >= 0.0);
+        let mut model = CatalogModel::custom(name, Some(price("inputPrice")?), Some(price("outputPrice")?));
+        model.cached_input_price = price("cachedInputPrice");
+        model.cached_write_price = price("cachedWritePrice");
+        model.discount = price("discount");
+        Some(model)
+    })();
+    (context_window.is_some() || pricing.is_some()).then_some(ModelMetadata { context_window, pricing })
+}
+
 /// 一次请求的 token 用量，四项互不重叠（`input` 不含缓存读写）
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,6 +243,18 @@ pub fn parse_catalog(body: &Value) -> anyhow::Result<Vec<CatalogModel>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_metadata_requires_the_exact_route_and_an_explicit_price_unit() {
+        let body = serde_json::json!({"data":[
+            {"id":"provider/opus","max_input_tokens":1000000,"currency":"USD","chargingMethod":"TOKEN","inputPrice":4,"outputPrice":20},
+            {"id":"internal/opus","max_input_tokens":200000,"inputPrice":7,"outputPrice":29},
+        ]});
+        let row = gateway_model_metadata(&body, "internal/opus").unwrap();
+        assert_eq!(row.context_window, Some(200_000));
+        assert!(row.pricing.is_none());
+        assert!(gateway_model_metadata(&body, "opus").is_none());
+    }
 
     fn model(json: Value) -> CatalogModel {
         serde_json::from_value(json).unwrap()

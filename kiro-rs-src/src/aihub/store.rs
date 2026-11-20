@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
-use super::catalog::{CatalogModel, ModelTest, Usage};
+use super::catalog::{CatalogModel, ModelMetadata, ModelTest, Usage};
 use super::vault::{KeyMap, KeyVault};
 use crate::common::sqlite;
 use crate::kiro::account_store::now_ms;
@@ -25,6 +25,7 @@ const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 const ENABLED_MODEL_IDS_KEY: &str = "enabled_model_ids";
 const MODEL_OVERRIDES_KEY: &str = "model_overrides";
 const CUSTOM_MODEL_PREFIX: &str = "model.custom:";
+const MODEL_METADATA_PREFIX: &str = "model.metadata:";
 const CATALOG_CACHE_KEY: &str = "catalog_cache";
 const OFFICIAL_STATUS_KEY: &str = "official_status";
 /// 控制台 Cookie 和 Key 放在同一个钥匙串条目里；Key 的索引是 64 位十六进制哈希，不会撞名
@@ -534,18 +535,45 @@ impl AihubStore {
         Self::write_setting(&self.conn.lock(), key, value)
     }
 
-    pub fn custom_models(&self) -> anyhow::Result<BTreeMap<String, Option<ModelTest>>> {
+    fn prefixed_settings<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> anyhow::Result<BTreeMap<String, T>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare("SELECT key, value FROM settings WHERE key GLOB ?1")?;
-        let mut rows = stmt.query([format!("{CUSTOM_MODEL_PREFIX}*")])?;
-        let mut models = BTreeMap::new();
+        let mut rows = stmt.query([format!("{prefix}*")])?;
+        let mut values = BTreeMap::new();
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
             let value: String = row.get(1)?;
-            let name = key.strip_prefix(CUSTOM_MODEL_PREFIX).context("自定义模型键无效")?;
-            models.insert(name.to_owned(), serde_json::from_str(&value).context("读取自定义模型测试结果")?);
+            let name = key.strip_prefix(prefix).context("模型设置键无效")?;
+            values.insert(name.to_owned(), serde_json::from_str(&value).context("读取模型设置")?);
         }
-        Ok(models)
+        Ok(values)
+    }
+
+    pub fn custom_models(&self) -> anyhow::Result<BTreeMap<String, Option<ModelTest>>> {
+        self.prefixed_settings(CUSTOM_MODEL_PREFIX)
+    }
+
+    pub fn custom_metadata(&self) -> anyhow::Result<BTreeMap<String, ModelMetadata>> {
+        self.prefixed_settings(MODEL_METADATA_PREFIX)
+    }
+
+    pub fn model_metadata(&self, name: &str) -> anyhow::Result<Option<ModelMetadata>> {
+        self.setting(&format!("{MODEL_METADATA_PREFIX}{name}"))
+    }
+
+    pub fn save_model_metadata(&self, name: &str, metadata: ModelMetadata) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        if Self::read_setting::<Option<ModelTest>>(&conn, &format!("{CUSTOM_MODEL_PREFIX}{name}"))?.is_none() {
+            return Ok(false);
+        }
+        let key = format!("{MODEL_METADATA_PREFIX}{name}");
+        let prior = Self::read_setting::<ModelMetadata>(&conn, &key)?.unwrap_or_default();
+        let metadata = ModelMetadata {
+            context_window: metadata.context_window.or(prior.context_window),
+            pricing: metadata.pricing.or(prior.pricing),
+        };
+        Self::write_setting(&conn, &key, &metadata)?;
+        Ok(true)
     }
 
     pub fn has_custom_model(&self, name: &str) -> anyhow::Result<bool> {
@@ -572,6 +600,7 @@ impl AihubStore {
         if tx.execute("DELETE FROM settings WHERE key = ?1", [format!("{CUSTOM_MODEL_PREFIX}{name}")])? == 0 {
             return Ok(false);
         }
+        tx.execute("DELETE FROM settings WHERE key = ?1", [format!("{MODEL_METADATA_PREFIX}{name}")])?;
         if let Some(mut ids) = Self::read_setting::<Vec<String>>(&tx, ENABLED_MODEL_IDS_KEY)? {
             ids.retain(|id| id != name);
             Self::write_setting(&tx, ENABLED_MODEL_IDS_KEY, &ids)?;

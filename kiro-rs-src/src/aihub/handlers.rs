@@ -19,7 +19,7 @@ use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
 
-use super::catalog::{ModelTest, ModelTestInfo, Protocol, Usage, valid_custom_model_id};
+use super::catalog::{ModelTest, ModelTestInfo, Protocol, Usage, reported_context_window, valid_custom_model_id};
 use super::provider::{AihubProvider, Failure, classify, is_business_error};
 use super::store::{AihubKey, RequestRecord};
 use crate::anthropic::types::{CountTokensRequest, CountTokensResponse, ErrorResponse};
@@ -319,8 +319,7 @@ async fn request_model_test(
     Ok(ModelTestInfo {
         returned_model: value["model"].as_str()
             .filter(|id| valid_custom_model_id(id) && !id.contains(&key.secret)).map(str::to_owned),
-        context_window: ["context_window", "context_length"].into_iter()
-            .filter_map(|field| value[field].as_i64()).find(|&count| count > 0),
+        context_window: reported_context_window(&value),
         usage,
     })
 }

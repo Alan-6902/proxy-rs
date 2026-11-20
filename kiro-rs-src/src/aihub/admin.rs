@@ -306,8 +306,35 @@ async fn retest_custom_model(State(state): State<AdminState>, Json(p): Json<Cust
 }
 
 async fn run_custom_model_test(state: AdminState, name: &str, protocol: Protocol) -> Response {
+    if let Some(metadata) = state.provider.fetch_model_metadata(name).await {
+        match state.provider.store().save_model_metadata(name, metadata) {
+            Ok(true) => {}
+            Ok(false) => return bad_request("这个自定义模型已移除"),
+            Err(e) => return internal(e),
+        }
+    }
     let test = test_model(&state.provider, name, protocol).await;
     match state.provider.store().save_custom_model_test(name, &test) {
+        Ok(true) => list_models(State(state)).await,
+        Ok(false) => bad_request("这个自定义模型已移除"),
+        Err(e) => internal(e),
+    }
+}
+
+/// 为已添加的模型读取上游资料，无需重新发起收费测试。
+async fn refresh_custom_model_metadata(State(state): State<AdminState>, Json(p): Json<CustomModelRequest>) -> Response {
+    let name = p.model_name.trim();
+    match state.provider.store().has_custom_model(name) {
+        Ok(true) => {}
+        Ok(false) => return bad_request("请先添加这个自定义模型"),
+        Err(e) => return internal(e),
+    }
+    let Some(metadata) = state.provider.fetch_model_metadata(name).await else {
+        return (StatusCode::BAD_GATEWAY, Json(AdminErrorResponse::api_error(
+            "未从 AIHub 取得此模型的规格或报价，请检查可用 Key 和上游连接。",
+        ))).into_response();
+    };
+    match state.provider.store().save_model_metadata(name, metadata) {
         Ok(true) => list_models(State(state)).await,
         Ok(false) => bad_request("这个自定义模型已移除"),
         Err(e) => internal(e),
@@ -351,6 +378,7 @@ pub fn create_admin_router(admin_api_key: impl Into<String>, provider: Arc<Aihub
         .route("/models/refresh", post(refresh_models))
         .route("/models/custom", post(add_custom_model).delete(remove_custom_model))
         .route("/models/custom/test", post(retest_custom_model))
+        .route("/models/custom/metadata", post(refresh_custom_model_metadata))
         .route("/official", get(get_official))
         .route("/official/cookie", put(set_official_cookie).delete(clear_official_cookie))
         .route("/official/sync", post(sync_official))

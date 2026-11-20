@@ -106,7 +106,7 @@ mod tests {
                         assert_eq!(body["max_tokens"], 16);
                         assert_eq!(body["stream"], false);
                     }
-                    return Json(json!({"model":REPORTED_MODEL,"context_window":INTERNAL_CONTEXT,
+                    return Json(json!({"model":REPORTED_MODEL,
                         "choices":[{"message":{"content":"ok"}}],
                         "usage":{"prompt_tokens":6,"completion_tokens":2}})).into_response();
                 }
@@ -134,7 +134,15 @@ mod tests {
                 event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", body["model"]);
             ([("content-type", "text/event-stream")], sse).into_response()
         };
+        let list_models = |headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer sk-good-1111");
+            Json(json!({"object":"list","data":[
+                {"id": INTERNAL_MODEL, "max_input_tokens": INTERNAL_CONTEXT, "currency": "USD", "chargingMethod": "TOKEN", "inputPrice": 3, "outputPrice": 15},
+                {"id": "public/other", "max_input_tokens": 1000000}
+            ]}))
+        };
         let app = Router::new()
+            .route("/v1/models", get(list_models))
             .route("/v1/chat/completions", post(chat))
             .route("/v1/messages", post(messages));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -306,12 +314,22 @@ mod tests {
         assert_eq!(public["data"].as_array().unwrap().len(), 1);
 
         let key_id = store.add("sk-good-1111", None).unwrap().unwrap();
+        let metadata: Value = admin(reqwest::Method::POST, "/models/custom/metadata").json(&model_body)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert!(seen.lock().is_empty(), "只查询模型资料时不发推理请求");
+        assert_eq!(custom_entry(&metadata)["contextWindow"], INTERNAL_CONTEXT);
+        assert_eq!(custom_entry(&metadata)["hasUpstreamPrice"], true);
+        assert_eq!(custom_entry(&metadata)["inputPrice"], 3.0);
+        assert_eq!(custom_entry(&metadata)["outputPrice"], 15.0);
+
         let tested: Value = admin(reqwest::Method::POST, "/models/custom/test").json(&model_body)
             .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         let entry = custom_entry(&tested);
         assert_eq!(entry["test"]["info"]["returnedModel"], REPORTED_MODEL);
         assert_eq!(entry["test"]["info"]["usage"]["input"], 6);
-        assert_eq!(store.get(key_id).unwrap().unwrap().unpriced_count, 1);
+        let first = store.get(key_id).unwrap().unwrap();
+        assert_eq!(first.unpriced_count, 0);
+        assert!((first.consumed_usd - 0.000048).abs() < 1e-12);
         assert_eq!(seen.lock().len(), 1);
 
         let settings = json!({"overrides":{(INTERNAL_MODEL):{"alias":"my-private","inputPrice":1.0,"outputPrice":2.0}}});
@@ -332,7 +350,7 @@ mod tests {
         let keys: Value = admin(reqwest::Method::GET, "/keys").send().await.unwrap().json().await.unwrap();
         let key = &keys["keys"][0];
         assert_eq!(key["officialCredits"], 0.25);
-        assert!((key["estimatedUsd"].as_f64().unwrap() - 0.00001).abs() < 1e-12);
+        assert!((key["estimatedUsd"].as_f64().unwrap() - 0.000058).abs() < 1e-12);
         assert_eq!(key["usage"]["output"], 4);
         assert_eq!(provider.resolve_model("my-private"), INTERNAL_MODEL);
         let reopened = AihubStore::open_or_create(&db, vault).unwrap();

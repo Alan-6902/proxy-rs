@@ -18,6 +18,7 @@ import {
   addAihubCustomModel,
   getAihubCatalog,
   refreshAihubCatalog,
+  refreshAihubModelMetadata,
   removeAihubCustomModel,
   setAihubEnabledModels,
   setAihubModelOverrides,
@@ -44,6 +45,7 @@ interface Draft {
 
 type CustomAction =
   | { kind: 'add' | 'test'; modelName: string; protocol: AihubTestProtocol }
+  | { kind: 'metadata'; modelName: string }
   | { kind: 'remove'; modelName: string }
 
 const toDraft = (o?: AihubModelOverride): Draft => ({
@@ -79,8 +81,8 @@ const price = (n?: number) => {
 /** 「输入 $x · 输出 $y / 百万 token」，有阶梯或折扣时附注 */
 function PriceText({ m }: { m: AihubCatalogModel }) {
   const tiered = (m.inputTiers?.length ?? 0) > 1
-  if (m.custom && (m.inputPrice === undefined || m.outputPrice === undefined)) {
-    return <span className="text-xs text-muted-foreground">单价未配置</span>
+  if (m.custom && m.inputPrice === undefined && m.outputPrice === undefined) {
+    return <span className="text-xs text-muted-foreground">上游单价未取得</span>
   }
   return (
     <span className="text-xs tabular-nums text-muted-foreground" title="单价 USD / 百万 token">
@@ -136,7 +138,6 @@ function CustomModelTest({ model, busy, pending, onAction }: {
           <dl className="grid gap-x-4 gap-y-1 text-muted-foreground sm:grid-cols-2">
             <div className="break-all"><dt className="inline">上游模型 </dt><dd className="inline font-mono text-foreground">{info.returnedModel ?? '未返回'}</dd></div>
             <div><dt className="inline">耗时 </dt><dd className="inline tabular-nums">{test.elapsedMs.toLocaleString()} ms</dd></div>
-            <div><dt className="inline">上下文 </dt><dd className="inline tabular-nums">{info.contextWindow?.toLocaleString() ?? '未返回'}</dd></div>
             <div><dt className="inline">输入 / 输出 Token </dt><dd className="inline tabular-nums">{usage ? `${(usage.input + usage.cacheRead + usage.cacheWrite).toLocaleString()} / ${usage.output.toLocaleString()}` : '未返回'}</dd></div>
           </dl>
         )}
@@ -215,11 +216,13 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
   const custom = useMutation({
     mutationFn: (action: CustomAction) => {
       if (action.kind === 'remove') return removeAihubCustomModel(action.modelName)
+      if (action.kind === 'metadata') return refreshAihubModelMetadata(action.modelName)
       const request = action.kind === 'add' ? addAihubCustomModel : testAihubCustomModel
       return request(action.modelName, action.protocol)
     },
     onSuccess: (catalog, action) => {
       onSaved(catalog)
+      if (action.kind === 'metadata') toast.success('已读取 AIHub 模型资料')
       if (action.kind === 'add') {
         setAdding(false)
         setModelName('')
@@ -246,7 +249,7 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
       void queryClient.invalidateQueries({ queryKey: AIHUB_CATALOG_KEY })
     },
     onSettled: (_data, _error, action) => {
-      if (action.kind !== 'remove') void queryClient.invalidateQueries({ queryKey: AIHUB_KEYS_KEY })
+      if (action.kind === 'add' || action.kind === 'test') void queryClient.invalidateQueries({ queryKey: AIHUB_KEYS_KEY })
     },
   })
 
@@ -383,6 +386,9 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
                       const changeDraft = (patch: Partial<Draft>) => setDrafts((previous) => new Map(previous).set(m.modelName, { ...draft, ...patch }))
                       const isOpen = expanded === m.modelName
                       const alias = draft.alias.trim()
+                      const contextWindow = draft.contextWindow && validWindow(draft.contextWindow) ? Number(draft.contextWindow) : m.contextWindow
+                      const manualPrice = m.channel === CUSTOM_CHANNEL && (m.override?.inputPrice !== undefined || m.override?.outputPrice !== undefined)
+                      const readingMetadata = custom.isPending && custom.variables?.kind === 'metadata' && custom.variables.modelName === m.modelName
                       const id = `aihub-model-${m.modelName}`
                       return (
                         <div key={m.modelName} className="rounded-lg border bg-background px-3 py-2 transition-colors hover:border-foreground/20">
@@ -398,9 +404,9 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
                                 {channelLabel(m.channel)}{m.alias && ` · ${m.alias}`}
                                 {m.custom && <> · <span className={m.test?.info ? 'text-emerald-600 dark:text-emerald-400' : m.test?.error ? 'text-destructive' : ''}>{m.test?.info ? '测试通过' : m.test?.error ? '测试未通过' : '待测试'}</span></>}
                                 {m.isThinking && <span className="ml-1.5 rounded bg-muted px-1 py-0.5 text-[10px]">思考</span>}
-                                {draft.contextWindow && validWindow(draft.contextWindow) && (
+                                {contextWindow !== undefined && (
                                   <span className="ml-1.5 rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">
-                                    上下文 {Number(draft.contextWindow).toLocaleString()}
+                                    上下文 {contextWindow.toLocaleString()}
                                   </span>
                                 )}
                               </span>
@@ -418,23 +424,50 @@ export function AihubModelDialog({ open, onOpenChange }: { open: boolean; onOpen
                                 <Input id={`${id}-alias`} className="h-9 font-mono" placeholder={m.modelName} value={draft.alias} maxLength={MAX_ALIAS_CHARS}
                                   disabled={busy} onChange={(e) => changeDraft({ alias: e.target.value })} />
                               </div>
-                              <div className="space-y-1">
-                                <label htmlFor={`${id}-window`} className="text-xs text-muted-foreground">上下文窗口（tokens，可空）</label>
-                                <Input id={`${id}-window`} className="h-9 tabular-nums" inputMode="numeric" placeholder={String(m.test?.info?.contextWindow ?? '如 200000')}
-                                  value={draft.contextWindow} aria-invalid={!validWindow(draft.contextWindow)}
-                                  disabled={busy} onChange={(e) => changeDraft({ contextWindow: e.target.value.replace(/\D/g, '') })} />
-                              </div>
-                              {m.custom && m.channel === CUSTOM_CHANNEL && <>
-                                {([['inputPrice', '输入单价'], ['outputPrice', '输出单价']] as const).map(([field, label]) => (
-                                  <div key={field} className="space-y-1">
-                                    <label htmlFor={`${id}-${field}`} className="text-xs text-muted-foreground">{label}（USD / 百万 Token）</label>
-                                    <Input id={`${id}-${field}`} className="h-9 tabular-nums" inputMode="decimal" placeholder="未配置"
-                                      value={draft[field]} aria-invalid={!validPrice(draft[field])}
-                                      disabled={busy} onChange={(e) => changeDraft({ [field]: e.target.value })} />
-                                  </div>
-                                ))}
-                                <p className="text-xs text-muted-foreground">填齐输入和输出单价后可本地估算后续请求的费用。</p>
-                              </>}
+                              {m.custom && (
+                                <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
+                                  <dl className="space-y-2 text-xs">
+                                    <div>
+                                      <dt className="text-muted-foreground">上下文窗口</dt>
+                                      <dd className="mt-0.5 font-medium tabular-nums">
+                                        {contextWindow === undefined ? '上游未提供' : `${contextWindow.toLocaleString()} Tokens`}
+                                        {contextWindow !== undefined && <span className="ml-2 font-normal text-muted-foreground">{draft.contextWindow ? '手动覆盖' : 'AIHub 返回'}</span>}
+                                      </dd>
+                                    </div>
+                                    <div>
+                                      <dt className="text-muted-foreground">单价（USD / 百万 Token）</dt>
+                                      <dd className="mt-0.5">
+                                        <PriceText m={m} />
+                                        {(manualPrice || m.hasUpstreamPrice) && <span className="ml-2 text-muted-foreground">{manualPrice ? '手动覆盖' : 'AIHub 报价'}</span>}
+                                      </dd>
+                                    </div>
+                                  </dl>
+                                  <Button size="sm" variant="outline" disabled={busy}
+                                    onClick={() => custom.mutate({ kind: 'metadata', modelName: m.modelName })}>
+                                    <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${readingMetadata ? 'motion-safe:animate-spin' : ''}`} />
+                                    {readingMetadata ? '读取中…' : '刷新模型资料'}
+                                  </Button>
+                                </div>
+                              )}
+                              <details open={m.custom ? undefined : true} className="space-y-2">
+                                <summary className="cursor-pointer text-xs text-muted-foreground">{m.custom ? '手动覆盖（可选）' : '上下文设置'}</summary>
+                                <div className="space-y-1">
+                                  <label htmlFor={`${id}-window`} className="text-xs text-muted-foreground">上下文窗口（Token）</label>
+                                  <Input id={`${id}-window`} className="h-9 tabular-nums" inputMode="numeric" placeholder={m.contextWindow?.toLocaleString() ?? '自动'}
+                                    value={draft.contextWindow} aria-invalid={!validWindow(draft.contextWindow)}
+                                    disabled={busy} onChange={(e) => changeDraft({ contextWindow: e.target.value.replace(/\D/g, '') })} />
+                                </div>
+                                {m.custom && m.channel === CUSTOM_CHANNEL && <>
+                                  {([['inputPrice', '输入单价'], ['outputPrice', '输出单价']] as const).map(([field, label]) => (
+                                    <div key={field} className="space-y-1">
+                                      <label htmlFor={`${id}-${field}`} className="text-xs text-muted-foreground">{label}（USD / 百万 Token）</label>
+                                      <Input id={`${id}-${field}`} className="h-9 tabular-nums" inputMode="decimal" placeholder="自动"
+                                        value={draft[field]} aria-invalid={!validPrice(draft[field])}
+                                        disabled={busy} onChange={(e) => changeDraft({ [field]: e.target.value })} />
+                                    </div>
+                                  ))}
+                                </>}
+                              </details>
                               {m.custom && <CustomModelTest model={m} busy={busy}
                                 pending={custom.isPending && custom.variables?.kind === 'test' && custom.variables.modelName === m.modelName}
                                 onAction={(action) => custom.mutate(action)} />}

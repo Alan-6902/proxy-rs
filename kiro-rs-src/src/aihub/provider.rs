@@ -8,7 +8,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::catalog::{self, CatalogModel, ModelTest, Usage};
+use super::catalog::{self, CatalogModel, ModelMetadata, ModelTest, Usage};
 use super::official::{self, OfficialError, OfficialKeyUsage};
 use super::store::{AihubKey, AihubKeyView, AihubStore, CatalogCache, ModelOverride, ModelOverrides, RequestRecord};
 use crate::kiro::account_store::now_ms;
@@ -24,6 +24,9 @@ const CONNECT_TIMEOUT_SECS: u64 = 5;
 /// 两次读到数据之间的最长间隔；非流式请求等整段响应也受它约束
 const READ_IDLE_TIMEOUT_SECS: u64 = 600;
 const CATALOG_TIMEOUT_SECS: u64 = 30;
+const MODEL_INFO_TIMEOUT: Duration = Duration::from_secs(8);
+const MODEL_INFO_MAX_BYTES: usize = 2 * 1024 * 1024;
+const UPSTREAM_MODELS_PATH: &str = "/v1/models";
 /// 目录多久更新一次
 const CATALOG_REFRESH_SECS: i64 = 6 * 3600;
 /// 目录更新失败后多久重试
@@ -177,6 +180,10 @@ pub struct CatalogEntry {
     pub model: CatalogModel,
     /// 自定义模型由用户添加，可以重新测试，也可以从本地目录移除。
     pub custom: bool,
+    /// 自动获取的路由窗口，手动覆盖单独保存在 override 中。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    pub has_upstream_price: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test: Option<ModelTest>,
     #[serde(skip_serializing_if = "ModelOverride::is_empty")]
@@ -238,6 +245,15 @@ pub struct AihubProvider {
     official: Mutex<OfficialStatus>,
     /// 同一时间只跑一次同步
     official_sync: tokio::sync::Mutex<()>,
+}
+
+fn custom_model_pricing(name: &str, metadata: &ModelMetadata, overrides: Option<&ModelOverride>) -> CatalogModel {
+    if let Some(overrides) = overrides
+        && (overrides.input_price.is_some() || overrides.output_price.is_some())
+    {
+        return CatalogModel::custom(name, overrides.input_price, overrides.output_price);
+    }
+    metadata.pricing.clone().unwrap_or_else(|| CatalogModel::custom(name, None, None))
 }
 
 impl AihubProvider {
@@ -446,7 +462,52 @@ impl AihubProvider {
         })
     }
 
-    /// 有公开定价时优先用官网报价，否则按自定义模型填写的单价估算。
+    /// 仅向现有 AIHub 上游发 GET，不执行模型生成。优先查详情，列表用于补齐缺失项。
+    pub async fn fetch_model_metadata(&self, name: &str) -> Option<ModelMetadata> {
+        let keys = self.candidates().ok()?;
+        let key = keys.first()?;
+        let fetch = async {
+            for index in self.upstream_order() {
+                let upstream = &self.upstreams[index];
+                let list = reqwest::Url::parse(&format!("{}{UPSTREAM_MODELS_PATH}", upstream.base_url)).ok()?;
+                let mut detail = list.clone();
+                detail.path_segments_mut().ok()?.push(name);
+                let response = match self.client.get(detail).bearer_auth(&key.secret).send().await {
+                    Ok(response) => response,
+                    Err(error) if error.is_connect() => continue,
+                    Err(_) => return None,
+                };
+                let mut found = Self::read_model_metadata(response, name).await.unwrap_or_default();
+                if found.context_window.is_none() || found.pricing.is_none() {
+                    if let Ok(response) = self.client.get(list).bearer_auth(&key.secret).send().await
+                        && let Some(listed) = Self::read_model_metadata(response, name).await
+                    {
+                        found.context_window = found.context_window.or(listed.context_window);
+                        found.pricing = found.pricing.or(listed.pricing);
+                    }
+                }
+                return (found.context_window.is_some() || found.pricing.is_some()).then_some(found);
+            }
+            None
+        };
+        tokio::time::timeout(MODEL_INFO_TIMEOUT, fetch).await.ok().flatten()
+    }
+
+    async fn read_model_metadata(mut response: reqwest::Response, name: &str) -> Option<ModelMetadata> {
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > MODEL_INFO_MAX_BYTES - data.len() {
+                return None;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        catalog::gateway_model_metadata(&serde_json::from_slice(&data).ok()?, name)
+    }
+
+    /// 公开端点有同 ID 报价时优先采用；自定义模型默认使用其上游报价，也允许显式覆盖。
     pub fn priced_model(&self, upstream_model: &str) -> Option<CatalogModel> {
         let public = self.catalog.read().as_ref().and_then(|catalog| {
             catalog.models.iter().find(|m| m.model_name == upstream_model || m.alias == upstream_model).cloned()
@@ -457,9 +518,9 @@ impl AihubProvider {
         if !self.store.has_custom_model(upstream_model).ok()? {
             return None;
         }
+        let metadata = self.store.model_metadata(upstream_model).ok().flatten().unwrap_or_default();
         let overrides = self.store.model_overrides().ok()?;
-        let prices = overrides.get(upstream_model)?;
-        Some(CatalogModel::custom(upstream_model, prices.input_price, prices.output_price))
+        Some(custom_model_pricing(upstream_model, &metadata, overrides.get(upstream_model)))
     }
 
     /// 客户端请求的模型名换成 AIHub 调用名：命中本地别名就换，否则原样（AIHub 的短名和别名都能直接用）
@@ -475,6 +536,7 @@ impl AihubProvider {
         let enabled = self.store.enabled_model_ids()?;
         let overrides = self.store.model_overrides()?;
         let mut custom = self.store.custom_models()?;
+        let metadata = self.store.custom_metadata()?;
         let (fetched_ms, mut models) = {
             let catalog = self.catalog.read();
             match catalog.as_ref() {
@@ -483,16 +545,26 @@ impl AihubProvider {
             }
         };
         let public_names: std::collections::HashSet<_> = models.iter().map(|m| m.model_name.clone()).collect();
+        let no_metadata = ModelMetadata::default();
         models.extend(custom.keys().filter(|name| !public_names.contains(*name)).map(|name| {
-            let prices = overrides.get(name).cloned().unwrap_or_default();
-            CatalogModel::custom(name, prices.input_price, prices.output_price)
+            custom_model_pricing(name, metadata.get(name).unwrap_or(&no_metadata), overrides.get(name))
         }));
         let models = models.into_iter().map(|mut model| {
             let test = custom.remove(&model.model_name);
+            let upstream_metadata = metadata.get(&model.model_name);
+            let published = public_names.contains(&model.model_name);
+            let context_window = upstream_metadata.and_then(|meta| meta.context_window)
+                .into_iter().chain(test.as_ref().and_then(|t| t.as_ref())
+                    .and_then(|t| t.info.as_ref()).and_then(|info| info.context_window)).min();
+            let has_upstream_price = if published {
+                model.input_price.is_some() && model.output_price.is_some()
+            } else {
+                upstream_metadata.is_some_and(|meta| meta.pricing.is_some())
+            };
             let r#override = overrides.get(&model.model_name).cloned().unwrap_or_default();
             // 隐藏新加的内部模型，直到手动勾选。公开目录仍沿用全量展示的默认策略。
-            model.enabled = enabled.as_ref().map_or_else(|| public_names.contains(&model.model_name), |ids| ids.contains(&model.model_name));
-            CatalogEntry { model, custom: test.is_some(), test: test.flatten(), r#override }
+            model.enabled = enabled.as_ref().map_or(published, |ids| ids.contains(&model.model_name));
+            CatalogEntry { model, custom: test.is_some(), context_window, has_upstream_price, test: test.flatten(), r#override }
         }).collect();
         Ok(CatalogView { models, fetched_ms, last_error: self.catalog_error.lock().clone() })
     }
@@ -502,7 +574,7 @@ impl AihubProvider {
         view.models.into_iter().filter(|e| e.model.enabled).map(|e| PublicModel {
             id: e.r#override.alias.unwrap_or_else(|| e.model.model_name.clone()),
             upstream: e.model.model_name,
-            context_window: e.r#override.context_window.or_else(|| e.test?.info?.context_window),
+            context_window: e.r#override.context_window.or(e.context_window),
         }).collect()
     }
 

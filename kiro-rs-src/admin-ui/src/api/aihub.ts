@@ -97,6 +97,8 @@ export interface AihubCatalogModel {
   outputTiers?: AihubPriceTier[]
   enabled: boolean
   custom: boolean
+  contextWindow?: number
+  hasUpstreamPrice?: boolean
   test?: AihubModelTest
   override?: AihubModelOverride
 }
@@ -159,6 +161,10 @@ export async function addAihubCustomModel(modelName: string, protocol: AihubTest
 
 export async function testAihubCustomModel(modelName: string, protocol: AihubTestProtocol): Promise<AihubCatalogResponse> {
   return (await api.post<AihubCatalogResponse>(`${BASE}/models/custom/test`, { modelName, protocol })).data
+}
+
+export async function refreshAihubModelMetadata(modelName: string): Promise<AihubCatalogResponse> {
+  return (await api.post<AihubCatalogResponse>(`${BASE}/models/custom/metadata`, { modelName })).data
 }
 
 export async function removeAihubCustomModel(modelName: string): Promise<AihubCatalogResponse> {

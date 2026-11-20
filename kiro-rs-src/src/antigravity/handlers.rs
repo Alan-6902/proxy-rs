@@ -19,7 +19,7 @@ use tokio::time::{Instant, interval, timeout_at};
 use super::models;
 use super::provider::{AgError, AntigravityProvider};
 use super::signatures::SignatureContext;
-use super::stream::{SseDecoder, StreamState, aggregate};
+use super::stream::{EmptyDump, SseDecoder, StreamState, aggregate};
 use super::converter;
 use crate::anthropic::stream::SseEvent;
 use crate::anthropic::types::{
@@ -187,7 +187,8 @@ pub async fn post_messages(State(state): State<AgState>, Json(raw): Json<Value>)
     tracing::info!(request_id = st.request_id(), elapsed_ms = started.elapsed().as_millis() as u64,
         "Antigravity 上游响应头已到达");
     log_upstream_shape(&upstream, st.request_id());
-    let st = st.with_signature_context(signature_context);
+    let empty_dump = state.provider.empty_dump_dir().map(|dir| EmptyDump::new(dir, Arc::new(shared.2.clone())));
+    let st = st.with_signature_context(signature_context).with_empty_dump(empty_dump);
     let request_id = st.request_id().to_string();
     let provider = state.provider.clone();
     let shared_for_cont = shared.clone();

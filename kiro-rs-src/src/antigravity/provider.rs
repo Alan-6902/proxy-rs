@@ -20,7 +20,7 @@ use super::consts::{
     FORBIDDEN_COOLDOWN_SECS, GENERATE_BASE_URLS, GENERATE_READ_IDLE_SECS, LAST_USED_FLUSH_SECS,
     MAX_ACCOUNT_ATTEMPTS, MIN_COOLDOWN_SECS, MODEL_NOT_FOUND_COOLDOWN_SECS, OAUTH_CALLBACK_PATH,
     OAUTH_SESSION_TIMEOUT_SECS, QUOTA_EXHAUSTED_COOLDOWN_SECS, QUOTA_REFRESH_SECS,
-    RATE_LIMIT_COOLDOWN_SECS, RETRY_IN_PLACE_MAX_SECS, STICKY_SESSION_MAX,
+    RATE_LIMIT_COOLDOWN_SECS, RETRY_IN_PLACE_MAX_SECS, STICKY_SESSION_MAX, EMPTY_DUMP_DIR,
     STICKY_SESSION_TTL_SECS, STREAM_GENERATE_PATH, TOKEN_REFRESH_SKEW_MS, VERSION_REFRESH_SECS,
 };
 use super::converter::{to_aicode_request, upstream_session_id};
@@ -268,6 +268,12 @@ impl AntigravityProvider {
 
     pub fn store(&self) -> &AgStore {
         &self.store
+    }
+
+    /// 空流转储目录：账号库旁的诊断目录存在才返回；每个请求查一次，删掉目录即关闭
+    pub fn empty_dump_dir(&self) -> Option<std::path::PathBuf> {
+        let dir = self.store.path().parent()?.join(EMPTY_DUMP_DIR);
+        dir.is_dir().then_some(dir)
     }
 
     pub fn accounts(&self) -> anyhow::Result<Vec<AgAccountView>> {
@@ -1562,7 +1568,11 @@ mod tests {
         const ANSWER: &str = concat!(
             r#"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"from next account"}]},"#,
             r#""finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}}}"#, "\n\n");
-        let (_db, mut provider, _ids) = provider_with_accounts(&["empty-a@test.invalid", "empty-b@test.invalid"]);
+        let (db, mut provider, _ids) = provider_with_accounts(&["empty-a@test.invalid", "empty-b@test.invalid"]);
+        assert!(provider.empty_dump_dir().is_none(), "诊断目录不存在时不转储");
+        let dump_dir = db.0.join(super::super::consts::EMPTY_DUMP_DIR);
+        std::fs::create_dir(&dump_dir).unwrap();
+        assert_eq!(provider.empty_dump_dir().as_deref(), Some(dump_dir.as_path()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
         provider.generate_client = Client::builder().no_proxy().build().unwrap();
@@ -1593,6 +1603,22 @@ mod tests {
         let sessions = sessions.lock();
         assert_eq!(sessions.len(), 2, "空流后应只换号重试一次");
         assert_ne!(sessions[0], sessions[1]);
+
+        // 发生过空流：结束时转储客户端原始请求与每次尝试的原始帧，仅当前用户可读
+        let dumps: Vec<_> = std::fs::read_dir(&dump_dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(dumps.len(), 1, "{dumps:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dumps[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let dump: Value = serde_json::from_slice(&std::fs::read(&dumps[0]).unwrap()).unwrap();
+        assert_eq!(dump["request"]["messages"][0]["content"], "hello");
+        assert_eq!(dump["hasContent"], true);
+        let attempts = dump["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0][0]["response"]["candidates"][0]["content"]["parts"][0]["thoughtSignature"], "sig");
+        assert_eq!(attempts[1][0]["response"]["candidates"][0]["content"]["parts"][0]["text"], "from next account");
     }
 
     #[test]

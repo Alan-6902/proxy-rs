@@ -3,6 +3,9 @@
 //! 上游每行 `data: {"response": {candidates, usageMetadata}}`。非流式请求同样走流式上游，
 //! 由 [`aggregate`] 把事件折叠成一条完整消息，保证两条路径的映射完全一致。
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use super::signatures;
@@ -121,8 +124,21 @@ struct ResponseShape {
     finish_message: bool,
 }
 
-/// 空流诊断最多记录出现内容前的几帧
-const MAX_OUTLINE_FRAMES: usize = 3;
+/// 出现正文或工具调用之前，每次尝试最多保留的上游帧数（空流诊断用）
+const MAX_PRE_CONTENT_FRAMES: usize = 3;
+
+/// 空流转储：开启时（账号库旁的诊断目录存在），发生过空流的请求在结束时
+/// 把客户端原始请求和每次尝试的上游原始帧写进一个文件，定位完删除目录即关闭
+pub struct EmptyDump {
+    dir: PathBuf,
+    request: Arc<Value>,
+}
+
+impl EmptyDump {
+    pub fn new(dir: PathBuf, request: Arc<Value>) -> Self {
+        Self { dir, request }
+    }
+}
 
 /// 空流诊断专用：只保留键名、数字、布尔和字符串长度，不含任何文本内容；
 /// 仅在出现正文或工具调用之前采集，正常响应不会写进日志
@@ -172,8 +188,11 @@ pub struct StreamState {
     completed_usage: Usage,
     prompt_block: Option<&'static str>,
     shape: ResponseShape,
-    /// 出现正文或工具调用之前前几帧的结构摘要，空流时写进日志
-    pre_content_frames: Vec<String>,
+    /// 本次尝试中出现正文或工具调用之前的前几帧原始内容；日志只输出其结构摘要
+    pre_content_frames: Vec<Value>,
+    /// 之前每次空流尝试的帧，仅供转储
+    empty_attempts: Vec<Vec<Value>>,
+    empty_dump: Option<EmptyDump>,
 }
 
 impl StreamState {
@@ -197,7 +216,14 @@ impl StreamState {
             prompt_block: None,
             shape: ResponseShape::default(),
             pre_content_frames: Vec::new(),
+            empty_attempts: Vec::new(),
+            empty_dump: None,
         }
+    }
+
+    pub fn with_empty_dump(mut self, dump: Option<EmptyDump>) -> Self {
+        self.empty_dump = dump;
+        self
     }
 
     pub fn with_signature_context(mut self, context: Option<signatures::SignatureContext>) -> Self {
@@ -250,8 +276,8 @@ impl StreamState {
 
     /// 处理一个上游响应块
     pub fn process(&mut self, chunk: &Value) -> Vec<SseEvent> {
-        if !self.has_content() && self.pre_content_frames.len() < MAX_OUTLINE_FRAMES {
-            self.pre_content_frames.push(outline(chunk));
+        if !self.has_content() && self.pre_content_frames.len() < MAX_PRE_CONTENT_FRAMES {
+            self.pre_content_frames.push(chunk.clone());
         }
         let resp = unwrap_response(chunk);
         self.shape.frames += 1;
@@ -470,7 +496,7 @@ impl StreamState {
         self.prompt_block = None;
         self.upstream_error = false;
         self.shape = ResponseShape::default();
-        self.pre_content_frames.clear();
+        self.empty_attempts.push(std::mem::take(&mut self.pre_content_frames));
         self.replay_parts.clear();
         self.signature_context = signature_context;
     }
@@ -488,9 +514,9 @@ impl StreamState {
         self.usage.thinking
     }
 
-    /// 空流诊断：出现内容前各帧的结构摘要
+    /// 空流诊断：本次尝试出现内容前各帧的结构摘要
     pub fn empty_outline(&self) -> String {
-        self.pre_content_frames.join(" | ")
+        self.pre_content_frames.iter().map(outline).collect::<Vec<_>>().join(" | ")
     }
 
     pub fn log_outcome(&self, error: Option<&str>) {
@@ -504,6 +530,32 @@ impl StreamState {
             has_content = self.has_content(), error, frames = frames.as_deref(),
             "Antigravity 生成结束"
         );
+        if let Some(dump) = self.empty_dump.as_ref().filter(|_| !self.empty_attempts.is_empty()) {
+            self.write_empty_dump(dump, error);
+        }
+    }
+
+    fn write_empty_dump(&self, dump: &EmptyDump, error: Option<&str>) {
+        use std::io::Write;
+        let mut attempts = self.empty_attempts.clone();
+        attempts.push(self.pre_content_frames.clone());
+        let body = json!({
+            "requestId": self.message_id, "model": self.model, "hasContent": self.has_content(),
+            "error": error, "finishReason": self.finish_reason, "attempts": attempts,
+            "request": &*dump.request,
+        });
+        let path = dump.dir.join(format!("empty-{}.json", self.message_id));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = serde_json::to_vec(&body).map_err(std::io::Error::other)
+            .and_then(|bytes| options.open(&path).and_then(|mut file| file.write_all(&bytes)));
+        match written {
+            Ok(()) => tracing::warn!(request_id = %self.message_id, path = %path.display(),
+                "Antigravity 空流请求已转储（含会话内容），定位完删除诊断目录"),
+            Err(e) => tracing::warn!(request_id = %self.message_id, "Antigravity 空流转储失败: {e}"),
+        }
     }
 
     /// 没有有效成果或缺少上游终止事件时，不伪造可续写的正常消息。
@@ -990,5 +1042,39 @@ mod tests {
         assert_eq!(st.empty_outline().matches(" | ").count(), 1, "出现正文后不再采集");
         st.reset_for_empty_retry(None);
         assert!(st.empty_outline().is_empty());
+    }
+
+    /// 只有开启转储且确实发生过空流时才写文件
+    #[test]
+    fn empty_dump_only_written_when_enabled_and_stream_was_empty() {
+        let dir = std::env::temp_dir().join(format!("ag-empty-dump-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let empty = json!({ "candidates": [{ "content": { "parts": [{ "text": "" }] } }] });
+        let answer = json!({ "candidates": [{ "content": { "parts": [{ "text": "ok" }] }, "finishReason": "STOP" }] });
+        let dump = || Some(EmptyDump::new(dir.clone(), Arc::new(json!({ "model": "m" }))));
+
+        // 开启但没有空流：不写
+        let mut normal = StreamState::new("gemini-4-hydrogen").with_empty_dump(dump());
+        normal.process(&answer);
+        normal.log_outcome(None);
+        // 有空流但未开启：不写
+        let mut disabled = StreamState::new("gemini-4-hydrogen");
+        disabled.process(&empty);
+        disabled.reset_for_empty_retry(None);
+        disabled.process(&answer);
+        disabled.log_outcome(None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // 开启且有空流：写一份
+        let mut dumped = StreamState::new("gemini-4-hydrogen").with_empty_dump(dump());
+        dumped.process(&empty);
+        dumped.reset_for_empty_retry(None);
+        dumped.process(&answer);
+        dumped.log_outcome(None);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].file_name().unwrap().to_string_lossy().contains(dumped.request_id()));
+
+        let trash = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".Trash");
+        std::fs::rename(&dir, trash.join(dir.file_name().unwrap())).unwrap();
     }
 }

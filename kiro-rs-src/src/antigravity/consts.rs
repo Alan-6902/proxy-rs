@@ -112,6 +112,8 @@ pub const ENDPOINT_SWITCH_JITTER_MS: u64 = 500;
 pub const STICKY_SESSION_TTL_SECS: u64 = 60 * 60;
 /// 会话绑定表最多保留多少条
 pub const STICKY_SESSION_MAX: usize = 4096;
+/// 空流诊断转储目录名（与账号库同级）；目录存在才转储，删掉即关闭，无需重启
+pub const EMPTY_DUMP_DIR: &str = "diagnostics";
 /// `last_used_ms` 每个账号最多隔这么久落一次盘
 pub const LAST_USED_FLUSH_SECS: u64 = 60;
 /// 成功 / 失败计数在内存累加，隔这么久批量落一次盘

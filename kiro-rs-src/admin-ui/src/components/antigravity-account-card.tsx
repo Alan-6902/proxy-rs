@@ -91,9 +91,9 @@ function QuotaTile({ row, window, enabled }: QuotaTileProps) {
       className={cn('ag-tile', single && 'col-span-2', !enabled && 'opacity-40')}
       title={reset ? `${title} 重置：${reset.stamp}` : title}
     >
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="min-w-0 truncate text-[13px] text-muted-foreground">{title}</span>
-        <strong className={cn('shrink-0 text-sm tabular-nums', fraction === null || !enabled ? 'text-muted-foreground' : fraction <= WARNING_REMAINING_FRACTION ? textTone(fraction) : 'text-foreground')}>
+      <div className="flex items-baseline justify-between gap-1.5">
+        <span className="min-w-0 truncate text-[11px] text-muted-foreground">{title}</span>
+        <strong className={cn('shrink-0 text-xs tabular-nums', fraction === null || !enabled ? 'text-muted-foreground' : fraction <= WARNING_REMAINING_FRACTION ? textTone(fraction) : 'text-foreground')}>
           {percent === null ? '—' : `${percent}%`}
         </strong>
       </div>
@@ -109,7 +109,7 @@ function QuotaTile({ row, window, enabled }: QuotaTileProps) {
           <div className={cn('usage-fill', fillTone(fraction))} style={{ width: `${fraction * FULL_PERCENT}%` }} />
         )}
       </div>
-      <div className="h-4 truncate text-xs tabular-nums text-muted-foreground/80">{reset?.left ?? ''}</div>
+      <div className="h-3.5 truncate text-[10px] leading-[0.875rem] tabular-nums text-muted-foreground/80">{reset?.left ?? ''}</div>
     </div>
   )
 }
@@ -124,18 +124,17 @@ interface ModelSwitchListProps {
 
 function ModelSwitchList({ rows, modelEnabled, pending, onToggle }: ModelSwitchListProps) {
   return (
-    <div className="space-y-2" aria-label="模型开关">
-      {rows.map((row) => (
-        <div key={row.key} className="space-y-0.5">
-          <div className="text-[11px] font-semibold text-muted-foreground">{row.label}</div>
+    <div className="space-y-1" aria-label="模型开关">
+      {rows.map((row, index) => (
+        <div key={row.key} className={cn('space-y-0.5', index > 0 && 'border-t border-border/40 pt-1')}>
           {row.models.map((model) => {
             const active = modelEnabled(model.modelIds)
             return (
-              <div key={model.id} className="flex min-h-7 items-center justify-between gap-2">
-                <span className={cn('min-w-0 break-words text-xs', active ? 'text-foreground/90' : 'text-muted-foreground')} title={model.modelIds.join('、')}>
+              <div key={model.id} className="flex min-h-[22px] items-center justify-between gap-1.5">
+                <span className={cn('min-w-0 truncate text-[11px]', active ? 'text-foreground/90' : 'text-muted-foreground')} title={model.modelIds.join('、')}>
                   <span>{model.label}</span>
                   {model.modeLabels.length > 0 && (
-                    <span className="ml-1.5 text-[11px] text-muted-foreground">{model.modeLabels.join(' · ')}</span>
+                    <span className="ml-1 text-[10px] text-muted-foreground">{model.modeLabels.join(' · ')}</span>
                   )}
                 </span>
                 <Switch
@@ -166,7 +165,7 @@ function SubscriptionBadge({ tier }: { tier: string | null }) {
   return (
     <span
       className={cn(
-        'shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold tracking-wide',
+        'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wide',
         isUltra ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white'
           : isPro ? 'bg-gradient-to-r from-blue-600 to-sky-500 text-white'
             : isFree ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
@@ -302,7 +301,7 @@ export function AntigravityAccountCard({ account, enabledModels, isCurrent, drag
         )}
       >
         <div className="ag-card__body">
-          <header className="flex min-w-0 items-center gap-2.5">
+          <header className="flex min-w-0 items-center gap-1.5">
             <button
               type="button"
               className="shrink-0 cursor-grab rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
@@ -317,47 +316,47 @@ export function AntigravityAccountCard({ account, enabledModels, isCurrent, drag
                 drag.onMove(step)
               }}
             >
-              <GripVertical className="h-4 w-4" />
+              <GripVertical className="h-3.5 w-3.5" />
             </button>
             {editingName ? (
               <form className="min-w-0 flex-1 space-y-1" onSubmit={(event) => { event.preventDefault(); handleSaveName() }}>
                 <label htmlFor={nameInputId} className="sr-only">自定义名称</label>
                 <div className="flex items-center gap-1">
-                  <Input id={nameInputId} autoFocus value={nameValue} onChange={(event) => setNameValue(event.target.value)} placeholder="自定义名称，留空显示邮箱" disabled={setDisplayName.isPending} className="h-8 min-w-0 text-sm" aria-describedby={nameError ? `${nameInputId}-error` : undefined} onKeyDown={(event) => {
+                  <Input id={nameInputId} autoFocus value={nameValue} onChange={(event) => setNameValue(event.target.value)} placeholder="自定义名称，留空显示邮箱" disabled={setDisplayName.isPending} className="h-7 min-w-0 text-xs" aria-describedby={nameError ? `${nameInputId}-error` : undefined} onKeyDown={(event) => {
                     if (event.key === 'Escape' && !setDisplayName.isPending) { event.preventDefault(); setEditingName(false) }
                   }} />
-                  <Button type="submit" size="icon" variant="ghost" className="h-8 w-8 shrink-0" disabled={setDisplayName.isPending} aria-label="保存名称" title="保存名称">
-                    {setDisplayName.isPending ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                  <Button type="submit" size="icon" variant="ghost" className="h-7 w-7 shrink-0" disabled={setDisplayName.isPending} aria-label="保存名称" title="保存名称">
+                    {setDisplayName.isPending ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
                   </Button>
-                  <Button type="button" size="icon" variant="ghost" className="h-8 w-8 shrink-0" disabled={setDisplayName.isPending} onClick={() => setEditingName(false)} aria-label="取消修改名称" title="取消">
-                    <X className="h-4 w-4" />
+                  <Button type="button" size="icon" variant="ghost" className="h-7 w-7 shrink-0" disabled={setDisplayName.isPending} onClick={() => setEditingName(false)} aria-label="取消修改名称" title="取消">
+                    <X className="h-3.5 w-3.5" />
                   </Button>
                 </div>
-                {nameError && <p id={`${nameInputId}-error`} role="alert" className="text-xs text-destructive">{nameError}</p>}
+                {nameError && <p id={`${nameInputId}-error`} role="alert" className="text-[11px] text-destructive">{nameError}</p>}
               </form>
             ) : (
               <>
-                <h2 className="min-w-0 truncate text-base font-semibold tracking-tight" title={title}>{title}</h2>
+                <h2 className="min-w-0 truncate text-[13px] font-semibold tracking-tight" title={title}>{title}</h2>
                 <SubscriptionBadge tier={account.tier} />
               </>
             )}
           </header>
 
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <Button type="button" size="sm" variant="outline" className="h-7 rounded-full px-2.5 text-xs text-muted-foreground" onClick={handleEditName} disabled={editingName} aria-label={`修改 ${account.email} 的名称`}>
-              <Pencil className="mr-1 h-3.5 w-3.5" />{account.displayName?.trim() ? '改名称' : '加名称'}
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            <Button type="button" size="sm" variant="outline" className="h-6 rounded-full px-2 text-[11px] text-muted-foreground" onClick={handleEditName} disabled={editingName} aria-label={`修改 ${account.email} 的名称`}>
+              <Pencil className="mr-1 h-3 w-3" />{account.displayName?.trim() ? '改名称' : '加名称'}
             </Button>
-            {account.name && <Badge variant="outline" className="max-w-[10rem] rounded-full"><span className="truncate">{account.name}</span></Badge>}
-            {isCurrent && <Badge variant="success" className="rounded-full" title="最近一次请求用的账号">最近使用</Badge>}
-            {account.disabled && <Badge variant="destructive" className="rounded-full">已禁用</Badge>}
+            {account.name && <Badge variant="outline" className="max-w-[9rem] rounded-full px-1.5 py-0 text-[10px]"><span className="truncate">{account.name}</span></Badge>}
+            {isCurrent && <Badge variant="success" className="rounded-full px-1.5 py-0 text-[10px]" title="最近一次请求用的账号">最近使用</Badge>}
+            {account.disabled && <Badge variant="destructive" className="rounded-full px-1.5 py-0 text-[10px]">已禁用</Badge>}
           </div>
 
-          <section className="space-y-2.5" aria-label="账号额度">
+          <section className="space-y-2" aria-label="账号额度">
             {rows.length === 0 ? (
-              <div className="ag-tile text-xs text-muted-foreground">{enabledModels.length === 0 ? '未勾选模型，请在模型目录中选择' : account.quota ? '此账号暂无已勾选模型的额度，点刷新更新' : '暂无额度数据，点刷新拉取'}</div>
+              <div className="ag-tile text-[11px] text-muted-foreground">{enabledModels.length === 0 ? '未勾选模型，请在模型目录中选择' : account.quota ? '此账号暂无已勾选模型的额度，点刷新更新' : '暂无额度数据，点刷新拉取'}</div>
             ) : (
               <>
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-2 gap-1.5">
                   {rows.flatMap((row) => {
                     const enabled = row.models.some((model) => modelEnabled(model.modelIds))
                     return row.windows.map((window) => (
@@ -379,47 +378,47 @@ export function AntigravityAccountCard({ account, enabledModels, isCurrent, drag
               aria-controls={`ag-details-${account.id}`}
               title={`额度更新于 ${agoFromMs(account.quotaUpdatedMs)}`}
             >
-              <span className="flex min-w-0 items-center gap-2">
-                <Clock className="h-4 w-4 shrink-0" />
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Clock className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">刷新时间：<span className="font-mono tabular-nums">{formatQuotaUpdated(account.quotaUpdatedMs)}</span></span>
               </span>
-              <ChevronDown className={cn('h-4 w-4 shrink-0 text-primary transition-transform', showDetails && 'rotate-180')} />
+              <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 text-primary transition-transform', showDetails && 'rotate-180')} />
             </button>
             {showDetails && (
-              <div id={`ag-details-${account.id}`} className="mt-2 space-y-2">
+              <div id={`ag-details-${account.id}`} className="mt-1.5 space-y-1.5">
                 <div className="credential-facts__primary ag-facts__primary">
                   <div className="credential-fact"><span>成功</span><strong>{account.successCount}</strong></div>
                   <div className={cn('credential-fact', account.failureCount > 0 && 'credential-fact--danger')}><span>失败</span><strong>{account.failureCount}</strong></div>
                   <div className={cn('credential-fact', account.refreshFailureCount > 0 && 'credential-fact--danger')}><span>刷新失败</span><strong>{account.refreshFailureCount}</strong></div>
                 </div>
-                <div className="grid gap-1 px-1 text-[11px] text-muted-foreground">
+                <div className="grid gap-0.5 px-1 text-[11px] text-muted-foreground">
                   <span className="truncate" title={account.projectId ?? undefined}>项目 <strong className="text-foreground">{account.projectId ?? '未获取'}</strong></span>
                   <span>最后调用 <strong className="text-foreground">{agoFromMs(account.lastUsedMs)}</strong></span>
                 </div>
               </div>
             )}
             {account.lastError && (
-              <div className="mt-2 truncate px-1 text-[11px] text-destructive" title={account.lastError}>{account.lastError}</div>
+              <div className="mt-1.5 truncate px-1 text-[11px] text-destructive" title={account.lastError}>{account.lastError}</div>
             )}
           </section>
 
-          <footer className="flex items-center justify-between gap-2 border-t border-border/60 pt-3" aria-label="账号操作">
-            <div className="ag-pill gap-1 p-1">
-              <Button size="icon" variant="ghost" className="h-8 w-8 rounded-full" onClick={handleRefresh} disabled={refresh.isPending} aria-label="刷新额度" title="刷新额度">
-                <RefreshCw className={cn('h-4 w-4', refresh.isPending && 'animate-spin')} />
+          <footer className="flex items-center justify-between gap-2 border-t border-border/60 pt-2" aria-label="账号操作">
+            <div className="ag-pill gap-0.5 p-0.5">
+              <Button size="icon" variant="ghost" className="h-6 w-6 rounded-full" onClick={handleRefresh} disabled={refresh.isPending} aria-label="刷新额度" title="刷新额度">
+                <RefreshCw className={cn('h-3.5 w-3.5', refresh.isPending && 'animate-spin')} />
               </Button>
               {hasFailures && (
-                <Button size="icon" variant="ghost" className="h-8 w-8 rounded-full" onClick={handleReset} disabled={resetFailures.isPending} aria-label="重置失败计数" title="重置失败计数">
-                  <RotateCcw className="h-4 w-4" />
+                <Button size="icon" variant="ghost" className="h-6 w-6 rounded-full" onClick={handleReset} disabled={resetFailures.isPending} aria-label="重置失败计数" title="重置失败计数">
+                  <RotateCcw className="h-3.5 w-3.5" />
                 </Button>
               )}
-              <Button size="icon" variant="ghost" className="h-8 w-8 rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setShowDeleteDialog(true)} disabled={remove.isPending} aria-label="删除账号" title="删除账号">
-                <Trash2 className="h-4 w-4" />
+              <Button size="icon" variant="ghost" className="h-6 w-6 rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setShowDeleteDialog(true)} disabled={remove.isPending} aria-label="删除账号" title="删除账号">
+                <Trash2 className="h-3.5 w-3.5" />
               </Button>
             </div>
-            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+            <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
               <span>{account.disabled ? '已停用' : '启用中'}</span>
-              <Switch checked={!account.disabled} onCheckedChange={handleToggle} disabled={setDisabled.isPending} aria-label={`${account.disabled ? '启用' : '停用'}账号 ${account.id}`} />
+              <Switch size="sm" checked={!account.disabled} onCheckedChange={handleToggle} disabled={setDisabled.isPending} aria-label={`${account.disabled ? '启用' : '停用'}账号 ${account.id}`} />
             </label>
           </footer>
         </div>

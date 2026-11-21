@@ -32,7 +32,7 @@ const CATALOG_REFRESH_SECS: i64 = 6 * 3600;
 /// 目录更新失败后多久重试
 const CATALOG_RETRY_SECS: u64 = 600;
 /// 官方用量多久同步一次
-const OFFICIAL_SYNC_SECS: u64 = 600;
+const OFFICIAL_SYNC_SECS: u64 = 120;
 /// 启动后等多久做第一次同步（先让服务就绪）
 const OFFICIAL_FIRST_SYNC_DELAY_SECS: u64 = 5;
 const KEY_INVALID_COOLDOWN_SECS: i64 = 1800;

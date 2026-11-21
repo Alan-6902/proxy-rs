@@ -119,19 +119,19 @@ test('只勾选合成的 Claude Opus 5.5 Max 时，通过 upstreamModelId 匹配
   ])
 })
 
-test('Flash、Carbon、Hydrogen 归 Gemini 池，Gemini 4 Argon 独立成池，同款多档合并', () => {
+test('Flash、Carbon、Hydrogen、Argon 归 Gemini 池，同款多档合并', () => {
   const selected = ['gemini-3.8-flash-high', 'gemini-3.8-flash-tiered', 'gemini-4-argon-high', 'gemini-4-carbon-high', 'gemini-4-hydrogen-xhigh']
   const rows = quotaRows({ quota: { models: ultraModels }, quotaUpdatedMs: NOW_MS }, selected, NOW_MS)
-  assert.deepEqual(rows.map((row) => [row.key, row.label]), [['gemini', 'Gemini'], ['argon', 'Gemini 4 Argon']])
+  assert.deepEqual(rows.map((row) => [row.key, row.label]), [['gemini', 'Gemini']])
   assert.deepEqual(rows[0].models.map((entry) => entry.id), [
     'gemini-3.8-flash',
+    'gemini-4-argon',
     'gemini-4-carbon',
     'gemini-4-hydrogen',
   ])
-  assert.deepEqual(rows[1].models.map((entry) => entry.id), ['gemini-4-argon'])
 })
 
-test('Gemini 4 Argon 只展示独立周额桶，不并入 Gemini 周额', () => {
+test('Gemini 4 Argon 并入 Gemini 池，共享 5h 与周额', () => {
   const argonReset = '2026-11-17T04:09:32Z'
   const gemWeeklyReset = '2026-11-14T07:35:22Z'
   const rows = quotaRows({
@@ -140,19 +140,15 @@ test('Gemini 4 Argon 只展示独立周额桶，不并入 Gemini 周额', () => 
         model('gemini-4-argon-high', 1, 'Gemini 4 Argon (High)', argonReset),
         model('gemini-3.8-flash-high', 0.73, 'Gemini 3.8 Flash (High)', gemWeeklyReset),
       ],
-      groups: [
-        geminiGroup([1, fiveHourReset], [0.73, gemWeeklyReset]),
-        { displayName: 'Gemini 4 Argon', buckets: [bucket('gemini-argon-wtu-weekly', 'weekly', 0.6, argonReset, 'Gemini 4 Argon Weekly Limit')] },
-      ],
+      groups: [geminiGroup([1, fiveHourReset], [0.73, gemWeeklyReset])],
     },
     quotaUpdatedMs: NOW_MS,
   }, ['gemini-4-argon-high', 'gemini-3.8-flash-high'], NOW_MS)
-  assert.deepEqual(rows.map((row) => [row.key, row.windows]), [
+  assert.deepEqual(rows.map((row) => [row.key, row.windows, row.models.map((m) => m.id)]), [
     ['gemini', [
       { label: '5h', fraction: 1, resetTime: fiveHourReset },
       { label: 'Weekly', fraction: 0.73, resetTime: gemWeeklyReset },
-    ]],
-    ['argon', [{ label: 'Weekly', fraction: 0.6, resetTime: argonReset }]],
+    ], ['gemini-4-argon', 'gemini-3.8-flash']],
   ])
 })
 

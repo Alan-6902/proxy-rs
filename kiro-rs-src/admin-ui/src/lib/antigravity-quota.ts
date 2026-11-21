@@ -19,16 +19,13 @@ export interface QuotaModelSwitch {
 
 const POOL_GEMINI = 'gemini'
 const POOL_CLAUDE = 'claude'
-const POOL_ARGON = 'argon'
-/** 展示顺序与上游额度分组一致：Gemini → Claude/GPT → Gemini 4 Argon */
-const POOL_ORDER = [POOL_GEMINI, POOL_CLAUDE, POOL_ARGON] as const
+/** 展示顺序与上游额度分组一致：Gemini → Claude/GPT */
+const POOL_ORDER = [POOL_GEMINI, POOL_CLAUDE] as const
 type PoolKey = typeof POOL_ORDER[number]
 const POOL_LABELS: Record<PoolKey, string> = {
   [POOL_GEMINI]: 'Gemini',
   [POOL_CLAUDE]: 'Claude',
-  [POOL_ARGON]: 'Gemini 4 Argon',
 }
-const ARGON_MODEL_PREFIX = 'gemini-4-argon'
 const LABEL_FIVE_HOUR = '5h'
 const LABEL_WEEKLY = 'Weekly'
 
@@ -54,13 +51,11 @@ interface QuotaConstraint {
   resetTime: string | null
 }
 
-/** Argon 有独立周额分组（`gemini-argon-*-weekly`），须先于 Gemini 判定，避免并入 Gemini 周额 */
 const familyOf = (group: AgQuotaGroup): PoolKey => {
   const text = [group.displayName, ...group.buckets.map((b) => `${b.bucketId ?? ''} ${b.displayName ?? ''}`)]
     .join(' ')
     .toLowerCase()
-  if (text.includes('argon')) return POOL_ARGON
-  return /gemini|carbon|hydrogen|neon/.test(text) ? POOL_GEMINI : POOL_CLAUDE
+  return /gemini|carbon|hydrogen|neon|argon/.test(text) ? POOL_GEMINI : POOL_CLAUDE
 }
 
 const bucketWindow = (bucket: AgQuotaBucket): typeof WINDOW_FIVE_HOUR | typeof WINDOW_WEEKLY | null => {
@@ -70,10 +65,7 @@ const bucketWindow = (bucket: AgQuotaBucket): typeof WINDOW_FIVE_HOUR | typeof W
   return null
 }
 
-const poolOf = (id: string): PoolKey => {
-  if (id.startsWith(ARGON_MODEL_PREFIX)) return POOL_ARGON
-  return id.startsWith('gemini-') ? POOL_GEMINI : POOL_CLAUDE
-}
+const poolOf = (id: string): PoolKey => (id.startsWith('gemini-') ? POOL_GEMINI : POOL_CLAUDE)
 
 const parseMs = (iso: string | null): number | null => {
   if (!iso) return null
@@ -116,7 +108,6 @@ const bucketLimits = (buckets: AgQuotaBucket[]): QuotaConstraint[] =>
  * - Gemini、Claude/GPT：5h + 周双窗口。单模型桶按 resetTime 与分组桶同源匹配归窗，匹配不上时超出 5h10m 视为周额。
  *   Claude 5.5 的单模型桶在周池耗尽时会直接变 0% 并给出几天后的解封时刻，而 `3p-*` 分组桶此时可能仍报 100%，
  *   所以单模型桶必须参与合并，不能只看分组桶。
- * - Gemini 4 Argon：上游只有独立周额桶，只展示周额。
  */
 const poolWindows = (
   key: PoolKey,
@@ -127,10 +118,6 @@ const poolWindows = (
   const buckets = groups.filter((g) => familyOf(g) === key).flatMap((g) => g.buckets)
   const fiveHourBuckets = buckets.filter((b) => bucketWindow(b) === WINDOW_FIVE_HOUR)
   const weeklyBuckets = buckets.filter((b) => bucketWindow(b) === WINDOW_WEEKLY)
-
-  if (key === POOL_ARGON) {
-    return [tightest(LABEL_WEEKLY, [...bucketLimits(weeklyBuckets), ...modelConstraints])]
-  }
 
   const fiveHourModels: QuotaConstraint[] = []
   const weeklyModels: QuotaConstraint[] = []
@@ -203,7 +190,7 @@ const poolRow = (
   }
 }
 
-/** 勾选模型按 Gemini / Claude / Gemini 4 Argon 三个共享池各展示一次额度，同款模型的多个思考模式合并为一个开关。 */
+/** 勾选模型按 Gemini / Claude 两个共享池各展示一次额度，同款模型的多个思考模式合并为一个开关。 */
 export function quotaRows(
   account: Pick<AgAccount, 'quota'> & { quotaUpdatedMs?: number | null },
   enabledModels?: Iterable<EnabledModelInput>,

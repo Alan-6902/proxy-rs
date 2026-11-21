@@ -79,7 +79,7 @@ interface QuotaTileProps {
   enabled: boolean
 }
 
-/** 单池单窗口占一块磁贴；单窗口池（如 Gemini 4 Argon）标题写成「池名 (窗口)」并占满整行 */
+/** 单池单窗口占一块磁贴；单窗口池标题写成「池名 (窗口)」并占满整行 */
 function QuotaTile({ row, window, enabled }: QuotaTileProps) {
   const single = row.windows.length === 1
   const title = single ? `${row.label} (${window.label})` : `${row.label} · ${window.label}`

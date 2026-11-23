@@ -794,8 +794,9 @@ impl AntigravityProvider {
         let user_agent = client::user_agent();
         let mut thinking_recovery = Some(());
         // 上游疑似按整句拉黑了系统提示时置位：本请求后续所有账号都改用「指令挪进 user」的形态；
-        // 本会话之前已确认要挪的 Gemini 请求一开始就挪，不再先吃一次无明细 429
-        let mut demote_system = !models::is_claude(model) && session_key.is_some_and(|key| self.session_demoted(key));
+        // 本会话之前已确认要挪的请求一开始就挪，不再先吃一次无明细 429。
+        // Gemini 与 Claude 都会被拦：CCPA 对 Claude 5.5 拒收 Claude Code 的身份声明（实测 2026-11-23）
+        let mut demote_system = session_key.is_some_and(|key| self.session_demoted(key));
         if demote_system {
             tracing::info!(model, "Antigravity 本会话已确认系统提示会被上游拦截，直接挪进 user 消息");
         }
@@ -918,7 +919,7 @@ impl AntigravityProvider {
                         }
                         match status {
                             StatusCode::TOO_MANY_REQUESTS => {
-                                let suspected_block = !models::is_claude(model) && client::is_suspected_prompt_block(&detail.body);
+                                let suspected_block = client::is_suspected_prompt_block(&detail.body);
                                 // 无明细的 RESOURCE_EXHAUSTED 多半是上游按整句拉黑了系统提示，和账号额度无关：
                                 // 不冷却账号，把客户端指令挪进首条 user 消息后原号重试一次
                                 if suspected_block && !demote_system && converter::demote_system_instruction(&mut ccpa_body) {
@@ -1465,18 +1466,21 @@ mod tests {
     }
 
     /// 无明细 429 = 疑似系统提示被拦截：挪走系统提示原号重试一次，成功则不冷却；
-    /// 挪走后仍失败按普通限流冷却；带明细的真实额度 429 不触发兜底
+    /// 挪走后仍失败按普通限流冷却；带明细的真实额度 429 不触发兜底。Gemini 与 Claude 一样处理
     #[tokio::test]
     async fn prompt_block_429_demotes_system_once_without_penalizing_account() {
         use axum::{Json, Router, response::IntoResponse};
         use crate::anthropic::types::MessagesRequest;
 
         const MARKER: &str = "BLOCKED-PHRASE-MARKER";
-        // (上游行为, 期望请求次数, 期望成功, 期望冷却)
-        for (behavior, expected_requests, succeeds, cooling) in [
-            ("block_system", 2, true, false),
-            ("always_block", 2, false, true),
-            ("real_quota", 1, false, true),
+        // (模型, 上游行为, 期望请求次数, 期望成功, 期望冷却)
+        for (model, behavior, expected_requests, succeeds, cooling) in [
+            ("gemini-4-carbon-high", "block_system", 2, true, false),
+            ("gemini-4-carbon-high", "always_block", 2, false, true),
+            ("gemini-4-carbon-high", "real_quota", 1, false, true),
+            ("claude-opus-5-5-high", "block_system", 2, true, false),
+            ("claude-opus-5-5-high", "always_block", 2, false, true),
+            ("claude-opus-5-5-high", "real_quota", 1, false, true),
         ] {
             let (_db, mut provider, ids) = provider_with_accounts(&["prompt-block@test.invalid"]);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1505,7 +1509,7 @@ mod tests {
             });
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
             let raw = serde_json::json!({
-                "model": "gemini-4-carbon-high", "max_tokens": 4096,
+                "model": model, "max_tokens": 4096,
                 "system": format!("Keep answers short. {MARKER}"),
                 "messages": [{ "role": "user", "content": "hello" }]
             });
@@ -1532,8 +1536,8 @@ mod tests {
         }
     }
 
-    /// 同一会话挪走系统提示成功后，后续 Gemini 请求一开始就挪，不再先吃一次无明细 429；
-    /// 记录按会话隔离，Claude 模型不受影响
+    /// 同一会话挪走系统提示成功后，后续请求（Gemini 与 Claude 都一样）一开始就挪，不再先吃一次无明细 429；
+    /// 记录按会话隔离
     #[tokio::test]
     async fn prompt_block_demotion_is_remembered_per_session() {
         use axum::{Json, Router, response::IntoResponse};
@@ -1591,16 +1595,19 @@ mod tests {
         // 直接挪与先被拦再挪，发给上游的请求体完全一致
         assert_eq!(demoted[0], demoted[1]);
 
-        // Claude 不走挪系统提示的兜底：同一会话也照原样发
+        // Claude 同样记住：已确认要挪的会话直接挪，一次请求就成功；新会话先被拦一次再挪
         let (raw, req, converted) = request("claude-opus-5-5-high");
-        requests.lock().clear();
-        let _ = provider.stream_generate(&converted.envelope, &converted.model, Some("session-a"), &req, &raw, &[]).await;
+        for (session, expected_requests) in [("session-a", 1), ("session-c", 2), ("session-c", 1)] {
+            requests.lock().clear();
+            let result = provider.stream_generate(&converted.envelope, &converted.model, Some(session), &req, &raw, &[]).await;
+            assert!(result.is_ok(), "{session}");
+            let requests = requests.lock();
+            assert_eq!(requests.len(), expected_requests, "{session}");
+            let sent = requests[expected_requests - 1].to_string();
+            assert!(sent.contains("<system_instructions>") && sent.contains(MARKER), "{session}");
+        }
         server.abort();
         let _ = server.await;
-        let requests = requests.lock();
-        assert_eq!(requests.len(), 1);
-        let sent = requests[0].to_string();
-        assert!(sent.contains(MARKER) && !sent.contains("<system_instructions>"));
     }
 
     /// 空流换号：avoid 里的号挪到最后；全在 avoid 里时仍按原顺序回退

@@ -653,6 +653,7 @@ pub fn aggregate(events: &[SseEvent]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::client::QuotaPool;
 
     fn run(chunks: &[Value]) -> (Vec<SseEvent>, Value) {
         let mut st = StreamState::new("claude-opus-4-6");
@@ -855,7 +856,7 @@ mod tests {
             });
             let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
             let mut initial = converter::convert(&request, &body);
-            let context = signatures::prepare(&mut initial.envelope, &initial.model, 41, initial.session_key.as_deref());
+            let context = signatures::prepare(&mut initial.envelope, &initial.model, 41, QuotaPool::Ccpa, initial.session_key.as_deref());
             let mut st = StreamState::new(model).with_signature_context(context);
             let mut events = Vec::new();
             for part in [
@@ -890,7 +891,7 @@ mod tests {
             ]);
             let next_request: MessagesRequest = serde_json::from_value(next_body.clone()).unwrap();
             let mut next = converter::convert(&next_request, &next_body);
-            let next_context = signatures::prepare(&mut next.envelope, &next.model, 41, next.session_key.as_deref());
+            let next_context = signatures::prepare(&mut next.envelope, &next.model, 41, QuotaPool::Ccpa, next.session_key.as_deref());
             let restored = &next.envelope["request"]["contents"][1]["parts"];
             assert_eq!(restored[0]["thoughtSignature"], "sig-private-thinking");
             assert_eq!(restored[1]["thoughtSignature"], "sig-private-text");
@@ -908,7 +909,7 @@ mod tests {
             next_body["messages"].as_array_mut().unwrap().push(json!({ "role": "assistant", "content": aggregate(&second_events)["content"] }));
             let final_request: MessagesRequest = serde_json::from_value(next_body.clone()).unwrap();
             let mut final_out = converter::convert(&final_request, &next_body);
-            signatures::prepare(&mut final_out.envelope, &final_out.model, 41, final_out.session_key.as_deref());
+            signatures::prepare(&mut final_out.envelope, &final_out.model, 41, QuotaPool::Ccpa, final_out.session_key.as_deref());
             let last = final_out.envelope["request"]["contents"].as_array().unwrap().last().unwrap();
             assert_eq!(last["parts"][0]["thoughtSignature"], "sig-private-tool-c");
         }
@@ -917,7 +918,7 @@ mod tests {
     #[test]
     fn private_text_signature_and_failed_reply_are_not_exposed() {
         let mut envelope = json!({ "request": { "contents": [{ "role": "user", "parts": [{ "text": "text-only-test" }] }] } });
-        let context = signatures::prepare(&mut envelope, "model", 51, Some("meta:text-only-test"));
+        let context = signatures::prepare(&mut envelope, "model", 51, QuotaPool::Ccpa, Some("meta:text-only-test"));
         let mut st = StreamState::new("model").with_signature_context(context);
         let mut events = st.process(&json!({ "candidates": [{ "content": { "parts": [
             { "text": "answer", "thoughtSignature": "sig-private-plain-text" }
@@ -925,13 +926,13 @@ mod tests {
         events.extend(st.finish().unwrap());
         assert_eq!(aggregate(&events)["content"], json!([{ "type": "text", "text": "answer" }]));
         envelope["request"]["contents"].as_array_mut().unwrap().push(json!({ "role": "model", "parts": [{ "text": "answer" }] }));
-        signatures::prepare(&mut envelope, "model", 51, Some("meta:text-only-test"));
+        signatures::prepare(&mut envelope, "model", 51, QuotaPool::Ccpa, Some("meta:text-only-test"));
         assert_eq!(envelope["request"]["contents"][1]["parts"][0]["thoughtSignature"], "sig-private-plain-text");
 
         for continuation in [false, true] {
             let session = format!("meta:failed-reply-{continuation}");
             let mut envelope = json!({ "request": { "contents": [{ "role": "user", "parts": [{ "text": "failed" }] }] } });
-            let context = signatures::prepare(&mut envelope, "model", 52, Some(&session));
+            let context = signatures::prepare(&mut envelope, "model", 52, QuotaPool::Ccpa, Some(&session));
             let mut st = StreamState::new("model").with_signature_context(context);
             st.process(&json!({ "candidates": [{ "content": { "parts": [{ "text": "partial", "thoughtSignature": "sig-private-failed" }] } }] }));
             if continuation {
@@ -942,7 +943,7 @@ mod tests {
                 assert!(st.finish().is_err());
             }
             envelope["request"]["contents"].as_array_mut().unwrap().push(json!({ "role": "model", "parts": [{ "text": "partial" }] }));
-            signatures::prepare(&mut envelope, "model", 52, Some(&session));
+            signatures::prepare(&mut envelope, "model", 52, QuotaPool::Ccpa, Some(&session));
             assert!(envelope["request"]["contents"][1]["parts"][0].get("thoughtSignature").is_none());
         }
     }
@@ -993,14 +994,14 @@ mod tests {
             });
             let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
             let mut initial = converter::convert(&request, &body);
-            let context = signatures::prepare(&mut initial.envelope, &initial.model, 71, initial.session_key.as_deref());
+            let context = signatures::prepare(&mut initial.envelope, &initial.model, 71, QuotaPool::Ccpa, initial.session_key.as_deref());
             let mut st = StreamState::new(model).with_signature_context(context);
             let mut events = st.process(&json!({ "candidates": [{ "content": { "parts": parts }, "finishReason": "STOP" }] }));
             events.extend(st.finish().unwrap());
             body["messages"].as_array_mut().unwrap().push(json!({ "role": "assistant", "content": aggregate(&events)["content"] }));
             let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
             let mut next = converter::convert(&request, &body);
-            signatures::prepare(&mut next.envelope, &next.model, 71, next.session_key.as_deref());
+            signatures::prepare(&mut next.envelope, &next.model, 71, QuotaPool::Ccpa, next.session_key.as_deref());
             assert_eq!(next.envelope["request"]["contents"][1]["parts"], json!(expected), "{case}");
         }
     }

@@ -6,13 +6,14 @@ use std::sync::OnceLock;
 use parking_lot::RwLock;
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::consts::{
     AICODE_FETCH_CONFIG_URLS, AICODE_FETCH_LICENSES_URLS, AICODE_FETCH_QUOTA_URLS,
-    DEFAULT_USER_TIER, FETCH_MODELS_URLS, HUB_MANIFEST_URL, HUB_MANIFEST_USER_AGENT, IDE_TYPE,
-    LOAD_CODE_ASSIST_URLS, MIN_CLIENT_VERSION, OAUTH_AUTH_URL, OAUTH_SCOPES, OAUTH_TOKEN_URL,
-    QUOTA_SUMMARY_URLS, TIER_ID_PRO, TIER_ID_ULTRA, TIER_ID_ULTRA_LITE, USERINFO_URL,
+    AICODE_GENERATE_BASE_URLS, DEFAULT_USER_TIER, FETCH_MODELS_URLS, GENERATE_BASE_URLS,
+    HUB_MANIFEST_URL, HUB_MANIFEST_USER_AGENT, IDE_TYPE, LOAD_CODE_ASSIST_URLS, MIN_CLIENT_VERSION,
+    OAUTH_AUTH_URL, OAUTH_SCOPES, OAUTH_TOKEN_URL, QUOTA_SUMMARY_URLS, TIER_ID_PRO, TIER_ID_ULTRA,
+    TIER_ID_ULTRA_LITE, USERINFO_URL,
 };
 use crate::model::config::Config;
 
@@ -310,6 +311,41 @@ pub async fn user_info(client: &Client, access_token: &str) -> anyhow::Result<Us
 
 // === v1internal & aicode v1alpha ===
 
+/// 生成请求扣的额度池，两池互不相通，一池用完另一池照常可用。
+/// CCPA（cloudcode-pa 的 daily / sandbox）按订阅计，同一订阅下的号共用一份，官方客户端扣的也是它；
+/// AICode（aicode.googleapis.com）按账号单独计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuotaPool {
+    Ccpa,
+    Aicode,
+}
+
+/// 额度快照里按池记模型余量的字段：`models[].pools.<池键>`，缺键表示该池没有这个模型
+pub const QUOTA_POOLS_FIELD: &str = "pools";
+/// 额度快照里本次拉到了模型目录的池（池键列表）；不在列表里的池情况未知
+pub const QUOTA_POOL_CATALOGS_FIELD: &str = "poolCatalogs";
+
+impl QuotaPool {
+    /// 选池顺序：先在所有号上用共享的 CCPA，都不可用后再按账号顺序用各号的 AICode
+    pub const ORDER: [QuotaPool; 2] = [QuotaPool::Ccpa, QuotaPool::Aicode];
+
+    /// 额度快照 `models[].pools` 里的键
+    pub fn key(self) -> &'static str {
+        match self {
+            QuotaPool::Ccpa => "ccpa",
+            QuotaPool::Aicode => "aicode",
+        }
+    }
+
+    /// 该池的生成接口基址，按顺序尝试
+    pub fn generate_bases(self) -> &'static [&'static str] {
+        match self {
+            QuotaPool::Ccpa => GENERATE_BASE_URLS,
+            QuotaPool::Aicode => AICODE_GENERATE_BASE_URLS,
+        }
+    }
+}
+
 fn internal_post(client: &Client, url: &str, access_token: &str) -> reqwest::RequestBuilder {
     client
         .post(url)
@@ -501,7 +537,12 @@ pub async fn fetch_quota(client: &Client, access_token: &str, project_id: Option
         return Err(ccpa.err().or_else(|| aicode_config.err()).unwrap());
     }
 
+    let catalogs: Vec<&str> = [(QuotaPool::Ccpa, ccpa.is_ok()), (QuotaPool::Aicode, aicode.is_some())]
+        .into_iter()
+        .filter_map(|(pool, fetched)| fetched.then(|| pool.key()))
+        .collect();
     let mut quota = merge_quota_models(aicode, ccpa.ok());
+    quota[QUOTA_POOL_CATALOGS_FIELD] = json!(catalogs);
     let aicode_groups = aicode_status
         .as_ref()
         .and_then(|s| s.get("quotaSummary"))
@@ -558,12 +599,23 @@ fn summarize_aicode_quota(config: &Value, quota_status: Option<&Value>) -> Value
     json!({ "models": models })
 }
 
+/// 一个池里该模型的余量，存进 `models[].pools`
+fn pool_quota(model: &Value) -> Value {
+    json!({ "remainingFraction": model["remainingFraction"], "resetTime": model["resetTime"] })
+}
+
+/// 合并两边的模型目录。`pools` 分别记两池各自的余量（键见 [`QuotaPool::key`]），缺键表示该池没有这个模型；
+/// 顶层 `remainingFraction` / `resetTime` 仍取两池中更紧的一方，兼容只认顶层字段的旧数据。
 fn merge_quota_models(aicode: Option<Value>, ccpa: Option<Value>) -> Value {
     let mut by_id: HashMap<String, Value> = HashMap::new();
     if let Some(ccpa_models) = ccpa.as_ref().and_then(|v| v["models"].as_array()) {
         for m in ccpa_models {
             if let Some(id) = m["id"].as_str() {
-                by_id.insert(id.to_string(), m.clone());
+                let mut entry = m.clone();
+                let mut pools = Map::new();
+                pools.insert(QuotaPool::Ccpa.key().to_string(), pool_quota(m));
+                entry[QUOTA_POOLS_FIELD] = Value::Object(pools);
+                by_id.insert(id.to_string(), entry);
             }
         }
     }
@@ -571,6 +623,7 @@ fn merge_quota_models(aicode: Option<Value>, ccpa: Option<Value>) -> Value {
         for m in aicode_models {
             let Some(id) = m["id"].as_str() else { continue };
             let mut merged = m.clone();
+            let mut pools = Map::new();
             if let Some(prev) = by_id.get(id) {
                 let prev_tighter = match (
                     prev["remainingFraction"].as_f64(),
@@ -586,7 +639,12 @@ fn merge_quota_models(aicode: Option<Value>, ccpa: Option<Value>) -> Value {
                 if merged["displayName"].is_null() && !prev["displayName"].is_null() {
                     merged["displayName"] = prev["displayName"].clone();
                 }
+                if let Some(prev_pools) = prev[QUOTA_POOLS_FIELD].as_object() {
+                    pools = prev_pools.clone();
+                }
             }
+            pools.insert(QuotaPool::Aicode.key().to_string(), pool_quota(m));
+            merged[QUOTA_POOLS_FIELD] = Value::Object(pools);
             by_id.insert(id.to_string(), merged);
         }
     }
@@ -1221,7 +1279,23 @@ mod tests {
         assert_eq!(models[0]["id"], "claude-opus-5-5-high");
         assert_eq!(models[0]["maxTokens"], 1_000_000);
         assert_eq!(models[0]["remainingFraction"], 0.88);
+        // 只在 AICode 目录里的模型只记 AICode 池，只在 CCPA 目录里的只记 CCPA 池
+        assert_eq!(models[0]["pools"], json!({ "aicode": { "remainingFraction": 0.88, "resetTime": "2026-11-04T20:00:00Z" } }));
         assert_eq!(models[1]["id"], "gemini-4-argon-high");
+        assert_eq!(models[1]["pools"], json!({ "ccpa": { "remainingFraction": 0.95, "resetTime": "2026-11-04T18:00:00Z" } }));
+
+        // 两边都有的模型：两池余量分开记，顶层仍取更紧的一方
+        let both = merge_quota_models(
+            Some(json!({ "models": [{ "id": "claude-opus-5-5-high", "displayName": null,
+                "remainingFraction": 0.15, "resetTime": "2026-11-25T03:02:24Z" }] })),
+            Some(json!({ "models": [{ "id": "claude-opus-5-5-high", "displayName": "Claude Opus 5.5 (High)",
+                "remainingFraction": 0.99, "resetTime": "2026-11-23T11:29:28Z" }] })),
+        );
+        let opus = &both["models"][0];
+        assert_eq!(opus["remainingFraction"], 0.15);
+        assert_eq!(opus["displayName"], "Claude Opus 5.5 (High)");
+        assert_eq!(opus["pools"]["ccpa"], json!({ "remainingFraction": 0.99, "resetTime": "2026-11-23T11:29:28Z" }));
+        assert_eq!(opus["pools"]["aicode"], json!({ "remainingFraction": 0.15, "resetTime": "2026-11-25T03:02:24Z" }));
         assert_eq!(normalize_user_tier(Some("Google AI Ultra")), "g1-ultra-tier");
         assert_eq!(normalize_user_tier(Some("Google AI Pro")), "g1-pro-tier");
         assert_eq!(normalize_user_tier(None), "free-tier");

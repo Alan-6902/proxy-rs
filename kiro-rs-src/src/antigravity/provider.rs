@@ -12,12 +12,12 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::client::{self, ForbiddenKind, OAuthClient, RateLimitKind, UpstreamError};
+use super::client::{self, ForbiddenKind, OAuthClient, QuotaPool, RateLimitKind, UpstreamError};
 use super::consts::{
-    ACCOUNT_SWITCH_DELAY_MS, ACCOUNT_SWITCH_JITTER_MS, AICODE_GENERATE_BASE_URLS, API_TIMEOUT_SECS,
+    ACCOUNT_SWITCH_DELAY_MS, ACCOUNT_SWITCH_JITTER_MS, API_TIMEOUT_SECS,
     CAPACITY_COOLDOWN_SECS, COUNTS_FLUSH_SECS, DEFAULT_COOLDOWN_SECS, ENDPOINT_SWITCH_DELAY_MS,
     ENDPOINT_SWITCH_JITTER_MS, ENVELOPE_USER_AGENT, FAILURE_COUNT_TTL_SECS,
-    FORBIDDEN_COOLDOWN_SECS, GENERATE_BASE_URLS, GENERATE_READ_IDLE_SECS, LAST_USED_FLUSH_SECS,
+    FORBIDDEN_COOLDOWN_SECS, GENERATE_READ_IDLE_SECS, LAST_USED_FLUSH_SECS,
     MAX_ACCOUNT_ATTEMPTS, MIN_COOLDOWN_SECS, MODEL_NOT_FOUND_COOLDOWN_SECS, OAUTH_CALLBACK_PATH,
     OAUTH_SESSION_TIMEOUT_SECS, QUOTA_EXHAUSTED_COOLDOWN_SECS, QUOTA_REFRESH_SECS,
     RATE_LIMIT_COOLDOWN_SECS, RETRY_IN_PLACE_MAX_SECS, STICKY_SESSION_MAX, EMPTY_DUMP_DIR,
@@ -140,14 +140,15 @@ pub struct AntigravityProvider {
     api_client: Client,
     generate_client: Client,
     #[cfg(test)]
-    generate_endpoint: Option<String>,
+    generate_endpoints: HashMap<QuotaPool, String>,
     /// 登录与刷新 token 用的 OAuth 客户端，来自配置文件
     oauth: OAuthClient,
-    /// (账号, 模型) → 冷却到期时刻；额度按模型计，一个模型限流不影响同号的其它模型
-    cooldowns: Mutex<HashMap<(i64, String), Instant>>,
+    /// (账号, 额度池, 模型) → 冷却到期时刻；额度按池、按模型计，一个池限流不影响同号的另一个池和其它模型
+    cooldowns: Mutex<HashMap<(i64, QuotaPool, String), Instant>>,
     /// 账号 → 冷却到期时刻；403 这类账号级问题，所有模型一起停
     account_cooldowns: Mutex<HashMap<i64, Instant>>,
-    failure_streaks: Mutex<HashMap<(i64, String), FailureStreak>>,
+    /// (账号, 额度池, 模型) → 连续 429；两池各自阶梯递增
+    failure_streaks: Mutex<HashMap<(i64, QuotaPool, String), FailureStreak>>,
     /// 账号 → (连续 403 次数, 最近一次)；用于 403 阶梯冷却，成功即清零
     forbidden_streaks: Mutex<HashMap<i64, (usize, Instant)>>,
     /// 会话指纹 → (账号, 最近使用)；同一会话尽量固定在一个账号上
@@ -172,6 +173,23 @@ fn ladder_secs(ladder: &[u64], step: usize) -> f64 {
     ladder.get(step).or(ladder.last()).copied().unwrap_or(DEFAULT_COOLDOWN_SECS) as f64
 }
 
+/// 这个号的这个模型能不能走该额度池：以最近一次额度快照里该池的模型目录为准。
+/// 没拉到该池目录（旧快照、拉取失败），或两池目录里都没有这个模型（别名、隐藏模型）时照常去试
+fn pool_serves(account: &AgAccount, pool: QuotaPool, model: &str) -> bool {
+    let Some(quota) = account.quota.as_ref() else { return true };
+    let catalog_fetched = quota[client::QUOTA_POOL_CATALOGS_FIELD]
+        .as_array()
+        .is_some_and(|pools| pools.iter().any(|p| p.as_str() == Some(pool.key())));
+    let pools = quota["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["id"].as_str() == Some(model)))
+        .and_then(|m| m[client::QUOTA_POOLS_FIELD].as_object());
+    match pools {
+        Some(pools) if catalog_fetched => pools.contains_key(pool.key()),
+        _ => true,
+    }
+}
+
 impl AntigravityProvider {
     pub fn new(
         store: Arc<AgStore>,
@@ -184,7 +202,7 @@ impl AntigravityProvider {
             api_client: build_client(proxy, API_TIMEOUT_SECS, tls_backend)?,
             generate_client: build_streaming_client(proxy, GENERATE_READ_IDLE_SECS, tls_backend)?,
             #[cfg(test)]
-            generate_endpoint: None,
+            generate_endpoints: HashMap::new(),
             oauth,
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
@@ -433,22 +451,25 @@ impl AntigravityProvider {
         Ok(variant.upstream_model_id.clone())
     }
 
-    fn is_cooling(&self, id: i64, model: &str) -> bool {
-        let now = Instant::now();
-        {
-            let mut accounts = self.account_cooldowns.lock();
-            match accounts.get(&id) {
-                Some(until) if *until > now => return true,
-                Some(_) => {
-                    accounts.remove(&id);
-                }
-                None => {}
+    /// 整号冷却中（403 这类账号级问题）
+    fn account_cooling(&self, id: i64) -> bool {
+        let mut accounts = self.account_cooldowns.lock();
+        match accounts.get(&id) {
+            Some(until) if *until > Instant::now() => true,
+            Some(_) => {
+                accounts.remove(&id);
+                false
             }
+            None => false,
         }
+    }
+
+    /// 这个号的这个模型在该额度池上是否在冷却
+    fn pool_cooling(&self, id: i64, pool: QuotaPool, model: &str) -> bool {
         let mut map = self.cooldowns.lock();
-        let key = (id, model.to_string());
+        let key = (id, pool, model.to_string());
         match map.get(&key) {
-            Some(until) if *until > now => true,
+            Some(until) if *until > Instant::now() => true,
             Some(_) => {
                 map.remove(&key);
                 false
@@ -457,9 +478,20 @@ impl AntigravityProvider {
         }
     }
 
-    fn cool_down(&self, id: i64, model: &str, secs: f64) {
+    /// 这个号的这个模型此刻能走的额度池，按选池顺序；整号冷却时为空
+    fn ready_pools(&self, account: &AgAccount, model: &str) -> Vec<QuotaPool> {
+        if self.account_cooling(account.id) {
+            return Vec::new();
+        }
+        QuotaPool::ORDER
+            .into_iter()
+            .filter(|pool| pool_serves(account, *pool, model) && !self.pool_cooling(account.id, *pool, model))
+            .collect()
+    }
+
+    fn cool_down(&self, id: i64, pool: QuotaPool, model: &str, secs: f64) {
         let until = Instant::now() + Duration::from_secs_f64(secs.max(MIN_COOLDOWN_SECS));
-        self.cooldowns.lock().insert((id, model.to_string()), until);
+        self.cooldowns.lock().insert((id, pool, model.to_string()), until);
     }
 
     fn cool_down_account(&self, id: i64, secs: f64) {
@@ -467,12 +499,12 @@ impl AntigravityProvider {
         self.account_cooldowns.lock().insert(id, until);
     }
 
-    /// 429 的冷却秒数：上游给了等待时间就用它，否则按原因与连续次数阶梯递增
-    fn rate_limit_cooldown(&self, id: i64, model: &str, kind: RateLimitKind, hinted: Option<f64>) -> f64 {
+    /// 429 的冷却秒数：上游给了等待时间就用它，否则按原因与连续次数阶梯递增；两个额度池分开计
+    fn rate_limit_cooldown(&self, id: i64, pool: QuotaPool, model: &str, kind: RateLimitKind, hinted: Option<f64>) -> f64 {
         let now = Instant::now();
         let mut streaks = self.failure_streaks.lock();
         let streak = streaks
-            .entry((id, model.to_string()))
+            .entry((id, pool, model.to_string()))
             .or_insert(FailureStreak { kind, count: 0, last: now });
         if streak.kind != kind || now.duration_since(streak.last) > Duration::from_secs(FAILURE_COUNT_TTL_SECS) {
             streak.kind = kind;
@@ -489,8 +521,8 @@ impl AntigravityProvider {
         })
     }
 
-    fn clear_failures(&self, id: i64, model: &str) {
-        self.failure_streaks.lock().remove(&(id, model.to_string()));
+    fn clear_failures(&self, id: i64, pool: QuotaPool, model: &str) {
+        self.failure_streaks.lock().remove(&(id, pool, model.to_string()));
         self.forbidden_streaks.lock().remove(&id);
     }
 
@@ -733,7 +765,7 @@ impl AntigravityProvider {
         } else {
             enabled
         };
-        let mut ready: Vec<Arc<AgAccount>> = pool.into_iter().filter(|a| !self.is_cooling(a.id, model)).collect();
+        let mut ready: Vec<Arc<AgAccount>> = pool.into_iter().filter(|a| !self.ready_pools(a, model).is_empty()).collect();
         if ready.is_empty() {
             return Err(AgError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -744,14 +776,6 @@ impl AntigravityProvider {
         Ok(ready)
     }
 
-    /// 发送流式生成请求，返回上游响应（已确认 2xx）
-    ///
-    /// 同一账号内：daily 连不上或 5xx 时稍等后改走 sandbox；上游建议的等待很短的 429 在原号等完重试一次。
-    /// 账号间：429 / 401 / 403 / 404 换下一个号，换号前随机退避，避免短时间多号连发。
-    /// 400 通常直接返回；仅历史 thinking 缺签名时修复历史、原号重试一次。
-    /// `session_key` 只用于生成稳定的上游 `sessionId`；账号选择严格按拖动顺序，
-    /// 只把 `avoid` 里的号（本请求已在其上出过空流）挪到最后，全在里面时仍按原顺序回退。
-    /// 成功时一并返回实际处理请求的账号。
     pub async fn stream_generate(
         &self,
         envelope: &Value,
@@ -764,7 +788,9 @@ impl AntigravityProvider {
         let mut candidates = self.candidates(model, session_key)?;
         candidates.sort_by_key(|account| avoid.contains(&account.id));
         let mut last_error = AgError::new(StatusCode::BAD_GATEWAY, "Antigravity 上游调用失败");
+        // 失败全是 429（夹着某池没有这个模型的 404 也算）时整体按限流返回，客户端会退避重试
         let mut all_rate_limited = true;
+        let mut rate_limited: Option<String> = None;
         let user_agent = client::user_agent();
         let mut thinking_recovery = Some(());
         // 上游疑似按整句拉黑了系统提示时置位：本请求后续所有账号都改用「指令挪进 user」的形态；
@@ -773,210 +799,246 @@ impl AntigravityProvider {
         if demote_system {
             tracing::info!(model, "Antigravity 本会话已确认系统提示会被上游拦截，直接挪进 user 消息");
         }
+        // 本请求里已经不能再用的号（token 刷新失败、403）：后面的池也跳过
+        let mut skipped: HashSet<i64> = HashSet::new();
+        // 同一个号换池时复用 token、project 与档位，不重复刷新
+        let mut prepared: HashMap<i64, (String, Option<String>, String)> = HashMap::new();
+        let mut attempt = 0usize;
 
-        for (attempt, account) in candidates.iter().take(MAX_ACCOUNT_ATTEMPTS).enumerate() {
-            if attempt > 0 {
-                jittered_sleep(ACCOUNT_SWITCH_DELAY_MS, ACCOUNT_SWITCH_JITTER_MS).await;
+        for pool in QuotaPool::ORDER {
+            let bases = self.generate_bases(pool);
+            if bases.is_empty() {
+                continue;
             }
-            let mut token = match self.ensure_token(account, false).await {
-                Ok(t) => t,
-                Err(e) => {
-                    all_rate_limited = false;
-                    last_error = AgError::new(StatusCode::BAD_GATEWAY, format!("{}: {e}", account.email));
+            let accounts: Vec<Arc<AgAccount>> = candidates
+                .iter()
+                .filter(|a| !skipped.contains(&a.id) && pool_serves(a, pool, model) && !self.pool_cooling(a.id, pool, model))
+                .take(MAX_ACCOUNT_ATTEMPTS)
+                .cloned()
+                .collect();
+            for account in &accounts {
+                if skipped.contains(&account.id) {
                     continue;
                 }
-            };
-            let (project, user_tier) = self.ensure_project(account, &token).await;
-            let session_id = upstream_session_id(account.id, session_key);
-            let mut restored = envelope.clone();
-            let mut signature_context = signatures::prepare(&mut restored, model, account.id, session_key);
-            converter::restore_thinking_config(&mut restored, original_request, raw, model);
-            if demote_system {
-                converter::demote_system_instruction(&mut restored);
-            }
-            let mut ccpa_body = restored.clone();
-            if let Some(p) = &project {
-                ccpa_body["project"] = Value::String(p.clone());
-            }
-            ccpa_body["userAgent"] = Value::String(ENVELOPE_USER_AGENT.to_string());
-            ccpa_body["request"]["sessionId"] = Value::String(session_id.clone());
-            let mut aicode_body = to_aicode_request(&restored, model, &user_tier, &session_id);
-
-            let endpoints: Vec<(&str, bool)> = if models::prefers_aicode_endpoint(model) {
-                AICODE_GENERATE_BASE_URLS.iter().map(|base| (*base, true)).collect()
-            } else {
-                GENERATE_BASE_URLS.iter().map(|base| (*base, false))
-                    .chain(AICODE_GENERATE_BASE_URLS.iter().map(|base| (*base, true))).collect()
-            };
-            #[cfg(test)]
-            let endpoints = self.generate_endpoint.as_deref().map_or_else(
-                || endpoints.clone(), |base| vec![(base, models::prefers_aicode_endpoint(model))],
-            );
-
-            let mut retried_auth = false;
-            let mut retried_in_place = false;
-            let mut not_found_everywhere = true;
-            'endpoints: for (endpoint_index, (base, aicode)) in endpoints.iter().enumerate() {
-                if endpoint_index > 0 {
-                    jittered_sleep(ENDPOINT_SWITCH_DELAY_MS, ENDPOINT_SWITCH_JITTER_MS).await;
+                if attempt > 0 {
+                    jittered_sleep(ACCOUNT_SWITCH_DELAY_MS, ACCOUNT_SWITCH_JITTER_MS).await;
                 }
-                loop {
-                    let url = format!("{base}{STREAM_GENERATE_PATH}");
-                    let req_body = if *aicode { &aicode_body } else { &ccpa_body };
-                    let sent = self
-                        .generate_client
-                        .post(&url)
-                        .bearer_auth(&token)
-                        .header(header::USER_AGENT, &user_agent)
-                        .json(req_body)
-                        .send()
-                        .await;
-                    let resp = match sent {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::warn!("Antigravity {base} 请求失败: {e}");
-                            if !e.is_connect() {
-                                // 请求可能已送达上游：不换端点重发，避免重复扣额度
-                                self.count(account.id, AgCounter::Failure);
-                                return Err(AgError::new(StatusCode::BAD_GATEWAY, e.to_string()));
+                attempt += 1;
+                let cached = prepared.get(&account.id).cloned();
+                let (mut token, project, user_tier) = match cached {
+                    Some(ready) => ready,
+                    None => {
+                        let token = match self.ensure_token(account, false).await {
+                            Ok(t) => t,
+                            Err(e) => {
+                                all_rate_limited = false;
+                                skipped.insert(account.id);
+                                last_error = AgError::new(StatusCode::BAD_GATEWAY, format!("{}: {e}", account.email));
+                                continue;
                             }
-                            all_rate_limited = false;
+                        };
+                        let (project, user_tier) = self.ensure_project(account, &token).await;
+                        prepared.insert(account.id, (token.clone(), project.clone(), user_tier.clone()));
+                        (token, project, user_tier)
+                    }
+                };
+                let session_id = upstream_session_id(account.id, session_key);
+                let mut restored = envelope.clone();
+                let mut signature_context = signatures::prepare(&mut restored, model, account.id, pool, session_key);
+                converter::restore_thinking_config(&mut restored, original_request, raw, model);
+                if demote_system {
+                    converter::demote_system_instruction(&mut restored);
+                }
+                let mut ccpa_body = restored.clone();
+                if let Some(p) = &project {
+                    ccpa_body["project"] = Value::String(p.clone());
+                }
+                ccpa_body["userAgent"] = Value::String(ENVELOPE_USER_AGENT.to_string());
+                ccpa_body["request"]["sessionId"] = Value::String(session_id.clone());
+                let mut aicode_body = to_aicode_request(&restored, model, &user_tier, &session_id);
+                let aicode = pool == QuotaPool::Aicode;
+
+                let mut retried_auth = false;
+                let mut retried_in_place = false;
+                let mut not_found_everywhere = true;
+                'endpoints: for (endpoint_index, base) in bases.iter().enumerate() {
+                    if endpoint_index > 0 {
+                        jittered_sleep(ENDPOINT_SWITCH_DELAY_MS, ENDPOINT_SWITCH_JITTER_MS).await;
+                    }
+                    loop {
+                        let url = format!("{base}{STREAM_GENERATE_PATH}");
+                        let req_body = if aicode { &aicode_body } else { &ccpa_body };
+                        let sent = self
+                            .generate_client
+                            .post(&url)
+                            .bearer_auth(&token)
+                            .header(header::USER_AGENT, &user_agent)
+                            .json(req_body)
+                            .send()
+                            .await;
+                        let resp = match sent {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::warn!("Antigravity {base} 请求失败: {e}");
+                                if !e.is_connect() {
+                                    // 请求可能已送达上游：不换端点重发，避免重复扣额度
+                                    self.count(account.id, AgCounter::Failure);
+                                    return Err(AgError::new(StatusCode::BAD_GATEWAY, e.to_string()));
+                                }
+                                all_rate_limited = false;
+                                not_found_everywhere = false;
+                                last_error = AgError::new(StatusCode::BAD_GATEWAY, e.to_string());
+                                continue 'endpoints;
+                            }
+                        };
+                        let status = resp.status();
+                        if status.is_success() {
+                            self.count(account.id, AgCounter::Success);
+                            self.record_used(account.id);
+                            self.clear_failures(account.id, pool, model);
+                            if let Some(key) = session_key {
+                                self.bind_session(key, account.id);
+                                if demote_system {
+                                    self.remember_demoted(key);
+                                }
+                            }
+                            if account.last_error.is_some()
+                                && let Err(e) = self.store.set_error(account.id, None)
+                            {
+                                tracing::warn!("清除 Antigravity 账号 #{} 错误状态失败: {e}", account.id);
+                            }
+                            tracing::info!("Antigravity 账号 #{}（{}）经 {} 池处理 {model}", account.id, account.email, pool.key());
+                            return Ok((resp, signature_context, account.id));
+                        }
+                        let text = resp.text().await.unwrap_or_default();
+                        let detail = UpstreamError { status: status.as_u16(), body: text };
+                        tracing::warn!("Antigravity 账号 #{} {model}（{} 池）失败: {detail}", account.id, pool.key());
+                        if status != StatusCode::NOT_FOUND {
                             not_found_everywhere = false;
-                            last_error = AgError::new(StatusCode::BAD_GATEWAY, e.to_string());
-                            continue 'endpoints;
                         }
-                    };
-                    let status = resp.status();
-                    if status.is_success() {
-                        self.count(account.id, AgCounter::Success);
-                        self.record_used(account.id);
-                        self.clear_failures(account.id, model);
-                        if let Some(key) = session_key {
-                            self.bind_session(key, account.id);
-                            if demote_system {
-                                self.remember_demoted(key);
-                            }
-                        }
-                        if account.last_error.is_some()
-                            && let Err(e) = self.store.set_error(account.id, None)
-                        {
-                            tracing::warn!("清除 Antigravity 账号 #{} 错误状态失败: {e}", account.id);
-                        }
-                        tracing::info!("Antigravity 账号 #{}（{}）处理 {model}", account.id, account.email);
-                        return Ok((resp, signature_context, account.id));
-                    }
-                    let text = resp.text().await.unwrap_or_default();
-                    let detail = UpstreamError { status: status.as_u16(), body: text };
-                    tracing::warn!("Antigravity 账号 #{} {model} 失败: {detail}", account.id);
-                    if status != StatusCode::NOT_FOUND {
-                        not_found_everywhere = false;
-                    }
-                    match status {
-                        StatusCode::TOO_MANY_REQUESTS => {
-                            let suspected_block = !models::is_claude(model) && client::is_suspected_prompt_block(&detail.body);
-                            // 无明细的 RESOURCE_EXHAUSTED 多半是上游按整句拉黑了系统提示，和账号额度无关：
-                            // 不冷却账号，把客户端指令挪进首条 user 消息后原号重试一次
-                            if suspected_block && !demote_system && converter::demote_system_instruction(&mut ccpa_body) {
-                                demote_system = true;
-                                aicode_body = to_aicode_request(&ccpa_body, model, &user_tier, &session_id);
-                                tracing::warn!(account_id = account.id, model,
-                                    "Antigravity 疑似系统提示含上游拦截句（无明细 429），客户端指令挪进 user 消息后原号重试");
-                                continue;
-                            }
-                            if suspected_block && demote_system {
-                                tracing::warn!(account_id = account.id, model,
-                                    "Antigravity 系统提示挪走后仍回无明细 429，按普通限流处理");
-                            }
-                            let hinted = client::parse_retry_delay_secs(&detail.body);
-                            // 很快就能恢复：原号等一下再试，比换号更像真人，也保住前缀缓存
-                            if let Some(wait) = hinted.filter(|s| !retried_in_place && *s <= RETRY_IN_PLACE_MAX_SECS) {
-                                retried_in_place = true;
-                                tokio::time::sleep(Duration::from_secs_f64(wait.max(0.5))).await;
-                                continue;
-                            }
-                            let kind = client::classify_rate_limit(&detail.body);
-                            let secs = self.rate_limit_cooldown(account.id, model, kind, hinted);
-                            tracing::info!("Antigravity 账号 #{} {model} 限流（{kind:?}），冷却 {secs:.0}s", account.id);
-                            self.cool_down(account.id, model, secs);
-                            last_error = AgError::new(StatusCode::TOO_MANY_REQUESTS, detail.to_string());
-                            break 'endpoints;
-                        }
-                        StatusCode::FORBIDDEN => {
-                            all_rate_limited = false;
-                            self.handle_forbidden(account, &detail);
-                            last_error = AgError::new(StatusCode::BAD_GATEWAY, detail.to_string());
-                            break 'endpoints;
-                        }
-                        StatusCode::NOT_FOUND => {
-                            // 可能只是该端点没有这个模型，先试下一个端点
-                            all_rate_limited = false;
-                            last_error = AgError::new(StatusCode::BAD_GATEWAY, detail.to_string());
-                            continue 'endpoints;
-                        }
-                        StatusCode::UNAUTHORIZED if !retried_auth => {
-                            retried_auth = true;
-                            all_rate_limited = false;
-                            match self.ensure_token(account, true).await {
-                                Ok(t) => {
-                                    token = t;
+                        match status {
+                            StatusCode::TOO_MANY_REQUESTS => {
+                                let suspected_block = !models::is_claude(model) && client::is_suspected_prompt_block(&detail.body);
+                                // 无明细的 RESOURCE_EXHAUSTED 多半是上游按整句拉黑了系统提示，和账号额度无关：
+                                // 不冷却账号，把客户端指令挪进首条 user 消息后原号重试一次
+                                if suspected_block && !demote_system && converter::demote_system_instruction(&mut ccpa_body) {
+                                    demote_system = true;
+                                    aicode_body = to_aicode_request(&ccpa_body, model, &user_tier, &session_id);
+                                    tracing::warn!(account_id = account.id, model,
+                                        "Antigravity 疑似系统提示含上游拦截句（无明细 429），客户端指令挪进 user 消息后原号重试");
                                     continue;
                                 }
-                                Err(e) => {
-                                    last_error = AgError::new(StatusCode::BAD_GATEWAY, e.to_string());
-                                    break 'endpoints;
+                                if suspected_block && demote_system {
+                                    tracing::warn!(account_id = account.id, model,
+                                        "Antigravity 系统提示挪走后仍回无明细 429，按普通限流处理");
+                                }
+                                let hinted = client::parse_retry_delay_secs(&detail.body);
+                                // 很快就能恢复：原号等一下再试，比换号更像真人，也保住前缀缓存
+                                if let Some(wait) = hinted.filter(|s| !retried_in_place && *s <= RETRY_IN_PLACE_MAX_SECS) {
+                                    retried_in_place = true;
+                                    tokio::time::sleep(Duration::from_secs_f64(wait.max(0.5))).await;
+                                    continue;
+                                }
+                                let kind = client::classify_rate_limit(&detail.body);
+                                let secs = self.rate_limit_cooldown(account.id, pool, model, kind, hinted);
+                                tracing::info!("Antigravity 账号 #{} {model} 在 {} 池限流（{kind:?}），该池冷却 {secs:.0}s", account.id, pool.key());
+                                self.cool_down(account.id, pool, model, secs);
+                                rate_limited = Some(detail.to_string());
+                                last_error = AgError::new(StatusCode::TOO_MANY_REQUESTS, detail.to_string());
+                                break 'endpoints;
+                            }
+                            StatusCode::FORBIDDEN => {
+                                all_rate_limited = false;
+                                skipped.insert(account.id);
+                                self.handle_forbidden(account, &detail);
+                                last_error = AgError::new(StatusCode::BAD_GATEWAY, detail.to_string());
+                                break 'endpoints;
+                            }
+                            StatusCode::NOT_FOUND => {
+                                // 可能只是该端点没有这个模型，先试下一个端点；不算账号故障，不影响整体按限流返回
+                                last_error = AgError::new(StatusCode::BAD_GATEWAY, detail.to_string());
+                                continue 'endpoints;
+                            }
+                            StatusCode::UNAUTHORIZED if !retried_auth => {
+                                retried_auth = true;
+                                all_rate_limited = false;
+                                match self.ensure_token(account, true).await {
+                                    Ok(t) => {
+                                        token = t;
+                                        if let Some(ready) = prepared.get_mut(&account.id) {
+                                            ready.0 = token.clone();
+                                        }
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        skipped.insert(account.id);
+                                        last_error = AgError::new(StatusCode::BAD_GATEWAY, e.to_string());
+                                        break 'endpoints;
+                                    }
                                 }
                             }
-                        }
-                        StatusCode::BAD_REQUEST => {
-                            let missing_signature = (models::is_claude(model)
-                                && client::is_missing_thinking_signature(&detail.body))
-                                || (models::is_gemini(model)
-                                    && client::is_missing_function_call_signature(&detail.body));
-                            if missing_signature && thinking_recovery.take().is_some()
-                            {
-                                let mut repaired = envelope.clone();
-                                signature_context = signatures::prepare_without_thinking(
-                                    &mut repaired, model, account.id, session_key,
-                                );
-                                converter::restore_thinking_config(&mut repaired, original_request, raw, model);
-                                if let Some(p) = &project { repaired["project"] = Value::String(p.clone()); }
-                                repaired["userAgent"] = Value::String(ENVELOPE_USER_AGENT.to_string());
-                                repaired["request"]["sessionId"] = Value::String(session_id.clone());
-                                aicode_body = to_aicode_request(&repaired, model, &user_tier, &session_id);
-                                ccpa_body = repaired;
-                                tracing::warn!(account_id = account.id, model,
-                                    "Antigravity 历史思考签名缺失，保留正文和工具、修复缓存后原号重试一次");
-                                continue;
+                            StatusCode::BAD_REQUEST => {
+                                let missing_signature = (models::is_claude(model)
+                                    && client::is_missing_thinking_signature(&detail.body))
+                                    || (models::is_gemini(model)
+                                        && client::is_missing_function_call_signature(&detail.body));
+                                if missing_signature && thinking_recovery.take().is_some()
+                                {
+                                    let mut repaired = envelope.clone();
+                                    signature_context = signatures::prepare_without_thinking(
+                                        &mut repaired, model, account.id, pool, session_key,
+                                    );
+                                    converter::restore_thinking_config(&mut repaired, original_request, raw, model);
+                                    if let Some(p) = &project { repaired["project"] = Value::String(p.clone()); }
+                                    repaired["userAgent"] = Value::String(ENVELOPE_USER_AGENT.to_string());
+                                    repaired["request"]["sessionId"] = Value::String(session_id.clone());
+                                    aicode_body = to_aicode_request(&repaired, model, &user_tier, &session_id);
+                                    ccpa_body = repaired;
+                                    tracing::warn!(account_id = account.id, model,
+                                        "Antigravity 历史思考签名缺失，保留正文和工具、修复缓存后原号重试一次");
+                                    continue;
+                                }
+                                return Err(AgError::new(StatusCode::BAD_REQUEST, detail.to_string()));
                             }
-                            return Err(AgError::new(StatusCode::BAD_REQUEST, detail.to_string()));
-                        }
-                        s if s.is_server_error() => {
-                            all_rate_limited = false;
-                            last_error = AgError::new(StatusCode::BAD_GATEWAY, detail.to_string());
-                            continue 'endpoints;
-                        }
-                        _ => {
-                            all_rate_limited = false;
-                            if let Err(e) = self.store.set_error(account.id, Some(&detail.to_string())) {
-                                tracing::warn!("记录 Antigravity 账号 #{} 错误状态失败: {e}", account.id);
+                            s if s.is_server_error() => {
+                                all_rate_limited = false;
+                                last_error = AgError::new(StatusCode::BAD_GATEWAY, detail.to_string());
+                                continue 'endpoints;
                             }
-                            last_error = AgError::new(StatusCode::BAD_GATEWAY, detail.to_string());
-                            break 'endpoints;
+                            _ => {
+                                all_rate_limited = false;
+                                if let Err(e) = self.store.set_error(account.id, Some(&detail.to_string())) {
+                                    tracing::warn!("记录 Antigravity 账号 #{} 错误状态失败: {e}", account.id);
+                                }
+                                last_error = AgError::new(StatusCode::BAD_GATEWAY, detail.to_string());
+                                break 'endpoints;
+                            }
                         }
                     }
                 }
-            }
-            // 走到这里说明这个号本轮没成功（400 已提前返回，属于请求本身的问题，不计）
-            self.count(account.id, AgCounter::Failure);
-            if not_found_everywhere {
-                // 每个端点都说没有这个模型：只停这个号的这个模型，不连坐其它模型
-                self.cool_down(account.id, model, MODEL_NOT_FOUND_COOLDOWN_SECS);
+                // 走到这里说明这个号在这个池本轮没成功（400 已提前返回，属于请求本身的问题，不计）
+                self.count(account.id, AgCounter::Failure);
+                if not_found_everywhere {
+                    // 该池每个端点都说没有这个模型：只停这个号在这个池的这个模型，不连坐另一个池和其它模型
+                    self.cool_down(account.id, pool, model, MODEL_NOT_FOUND_COOLDOWN_SECS);
+                }
             }
         }
-        if all_rate_limited {
-            last_error.status = StatusCode::TOO_MANY_REQUESTS;
+        match rate_limited {
+            Some(detail) if all_rate_limited => Err(AgError::new(StatusCode::TOO_MANY_REQUESTS, detail)),
+            _ => Err(last_error),
         }
-        Err(last_error)
+    }
+
+    /// 该额度池的生成接口基址，按顺序尝试；测试只走注入的本地地址，没注入的池视为没有端点
+    fn generate_bases(&self, pool: QuotaPool) -> Vec<String> {
+        #[cfg(test)]
+        {
+            if !self.generate_endpoints.is_empty() {
+                return self.generate_endpoints.get(&pool).cloned().into_iter().collect();
+            }
+        }
+        pool.generate_bases().iter().map(|base| (*base).to_string()).collect()
     }
 
     // === 管理操作 ===
@@ -1075,9 +1137,9 @@ impl AntigravityProvider {
 
     /// 清掉某账号在内存里的冷却与失败计数
     fn forget_account_state(&self, id: i64) {
-        self.cooldowns.lock().retain(|(aid, _), _| *aid != id);
+        self.cooldowns.lock().retain(|(aid, _, _), _| *aid != id);
         self.account_cooldowns.lock().remove(&id);
-        self.failure_streaks.lock().retain(|(aid, _), _| *aid != id);
+        self.failure_streaks.lock().retain(|(aid, _, _), _| *aid != id);
         self.forbidden_streaks.lock().remove(&id);
     }
 
@@ -1240,7 +1302,7 @@ mod tests {
             let (_db, mut provider, ids) = provider_with_accounts(&["signature-recovery@test.invalid"]);
             provider.store.update_project(ids[0], Some("p"), Some("g1-ultra-tier")).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            provider.generate_endpoint = Some(format!("http://{}/v1alpha", listener.local_addr().unwrap()));
+            provider.generate_endpoints.insert(QuotaPool::Aicode, format!("http://{}/v1alpha", listener.local_addr().unwrap()));
             provider.generate_client = Client::builder().no_proxy().build().unwrap();
             let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
             let captured = requests.clone();
@@ -1273,7 +1335,7 @@ mod tests {
             });
             let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
             let mut initial = converter::convert(&req, &raw);
-            signatures::prepare(&mut initial.envelope, &initial.model, ids[0], initial.session_key.as_deref()).unwrap()
+            signatures::prepare(&mut initial.envelope, &initial.model, ids[0], QuotaPool::Aicode, initial.session_key.as_deref()).unwrap()
                 .remember(&[
                     serde_json::json!({ "text": "answer", "thoughtSignature": "private-text" }),
                     serde_json::json!({ "text": "", "thought": true, "thoughtSignature": "opaque-carrier" }),
@@ -1312,7 +1374,7 @@ mod tests {
                 assert_eq!(parts[1]["thoughtSignature"], super::super::consts::PLACEHOLDER_THOUGHT_SIGNATURE);
                 assert_eq!(requests[0]["contents"][2], requests[1]["contents"][2]);
                 let mut later = converted.envelope.clone();
-                signatures::prepare(&mut later, &converted.model, ids[0], converted.session_key.as_deref());
+                signatures::prepare(&mut later, &converted.model, ids[0], QuotaPool::Aicode, converted.session_key.as_deref());
                 assert_eq!(&later["request"]["contents"][1]["parts"], &serde_json::json!(parts));
             }
         }
@@ -1326,7 +1388,7 @@ mod tests {
         let (_db, mut provider, ids) = provider_with_accounts(&["gemini-signature@test.invalid"]);
         provider.store.update_project(ids[0], Some("p"), Some("g1-ultra-tier")).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        provider.generate_endpoint = Some(format!("http://{}/v1alpha", listener.local_addr().unwrap()));
+        provider.generate_endpoints.insert(QuotaPool::Ccpa, format!("http://{}/v1alpha", listener.local_addr().unwrap()));
         provider.generate_client = Client::builder().no_proxy().build().unwrap();
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let captured = requests.clone();
@@ -1354,7 +1416,7 @@ mod tests {
         let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
         let mut initial = converter::convert(&req, &raw);
         // 缓存里存着一份工具调用无签名的历史，命中后会覆盖 converter 补的占位签名。
-        signatures::prepare(&mut initial.envelope, &initial.model, ids[0], initial.session_key.as_deref()).unwrap()
+        signatures::prepare(&mut initial.envelope, &initial.model, ids[0], QuotaPool::Ccpa, initial.session_key.as_deref()).unwrap()
             .remember(&[
                 serde_json::json!({ "text": "answer", "thoughtSignature": "private-text" }),
                 serde_json::json!({ "functionCall": { "name": "probe", "args": {}, "id": "call_gemini" } }),
@@ -1391,6 +1453,17 @@ mod tests {
         p.candidates("m", session).unwrap()[0].id
     }
 
+    /// 这个号此刻接不了该模型：整号冷却，或能走的额度池都在冷却
+    fn cooling(p: &AntigravityProvider, id: i64, model: &str) -> bool {
+        p.ready_pools(&p.store.get(id).unwrap().unwrap(), model).is_empty()
+    }
+
+    fn cool_all_pools(p: &AntigravityProvider, id: i64, model: &str) {
+        for pool in QuotaPool::ORDER {
+            p.cool_down(id, pool, model, 60.0);
+        }
+    }
+
     /// 无明细 429 = 疑似系统提示被拦截：挪走系统提示原号重试一次，成功则不冷却；
     /// 挪走后仍失败按普通限流冷却；带明细的真实额度 429 不触发兜底
     #[tokio::test]
@@ -1407,7 +1480,7 @@ mod tests {
         ] {
             let (_db, mut provider, ids) = provider_with_accounts(&["prompt-block@test.invalid"]);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
+            provider.generate_endpoints.insert(QuotaPool::Ccpa, format!("http://{}/v1internal", listener.local_addr().unwrap()));
             provider.generate_client = Client::builder().no_proxy().build().unwrap();
             let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
             let captured = requests.clone();
@@ -1446,7 +1519,7 @@ mod tests {
             if !succeeds {
                 assert_eq!(result.err().unwrap().status, StatusCode::TOO_MANY_REQUESTS, "{behavior}");
             }
-            assert_eq!(provider.is_cooling(ids[0], &converted.model), cooling, "{behavior}");
+            assert_eq!(provider.pool_cooling(ids[0], QuotaPool::Ccpa, &converted.model), cooling, "{behavior}");
             let requests = requests.lock();
             assert_eq!(requests.len(), expected_requests, "{behavior}");
             if expected_requests == 2 {
@@ -1469,7 +1542,7 @@ mod tests {
         const MARKER: &str = "BLOCKED-PHRASE-MARKER";
         let (_db, mut provider, _ids) = provider_with_accounts(&["prompt-block-session@test.invalid"]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
+        provider.generate_endpoints.insert(QuotaPool::Ccpa, format!("http://{}/v1internal", listener.local_addr().unwrap()));
         provider.generate_client = Client::builder().no_proxy().build().unwrap();
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let captured = requests.clone();
@@ -1538,7 +1611,7 @@ mod tests {
 
         let (_db, mut provider, ids) = provider_with_accounts(&["avoid-a@test.invalid", "avoid-b@test.invalid"]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
+        provider.generate_endpoints.insert(QuotaPool::Ccpa, format!("http://{}/v1internal", listener.local_addr().unwrap()));
         provider.generate_client = Client::builder().no_proxy().build().unwrap();
         let app = Router::new().fallback(|| async { (StatusCode::OK, "ok").into_response() });
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1554,6 +1627,167 @@ mod tests {
         }
         server.abort();
         let _ = server.await;
+    }
+
+    /// 本地起一个同时冒充两个池的上游：路径以 `/v1alpha` 开头算 AICode，其余算 CCPA。
+    /// `reply` 按池返回（状态码, 响应体）；返回服务句柄与按顺序记下的 (池, 请求体)
+    async fn two_pool_upstream(
+        provider: &mut AntigravityProvider,
+        reply: fn(QuotaPool) -> (StatusCode, Value),
+    ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<(QuotaPool, Value)>>>) {
+        use axum::{Json, Router, extract::OriginalUri, response::IntoResponse};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        provider.generate_endpoints.insert(QuotaPool::Ccpa, format!("http://{addr}/v1internal"));
+        provider.generate_endpoints.insert(QuotaPool::Aicode, format!("http://{addr}/v1alpha"));
+        provider.generate_client = Client::builder().no_proxy().build().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri, Json(body): Json<Value>| {
+            let captured = captured.clone();
+            async move {
+                let pool = if uri.path().starts_with("/v1alpha") { QuotaPool::Aicode } else { QuotaPool::Ccpa };
+                captured.lock().push((pool, body));
+                let (status, body) = reply(pool);
+                (status, Json(body)).into_response()
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        (server, requests)
+    }
+
+    fn quota_exhausted_body() -> Value {
+        serde_json::json!({ "error": {
+            "code": 429, "message": "Individual quota reached.", "status": "RESOURCE_EXHAUSTED",
+            "details": [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED",
+                "metadata": { "quotaResetDelay": "3600s" } }]
+        } })
+    }
+
+    /// 先在每个号上用共享的 CCPA，都用完才按账号顺序用各号的 AICode；某池 429 只冷却该池，号仍可接这个模型
+    #[tokio::test]
+    async fn ccpa_runs_on_every_account_before_aicode_and_cools_per_pool() {
+        use crate::anthropic::types::MessagesRequest;
+
+        let (_db, mut provider, ids) = provider_with_accounts(&["pool-a@test.invalid", "pool-b@test.invalid"]);
+        let (server, requests) = two_pool_upstream(&mut provider, |pool| match pool {
+            QuotaPool::Ccpa => (StatusCode::TOO_MANY_REQUESTS, quota_exhausted_body()),
+            QuotaPool::Aicode => (StatusCode::OK, serde_json::json!({})),
+        }).await;
+        let raw = serde_json::json!({ "model": "claude-opus-5-5-high", "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "hello" }] });
+        let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let converted = converter::convert(&req, &raw);
+        let session = "meta:pool-order";
+        let model = converted.model.as_str();
+
+        let (_, _, account) = provider
+            .stream_generate(&converted.envelope, model, Some(session), &req, &raw, &[])
+            .await.unwrap();
+        assert_eq!(account, ids[0]);
+        {
+            let requests = requests.lock();
+            let order: Vec<(QuotaPool, String)> = requests.iter().map(|(pool, body)| {
+                let session_id = if *pool == QuotaPool::Aicode { &body["sessionId"] } else { &body["request"]["sessionId"] };
+                (*pool, session_id.as_str().unwrap().to_string())
+            }).collect();
+            let sid = |id: i64| upstream_session_id(id, Some(session));
+            assert_eq!(order, vec![
+                (QuotaPool::Ccpa, sid(ids[0])),
+                (QuotaPool::Ccpa, sid(ids[1])),
+                (QuotaPool::Aicode, sid(ids[0])),
+            ]);
+            assert_eq!(requests[2].1["aicode"]["experience"], model);
+            assert_eq!(requests[0].1["model"], model);
+        }
+        for id in [ids[0], ids[1]] {
+            assert!(provider.pool_cooling(id, QuotaPool::Ccpa, model));
+            assert!(!provider.pool_cooling(id, QuotaPool::Aicode, model));
+            assert!(!cooling(&provider, id, model), "CCPA 用完后该号仍能走 AICode");
+        }
+
+        // CCPA 冷却期间直接走 AICode，不再先撞一次 429
+        requests.lock().clear();
+        let (_, _, account) = provider
+            .stream_generate(&converted.envelope, model, Some(session), &req, &raw, &[])
+            .await.unwrap();
+        assert_eq!(account, ids[0]);
+        assert_eq!(requests.lock().iter().map(|(pool, _)| *pool).collect::<Vec<_>>(), vec![QuotaPool::Aicode]);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// 一池 429、另一池没有这个模型（404）时整体仍按限流返回；两池都不可用后该号退出选号
+    #[tokio::test]
+    async fn rate_limit_on_one_pool_and_missing_model_on_other_still_reports_429() {
+        use crate::anthropic::types::MessagesRequest;
+
+        let (_db, mut provider, ids) = provider_with_accounts(&["pool-404@test.invalid"]);
+        let (server, requests) = two_pool_upstream(&mut provider, |pool| match pool {
+            QuotaPool::Ccpa => (StatusCode::TOO_MANY_REQUESTS, quota_exhausted_body()),
+            QuotaPool::Aicode => (StatusCode::NOT_FOUND, serde_json::json!({ "error": {
+                "code": 404, "message": "Requested entity was not found.", "status": "NOT_FOUND" } })),
+        }).await;
+        let raw = serde_json::json!({ "model": "gemini-4-carbon-high", "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "hello" }] });
+        let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let converted = converter::convert(&req, &raw);
+        let model = converted.model.as_str();
+
+        let err = provider.stream_generate(&converted.envelope, model, None, &req, &raw, &[]).await.err().unwrap();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(err.message.contains("QUOTA_EXHAUSTED"), "{}", err.message);
+        assert_eq!(requests.lock().len(), 2);
+        assert!(provider.pool_cooling(ids[0], QuotaPool::Ccpa, model));
+        assert!(provider.pool_cooling(ids[0], QuotaPool::Aicode, model), "该池没有这个模型，按未找到冷却");
+        assert!(cooling(&provider, ids[0], model));
+        assert_eq!(provider.candidates(model, None).err().unwrap().status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// 额度快照拉到了哪个池的模型目录，就按目录判断该池能不能走；目录没拉到或两边都没有该模型时照常去试
+    #[test]
+    fn pool_serves_follows_fetched_catalogs() {
+        let (_db, p, ids) = provider_with_accounts(&["catalog@test.invalid"]);
+        let models = |catalogs: Value| serde_json::json!({
+            "poolCatalogs": catalogs,
+            "models": [
+                { "id": "claude-opus-5-5-high", "pools": { "aicode": { "remainingFraction": 0.2, "resetTime": null } } },
+                { "id": "gemini-4-carbon-high", "pools": { "ccpa": { "remainingFraction": 0.9, "resetTime": null } } },
+                { "id": "legacy-model", "remainingFraction": 1.0 },
+            ],
+        });
+        let account = |quota: Option<Value>| {
+            if let Some(quota) = &quota {
+                p.store.update_quota(ids[0], quota).unwrap();
+            }
+            p.store.get(ids[0]).unwrap().unwrap()
+        };
+
+        let none = account(None);
+        assert!(pool_serves(&none, QuotaPool::Ccpa, "claude-opus-5-5-high"));
+        assert!(pool_serves(&none, QuotaPool::Aicode, "gemini-4-carbon-high"));
+
+        let both = account(Some(models(serde_json::json!(["ccpa", "aicode"]))));
+        assert!(!pool_serves(&both, QuotaPool::Ccpa, "claude-opus-5-5-high"));
+        assert!(pool_serves(&both, QuotaPool::Aicode, "claude-opus-5-5-high"));
+        assert!(pool_serves(&both, QuotaPool::Ccpa, "gemini-4-carbon-high"));
+        assert!(!pool_serves(&both, QuotaPool::Aicode, "gemini-4-carbon-high"));
+        assert!(pool_serves(&both, QuotaPool::Aicode, "legacy-model"));
+        assert!(pool_serves(&both, QuotaPool::Aicode, "hidden-alias"));
+        // CCPA 冷却后，AICode 目录里没有的模型整号退出选号；AICode 有的模型照常可选
+        for model in ["gemini-4-carbon-high", "claude-opus-5-5-high"] {
+            p.cool_down(ids[0], QuotaPool::Ccpa, model, 60.0);
+        }
+        assert!(p.ready_pools(&both, "gemini-4-carbon-high").is_empty());
+        assert_eq!(p.ready_pools(&both, "claude-opus-5-5-high"), vec![QuotaPool::Aicode]);
+
+        // 只拉到 CCPA 目录（AICode 拉取失败）：AICode 情况未知，照常去试
+        let ccpa_only = account(Some(models(serde_json::json!(["ccpa"]))));
+        assert!(pool_serves(&ccpa_only, QuotaPool::Aicode, "gemini-4-carbon-high"));
+        assert!(!pool_serves(&ccpa_only, QuotaPool::Ccpa, "claude-opus-5-5-high"));
     }
 
     /// 某个号对同一请求必现空流时，空流重试换到下一个号拿到正文，而不是原号重试到 502
@@ -1574,7 +1808,7 @@ mod tests {
         std::fs::create_dir(&dump_dir).unwrap();
         assert_eq!(provider.empty_dump_dir().as_deref(), Some(dump_dir.as_path()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        provider.generate_endpoint = Some(format!("http://{}/v1internal", listener.local_addr().unwrap()));
+        provider.generate_endpoints.insert(QuotaPool::Ccpa, format!("http://{}/v1internal", listener.local_addr().unwrap()));
         provider.generate_client = Client::builder().no_proxy().build().unwrap();
         // 上游 sessionId 按「账号 + 会话」生成：第一个见到的（第一个号）永远回空流，其它号正常作答
         let sessions = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1830,7 +2064,7 @@ mod tests {
             assert_eq!(first_candidate(&p, Some("existing")), ids[2]);
             assert_eq!(first_candidate(&p, None), ids[2]);
         }
-        p.cool_down(ids[2], "m", 60.0);
+        cool_all_pools(&p, ids[2], "m");
         assert_eq!(first_candidate(&p, None), ids[0]);
         p.set_disabled(ids[0], true).unwrap();
         assert_eq!(first_candidate(&p, None), ids[1]);
@@ -1847,7 +2081,7 @@ mod tests {
         p.bind_session("s1", ids[2]);
         assert_eq!(first_candidate(&p, Some("s1")), ids[0]);
         assert_eq!(first_candidate(&p, None), ids[0]);
-        p.cool_down(ids[0], "m", 60.0);
+        cool_all_pools(&p, ids[0], "m");
         assert_eq!(first_candidate(&p, Some("s1")), ids[1]);
     }
 
@@ -1856,15 +2090,17 @@ mod tests {
         let (_db, p, ids) = provider_with_accounts(&["a@x"]);
         let id = ids[0];
         let quota: Vec<f64> = (0..5)
-            .map(|_| p.rate_limit_cooldown(id, "m", RateLimitKind::QuotaExhausted, None))
+            .map(|_| p.rate_limit_cooldown(id, QuotaPool::Ccpa, "m", RateLimitKind::QuotaExhausted, None))
             .collect();
         assert_eq!(quota, vec![60.0, 300.0, 1800.0, 7200.0, 7200.0]);
+        // 另一个额度池单独计，不跟着升档
+        assert_eq!(p.rate_limit_cooldown(id, QuotaPool::Aicode, "m", RateLimitKind::QuotaExhausted, None), 60.0);
         // 原因变了重新从第一档算
-        assert_eq!(p.rate_limit_cooldown(id, "m", RateLimitKind::Capacity, None), 5.0);
+        assert_eq!(p.rate_limit_cooldown(id, QuotaPool::Ccpa, "m", RateLimitKind::Capacity, None), 5.0);
         // 上游给了等待时间就以它为准
-        assert_eq!(p.rate_limit_cooldown(id, "m", RateLimitKind::Capacity, Some(42.0)), 42.0);
-        p.clear_failures(id, "m");
-        assert_eq!(p.rate_limit_cooldown(id, "m", RateLimitKind::RateLimited, None), 5.0);
+        assert_eq!(p.rate_limit_cooldown(id, QuotaPool::Ccpa, "m", RateLimitKind::Capacity, Some(42.0)), 42.0);
+        p.clear_failures(id, QuotaPool::Ccpa, "m");
+        assert_eq!(p.rate_limit_cooldown(id, QuotaPool::Ccpa, "m", RateLimitKind::RateLimited, None), 5.0);
     }
 
     #[test]
@@ -1881,7 +2117,7 @@ mod tests {
         let a = p.store.get(ids[0]).unwrap().unwrap();
         assert!(!a.disabled);
         assert!(a.last_error.as_deref().unwrap().contains(url));
-        assert!(!p.is_cooling(ids[0], "m"));
+        assert!(!cooling(&p, ids[0], "m"));
         assert!(p.candidates("m", None).unwrap().iter().all(|c| c.id != ids[0]));
 
         let banned = UpstreamError {
@@ -1897,8 +2133,8 @@ mod tests {
         assert_eq!(p.candidates("m", None).unwrap()[0].id, ids[0]);
         // 其它 403 仍按账号级冷却
         p.handle_forbidden(&accounts[0], &UpstreamError { status: 403, body: "permission denied".into() });
-        assert!(p.is_cooling(ids[0], "m"));
-        assert!(p.is_cooling(ids[0], "other-model"));
+        assert!(cooling(&p, ids[0], "m"));
+        assert!(cooling(&p, ids[0], "other-model"));
         assert!(p.store.get(ids[0]).unwrap().unwrap().last_error.unwrap().contains("暂停 1 分钟"));
     }
 
@@ -1910,7 +2146,7 @@ mod tests {
         assert_eq!(p.forbidden_cooldown(id), 300.0);
         assert_eq!(p.forbidden_cooldown(id), 1800.0);
         assert_eq!(p.forbidden_cooldown(id), 1800.0);
-        p.clear_failures(id, "m");
+        p.clear_failures(id, QuotaPool::Ccpa, "m");
         assert_eq!(p.forbidden_cooldown(id), 60.0);
     }
 
@@ -1923,7 +2159,7 @@ mod tests {
         p.handle_forbidden(&accounts[0], &UpstreamError { status: 403, body: body.into() });
         let a = p.store.get(ids[0]).unwrap().unwrap();
         assert_eq!(a.tier.as_deref(), Some("g1-ultra-lite-tier"));
-        assert!(!p.is_cooling(ids[0], "m"));
+        assert!(!cooling(&p, ids[0], "m"));
         assert_eq!(p.candidates("m", None).unwrap()[0].id, ids[0]);
     }
 

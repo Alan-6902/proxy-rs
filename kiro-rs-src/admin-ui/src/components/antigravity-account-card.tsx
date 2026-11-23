@@ -77,10 +77,12 @@ interface QuotaTileProps {
   row: QuotaRow
   window: QuotaWindow
   enabled: boolean
+  /** 占满整行：单窗口的行，或奇数块时的最后一块 */
+  wide: boolean
 }
 
-/** 单池单窗口占一块磁贴；单窗口池标题写成「池名 (窗口)」并占满整行 */
-function QuotaTile({ row, window, enabled }: QuotaTileProps) {
+/** 单池单窗口占一块磁贴；单窗口池标题写成「池名 (窗口)」 */
+function QuotaTile({ row, window, enabled, wide }: QuotaTileProps) {
   const single = row.windows.length === 1
   const title = single ? `${row.label} (${window.label})` : `${row.label} · ${window.label}`
   const fraction = window.fraction === null ? null : Math.min(Math.max(window.fraction, 0), 1)
@@ -88,7 +90,7 @@ function QuotaTile({ row, window, enabled }: QuotaTileProps) {
   const reset = fraction !== null && window.resetTime ? formatReset(window.resetTime) : null
   return (
     <div
-      className={cn('ag-tile', single && 'col-span-2', !enabled && 'opacity-40')}
+      className={cn('ag-tile', wide && 'col-span-2', !enabled && 'opacity-40')}
       title={reset ? `${title} 重置：${reset.stamp}` : title}
     >
       <div className="flex items-baseline justify-between gap-1.5">
@@ -359,8 +361,14 @@ export function AntigravityAccountCard({ account, enabledModels, isCurrent, drag
                 <div className="grid grid-cols-2 gap-1.5">
                   {rows.flatMap((row) => {
                     const enabled = row.models.some((model) => modelEnabled(model.modelIds))
-                    return row.windows.map((window) => (
-                      <QuotaTile key={`${row.key}-${window.label}`} row={row} window={window} enabled={enabled} />
+                    return row.windows.map((window, index) => (
+                      <QuotaTile
+                        key={`${row.key}-${window.label}`}
+                        row={row}
+                        window={window}
+                        enabled={enabled}
+                        wide={row.windows.length % 2 === 1 && index === row.windows.length - 1}
+                      />
                     ))
                   })}
                 </div>

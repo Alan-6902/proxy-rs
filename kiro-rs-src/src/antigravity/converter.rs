@@ -828,6 +828,7 @@ fn contents_have_tool_activity(contents: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::client::QuotaPool;
 
     fn convert_json(body: Value) -> Converted {
         let req: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
@@ -1163,7 +1164,7 @@ mod tests {
             "messages": [{ "role": "user", "content": "go" }],
         });
         let mut initial = convert_json(initial_body.clone());
-        signatures::prepare(&mut initial.envelope, &initial.model, 7, initial.session_key.as_deref()).unwrap()
+        signatures::prepare(&mut initial.envelope, &initial.model, 7, QuotaPool::Ccpa, initial.session_key.as_deref()).unwrap()
             .remember(&[json!({ "functionCall": { "name": "x", "args": {}, "id": "toolu_cached" },
                 "thoughtSignature": "sig-from-upstream-0123456789" })]);
         let mut body = initial_body;
@@ -1171,7 +1172,7 @@ mod tests {
             { "type": "tool_use", "id": "toolu_cached", "name": "x", "input": {} }
         ] }));
         let mut out = convert_json(body.clone());
-        signatures::prepare(&mut out.envelope, &out.model, 7, out.session_key.as_deref());
+        signatures::prepare(&mut out.envelope, &out.model, 7, QuotaPool::Ccpa, out.session_key.as_deref());
         let req: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
         restore_thinking_config(&mut out.envelope, &req, &body, &out.model);
         let request = &out.envelope["request"];

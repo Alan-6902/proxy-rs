@@ -1,7 +1,7 @@
-//! 签名只留在反代内部：按会话、实际模型、账号和完整历史前缀恢复。
+//! 签名只留在反代内部：按会话、实际模型、账号、额度池和完整历史前缀恢复。
 //!
 //! 客户端可丢弃无签名的 thinking；缓存仍通过正文和工具调用定位原回复。
-//! 不凭首条用户文本推断会话，不向别的账号或模型回放签名。
+//! 不凭首条用户文本推断会话，不向别的账号、额度池或模型回放签名（两池后端不保证认对方的签名）。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::client::QuotaPool;
 use super::models;
 
 const MAX_ENTRIES: usize = 2000;
@@ -168,12 +169,14 @@ fn merge_claude_thoughts(parts: &mut Vec<Value>) {
     parts.extend(tail);
 }
 
-fn prepare_inner(envelope: &mut Value, model: &str, account_id: i64, session_key: Option<&str>, recover: bool) -> Option<SignatureContext> {
+fn prepare_inner(
+    envelope: &mut Value, model: &str, account_id: i64, pool: QuotaPool, session_key: Option<&str>, recover: bool,
+) -> Option<SignatureContext> {
     // 首条文本哈希不能区分同样开场的两个会话，不能拿它恢复签名。
     let session = session_key.filter(|key| key.starts_with("meta:"))?;
     let mut prefix = Sha256::new();
     update_prefix(&mut prefix, &json!({
-        "session": session, "model": model, "account": account_id,
+        "session": session, "model": model, "account": account_id, "pool": pool.key(),
         "system": envelope["request"]["systemInstruction"],
         "tools": envelope["request"]["tools"],
     }));
@@ -213,8 +216,10 @@ fn prepare_inner(envelope: &mut Value, model: &str, account_id: i64, session_key
 }
 
 /// 上游明确拒绝历史思考签名后，保留正文和工具，重建实际请求前缀并修复命中的缓存。
-pub fn prepare_without_thinking(envelope: &mut Value, model: &str, account_id: i64, session_key: Option<&str>) -> Option<SignatureContext> {
-    let context = prepare_inner(envelope, model, account_id, session_key, true);
+pub fn prepare_without_thinking(
+    envelope: &mut Value, model: &str, account_id: i64, pool: QuotaPool, session_key: Option<&str>,
+) -> Option<SignatureContext> {
+    let context = prepare_inner(envelope, model, account_id, pool, session_key, true);
     if context.is_none()
         && let Some(contents) = envelope["request"]["contents"].as_array_mut()
     {
@@ -227,9 +232,11 @@ pub fn prepare_without_thinking(envelope: &mut Value, model: &str, account_id: i
     context
 }
 
-/// 在选号之后、发送之前恢复本账号的历史；缓存未命中保持调用方原有降级行为。
-pub fn prepare(envelope: &mut Value, model: &str, account_id: i64, session_key: Option<&str>) -> Option<SignatureContext> {
-    prepare_inner(envelope, model, account_id, session_key, false)
+/// 在选号、选池之后，发送之前恢复本账号在该池的历史；缓存未命中保持调用方原有降级行为。
+pub fn prepare(
+    envelope: &mut Value, model: &str, account_id: i64, pool: QuotaPool, session_key: Option<&str>,
+) -> Option<SignatureContext> {
+    prepare_inner(envelope, model, account_id, pool, session_key, false)
 }
 
 #[cfg(test)]
@@ -249,40 +256,41 @@ mod tests {
     }
 
     #[test]
-    fn restores_reply_only_for_same_account_model_session_and_prefix() {
+    fn restores_reply_only_for_same_account_pool_model_session_and_prefix() {
         let mut initial = envelope("signature-scope-test");
-        let context = prepare(&mut initial, "model-a", 1, Some("meta:scope-test")).unwrap();
+        let context = prepare(&mut initial, "model-a", 1, QuotaPool::Ccpa, Some("meta:scope-test")).unwrap();
         context.remember(&reply());
         initial["request"]["contents"].as_array_mut().unwrap().push(json!({ "role": "model", "parts": [
             { "text": " answer " }, { "functionCall": { "name": "read", "args": {}, "id": "call-1" } }
         ] }));
-        for (model, account, session) in [
-            ("model-b", 1, "meta:scope-test"), ("model-a", 2, "meta:scope-test"), ("model-a", 1, "meta:other-test"),
+        for (model, account, pool, session) in [
+            ("model-b", 1, QuotaPool::Ccpa, "meta:scope-test"), ("model-a", 2, QuotaPool::Ccpa, "meta:scope-test"),
+            ("model-a", 1, QuotaPool::Ccpa, "meta:other-test"), ("model-a", 1, QuotaPool::Aicode, "meta:scope-test"),
         ] {
             let mut other = initial.clone();
-            prepare(&mut other, model, account, Some(session));
+            prepare(&mut other, model, account, pool, Some(session));
             assert!(other["request"]["contents"][1]["parts"][0].get("thoughtSignature").is_none());
         }
         let mut changed = initial.clone();
         changed["request"]["contents"][0]["parts"][0]["text"] = json!("changed");
-        prepare(&mut changed, "model-a", 1, Some("meta:scope-test"));
+        prepare(&mut changed, "model-a", 1, QuotaPool::Ccpa, Some("meta:scope-test"));
         assert!(changed["request"]["contents"][1]["parts"][0].get("thoughtSignature").is_none());
         let mut changed_tools = initial.clone();
         changed_tools["request"]["tools"] = json!([{ "name": "different" }]);
-        prepare(&mut changed_tools, "model-a", 1, Some("meta:scope-test"));
+        prepare(&mut changed_tools, "model-a", 1, QuotaPool::Ccpa, Some("meta:scope-test"));
         assert!(changed_tools["request"]["contents"][1]["parts"][0].get("thoughtSignature").is_none());
-        prepare(&mut initial, "model-a", 1, Some("meta:scope-test"));
+        prepare(&mut initial, "model-a", 1, QuotaPool::Ccpa, Some("meta:scope-test"));
         assert_eq!(initial["request"]["contents"][1]["parts"], json!(reply()));
     }
 
     #[test]
     fn unknown_session_and_altered_reply_do_not_replay() {
         let mut env = envelope("signature-missing-session");
-        assert!(prepare(&mut env, "model-a", 1, None).is_none());
-        assert!(prepare(&mut env, "model-a", 1, Some("first:hash")).is_none());
-        prepare(&mut env, "model-a", 1, Some("meta:altered-test")).unwrap().remember(&reply());
+        assert!(prepare(&mut env, "model-a", 1, QuotaPool::Ccpa, None).is_none());
+        assert!(prepare(&mut env, "model-a", 1, QuotaPool::Ccpa, Some("first:hash")).is_none());
+        prepare(&mut env, "model-a", 1, QuotaPool::Ccpa, Some("meta:altered-test")).unwrap().remember(&reply());
         env["request"]["contents"].as_array_mut().unwrap().push(json!({ "role": "model", "parts": [{ "text": "altered" }] }));
-        prepare(&mut env, "model-a", 1, Some("meta:altered-test"));
+        prepare(&mut env, "model-a", 1, QuotaPool::Ccpa, Some("meta:altered-test"));
         assert!(env["request"]["contents"][1]["parts"][0].get("thoughtSignature").is_none());
     }
 
@@ -293,7 +301,7 @@ mod tests {
         ] {
             let session = "meta:cached-unsigned-thoughts";
             let mut initial = envelope("cached-unsigned-thoughts");
-            let context = prepare(&mut initial, model, 31, Some(session)).unwrap();
+            let context = prepare(&mut initial, model, 31, QuotaPool::Ccpa, Some(session)).unwrap();
             let signed = reply();
             let cached_parts = vec![
                 signed[1].clone(),
@@ -326,7 +334,7 @@ mod tests {
                 ] }),
             ]);
             let mut restored = public.clone();
-            let next_context = prepare(&mut restored, model, 31, Some(session)).unwrap();
+            let next_context = prepare(&mut restored, model, 31, QuotaPool::Ccpa, Some(session)).unwrap();
             assert_eq!(restored["request"]["contents"][1]["parts"], expected, "{model}");
 
             // 过滤后的历史要参与前缀计算，下一次工具循环仍应命中本账号缓存。
@@ -336,7 +344,7 @@ mod tests {
                 json!({ "role": "model", "parts": [{ "text": "next answer" }] }),
                 json!({ "role": "user", "parts": [{ "text": "continue" }] }),
             ]);
-            prepare(&mut public, model, 31, Some(session));
+            prepare(&mut public, model, 31, QuotaPool::Ccpa, Some(session));
             assert_eq!(public["request"]["contents"][1]["parts"], expected, "{model}");
             assert_eq!(public["request"]["contents"][3]["parts"], json!(next_parts), "{model}");
         }
@@ -348,7 +356,7 @@ mod tests {
         // 合并成一个块、保留最后签名 → 200。多轮思考被签名帧切开时必须合并。
         let session = "meta:merge-claude-thoughts";
         let mut initial = envelope("merge-claude-thoughts");
-        let context = prepare(&mut initial, "claude-opus-5-5-high", 33, Some(session)).unwrap();
+        let context = prepare(&mut initial, "claude-opus-5-5-high", 33, QuotaPool::Ccpa, Some(session)).unwrap();
         context.remember(&[
             json!({ "text": "first ", "thought": true, "thoughtSignature": "sig-first" }),
             json!({ "text": "", "thought": true, "thoughtSignature": "sig-second" }),
@@ -360,7 +368,7 @@ mod tests {
             { "text": "answer" },
             { "functionCall": { "name": "AskUserQuestion", "args": { "questions": [] }, "id": "call-ask" } }
         ] }));
-        prepare(&mut initial, "claude-opus-5-5-high", 33, Some(session));
+        prepare(&mut initial, "claude-opus-5-5-high", 33, QuotaPool::Ccpa, Some(session));
         let parts = initial["request"]["contents"][1]["parts"].as_array().unwrap();
         assert_eq!(parts.iter().filter(|part| part["thought"] == true).count(), 1);
         assert_eq!(parts[0], json!({ "text": "first second", "thought": true, "thoughtSignature": "sig-second" }));
@@ -393,7 +401,7 @@ mod tests {
                     image, tool
                 ] }), result.clone(),
             ]);
-            let context = prepare_without_thinking(&mut env, "claude-opus-5-5-high", 32, session);
+            let context = prepare_without_thinking(&mut env, "claude-opus-5-5-high", 32, QuotaPool::Ccpa, session);
             assert_eq!(context.is_some(), session.is_some());
             let mut expected_tool = tool.clone();
             expected_tool["thoughtSignature"] = json!(super::super::consts::PLACEHOLDER_THOUGHT_SIGNATURE);

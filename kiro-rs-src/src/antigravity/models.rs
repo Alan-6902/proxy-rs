@@ -209,11 +209,6 @@ pub fn fallback_tier_model(model: &str) -> Option<&'static str> {
         .map(|(_, fallback, _)| *fallback)
 }
 
-/// 新后端 aicode.googleapis.com/v1alpha 优先的模型（Claude 5.5 系列仅在新后端开放）
-pub fn prefers_aicode_endpoint(model: &str) -> bool {
-    is_claude_5_5(model)
-}
-
 fn spec(model: &str) -> Option<(i32, i32)> {
     let resolved = lookup(SPEC_ALIASES, model).unwrap_or(model);
     SPECS

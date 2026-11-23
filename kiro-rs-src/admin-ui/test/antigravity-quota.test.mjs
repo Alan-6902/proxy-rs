@@ -247,3 +247,70 @@ test('Gemini 分组缺失时未知周额窗口为 null', () => {
   assert.equal(rows[0].windows[0].fraction, 0.81)
   assert.equal(rows[0].windows[1].fraction, null)
 })
+
+const pooled = (id, displayName, pools) => ({
+  id, displayName, remainingFraction: 0, resetTime: null, pools,
+})
+
+test('分池快照：Claude 的 5h / 周额只看共享池，号自己的独立池单独一块', () => {
+  const sharedWeeklyReset = '2026-11-17T06:29:28Z'
+  const ownReset = '2026-11-12T03:02:24Z'
+  const rows = quotaRows({
+    quota: {
+      models: [pooled('claude-opus-5-5-high', 'Claude Opus 5.5 (High)', {
+        ccpa: { remainingFraction: 0.99, resetTime: fiveHourReset },
+        aicode: { remainingFraction: 0.15, resetTime: ownReset },
+      })],
+      groups: [claudeGroup([0.99, fiveHourReset], [0.998, sharedWeeklyReset])],
+    },
+    quotaUpdatedMs: NOW_MS,
+  }, ['claude-opus-5-5-high'], NOW_MS)
+  assert.deepEqual(rows.map((row) => [row.key, row.windows]), [
+    ['claude', [
+      { label: '5h', fraction: 0.99, resetTime: fiveHourReset },
+      { label: 'Weekly', fraction: 0.998, resetTime: sharedWeeklyReset },
+      { label: '独立池', fraction: 0.15, resetTime: ownReset },
+    ]],
+  ])
+})
+
+test('分池快照：模型只在独立池时不展示共享池的分组额度；只在共享池的模型不出独立池', () => {
+  const ownReset = '2026-11-12T19:42:00Z'
+  const account = {
+    quota: {
+      models: [
+        pooled('claude-opus-5-5-high', 'Claude Opus 5.5 (High)', { aicode: { remainingFraction: 0, resetTime: ownReset } }),
+        pooled('gemini-4-hydrogen-xhigh', 'Gemini 4 Hydrogen (XHigh)', { ccpa: { remainingFraction: 0.97, resetTime: fiveHourReset } }),
+      ],
+      groups: [
+        claudeGroup([1, fiveHourReset], [1, '2026-11-17T20:00:00Z']),
+        geminiGroup([0.97, fiveHourReset], [0.99, '2026-11-15T17:45:09Z']),
+      ],
+    },
+    quotaUpdatedMs: NOW_MS,
+  }
+  const rows = quotaRows(account, ['claude-opus-5-5-high', 'gemini-4-hydrogen-xhigh'], NOW_MS)
+  assert.deepEqual(rows.map((row) => [row.key, row.windows.map((w) => [w.label, w.fraction])]), [
+    ['gemini', [['5h', 0.97], ['Weekly', 0.99]]],
+    ['claude', [['独立池', 0]]],
+  ])
+})
+
+test('分池快照：独立池取所选模型中最紧的一个', () => {
+  const rows = quotaRows({
+    quota: {
+      models: [
+        pooled('claude-opus-5-5-high', 'Claude Opus 5.5 (High)', {
+          ccpa: { remainingFraction: 1, resetTime: fiveHourReset },
+          aicode: { remainingFraction: 0.6, resetTime: fiveHourReset },
+        }),
+        pooled('gpt-oss-120b-medium', 'GPT-OSS 120B (Medium)', {
+          ccpa: { remainingFraction: 1, resetTime: fiveHourReset },
+          aicode: { remainingFraction: 0.4, resetTime: opusWeeklyReset },
+        }),
+      ],
+    },
+    quotaUpdatedMs: NOW_MS,
+  }, ['claude-opus-5-5-high', 'gpt-oss-120b-medium'], NOW_MS)
+  assert.deepEqual(rows[0].windows.at(-1), { label: '独立池', fraction: 0.4, resetTime: opusWeeklyReset })
+})

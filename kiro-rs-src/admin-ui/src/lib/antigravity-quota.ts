@@ -1,4 +1,4 @@
-import type { AgAccount, AgCatalogModel, AgQuotaBucket, AgQuotaGroup, AgQuotaModel } from '../types/api'
+import type { AgAccount, AgCatalogModel, AgQuotaBucket, AgQuotaGroup, AgQuotaModel, AgQuotaPool } from '../types/api'
 import { cleanBaseDisplayName, parseModelVariant } from './antigravity-models.ts'
 
 export interface QuotaWindow {
@@ -28,8 +28,12 @@ const POOL_LABELS: Record<PoolKey, string> = {
 }
 const LABEL_FIVE_HOUR = '5h'
 const LABEL_WEEKLY = 'Weekly'
+/** 按账号单独计的 AICode 额度；5h / 周额两块是同一订阅下共享的 CCPA 额度 */
+const LABEL_OWN_POOL = '独立池'
+const QUOTA_POOL_SHARED: AgQuotaPool = 'ccpa'
+const QUOTA_POOL_OWN: AgQuotaPool = 'aicode'
 
-/** 一个共享额度池；池内同款模型合并为一个开关。 */
+/** 一行额度（Gemini 或 Claude）；同款模型合并为一个开关。 */
 export interface QuotaRow {
   key: PoolKey
   label: string
@@ -104,10 +108,9 @@ const bucketLimits = (buckets: AgQuotaBucket[]): QuotaConstraint[] =>
   buckets.map((b) => ({ fraction: b.remainingFraction, resetTime: b.resetTime }))
 
 /**
- * 每个池取「分组窗口桶 + 已勾选模型的单模型桶」中的最紧约束：
- * - Gemini、Claude/GPT：5h + 周双窗口。单模型桶按 resetTime 与分组桶同源匹配归窗，匹配不上时超出 5h10m 视为周额。
- *   Claude 5.5 的单模型桶在周池耗尽时会直接变 0% 并给出几天后的解封时刻，而 `3p-*` 分组桶此时可能仍报 100%，
- *   所以单模型桶必须参与合并，不能只看分组桶。
+ * 共享池（CCPA）取「分组窗口桶 + 已勾选模型在共享池的单模型桶」中的最紧约束，按 5h + 周双窗口展示。
+ * 单模型桶按 resetTime 与分组桶同源匹配归窗，匹配不上时超出 5h10m 视为周额。
+ * 旧快照不分池，顶层单模型余量混着独立池的数，也按这里合并，与分池前的展示一致。
  */
 const poolWindows = (
   key: PoolKey,
@@ -146,15 +149,28 @@ const poolRow = (
   groups: AgQuotaGroup[],
   refMs: number,
 ): QuotaRow => {
-  const modelConstraints: QuotaConstraint[] = []
+  const sharedConstraints: QuotaConstraint[] = []
+  const ownConstraints: QuotaConstraint[] = []
+  let servedByShared = false
   const seenQuotaIds = new Set<string>()
   for (const { quotaModel } of selections) {
     if (seenQuotaIds.has(quotaModel.id)) continue
     seenQuotaIds.add(quotaModel.id)
-    modelConstraints.push({ fraction: quotaModel.remainingFraction, resetTime: quotaModel.resetTime })
+    // 旧快照不分池：顶层余量按共享池算
+    const shared = quotaModel.pools ? quotaModel.pools[QUOTA_POOL_SHARED] : quotaModel
+    if (shared) {
+      servedByShared = true
+      sharedConstraints.push({ fraction: shared.remainingFraction, resetTime: shared.resetTime })
+    }
+    const own = quotaModel.pools?.[QUOTA_POOL_OWN]
+    if (own) ownConstraints.push({ fraction: own.remainingFraction, resetTime: own.resetTime })
   }
 
-  const windows = poolWindows(key, modelConstraints, groups, refMs)
+  // 勾选的模型都只在独立池时不展示共享池：那里的分组额度属于别的模型
+  const windows = [
+    ...(servedByShared || ownConstraints.length === 0 ? poolWindows(key, sharedConstraints, groups, refMs) : []),
+    ...(ownConstraints.length > 0 ? [tightest(LABEL_OWN_POOL, ownConstraints)] : []),
+  ]
 
   const grouped = new Map<string, { label: string; modes: { rank: number; text: string }[]; modelIds: string[] }>()
   for (const item of selections) {
@@ -190,7 +206,7 @@ const poolRow = (
   }
 }
 
-/** 勾选模型按 Gemini / Claude 两个共享池各展示一次额度，同款模型的多个思考模式合并为一个开关。 */
+/** 勾选模型按 Gemini / Claude 两行展示：共享池的 5h 与周额，加上该号的独立池（模型在独立池有额度时）；同款模型的多个思考模式合并为一个开关。 */
 export function quotaRows(
   account: Pick<AgAccount, 'quota'> & { quotaUpdatedMs?: number | null },
   enabledModels?: Iterable<EnabledModelInput>,

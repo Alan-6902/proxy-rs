@@ -543,11 +543,9 @@ pub async fn fetch_quota(client: &Client, access_token: &str, project_id: Option
         .collect();
     let mut quota = merge_quota_models(aicode, ccpa.ok());
     quota[QUOTA_POOL_CATALOGS_FIELD] = json!(catalogs);
-    let aicode_groups = aicode_status
-        .as_ref()
-        .and_then(|s| s.get("quotaSummary"))
-        .map(summarize_quota_groups);
-    if let Some(groups) = merge_quota_groups(ccpa_groups, aicode_groups) {
+    // 分组桶（5h / 周额）只取 CCPA：卡片上这两块就是共享池；AICode 的 quotaSummary 是恒 1.0 的占位数据，
+    // 并进来会在 CCPA 缺组时冒充真实余量
+    if let Some(groups) = ccpa_groups.filter(|g| g.as_array().is_some_and(|a| !a.is_empty())) {
         quota["groups"] = groups;
     }
     Ok(quota)
@@ -743,59 +741,6 @@ fn summarize_quota_groups(v: &Value) -> Value {
         })
         .unwrap_or_default();
     Value::Array(groups)
-}
-
-/// 合并 CCPA 与 AICode 的分组桶：AICode 的 `quotaSummary` 常对带项目消耗返回恒 `1.0` 占位值，
-/// 同一 `bucketId`（或同组同 `window`）保留 `remainingFraction` 更紧的一方。
-fn merge_quota_groups(ccpa: Option<Value>, aicode: Option<Value>) -> Option<Value> {
-    let non_empty = |v: Option<Value>| v.and_then(|g| g.as_array().cloned()).filter(|a| !a.is_empty());
-    match (non_empty(ccpa), non_empty(aicode)) {
-        (None, None) => None,
-        (Some(g), None) | (None, Some(g)) => Some(Value::Array(g)),
-        (Some(mut out), Some(extra)) => {
-            for ag in extra {
-                let Some(existing) = out.iter_mut().find(|cg| cg["displayName"] == ag["displayName"]) else {
-                    out.push(ag);
-                    continue;
-                };
-                let (Some(target_buckets), Some(incoming_buckets)) = (
-                    existing.get_mut("buckets").and_then(Value::as_array_mut),
-                    ag.get("buckets").and_then(Value::as_array),
-                ) else {
-                    continue;
-                };
-                for ab in incoming_buckets {
-                    let matched = target_buckets.iter_mut().find(|cb| {
-                        (!cb["bucketId"].is_null() && cb["bucketId"] == ab["bucketId"])
-                            || (cb["bucketId"].is_null()
-                                && ab["bucketId"].is_null()
-                                && !cb["window"].is_null()
-                                && cb["window"] == ab["window"])
-                    });
-                    let Some(cb) = matched else {
-                        target_buckets.push(ab.clone());
-                        continue;
-                    };
-                    if cb["window"].is_null() && !ab["window"].is_null() {
-                        cb["window"] = ab["window"].clone();
-                    }
-                    let incoming_tighter = match (
-                        cb["remainingFraction"].as_f64(),
-                        ab["remainingFraction"].as_f64(),
-                    ) {
-                        (None, Some(_)) => true,
-                        (Some(c), Some(a)) => a < c,
-                        _ => false,
-                    };
-                    if incoming_tighter {
-                        cb["remainingFraction"] = ab["remainingFraction"].clone();
-                        cb["resetTime"] = ab["resetTime"].clone();
-                    }
-                }
-            }
-            Some(Value::Array(out))
-        }
-    }
 }
 
 /// 429 的具体原因，决定冷却时长
@@ -1020,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_and_merges_quota_groups_and_models() {
+    fn summarizes_quota_groups_and_merges_models() {
         let ccpa_groups = summarize_quota_groups(&json!({
             "groups": [{
                 "displayName": "Gemini Models",
@@ -1045,15 +990,12 @@ mod tests {
                 ]
             }]
         }));
+        assert_eq!(ccpa_groups[0]["buckets"][1]["remainingFraction"], 0.88);
+        assert_eq!(ccpa_groups[0]["buckets"][1]["resetTime"], "2026-11-14T07:35:22Z");
+        assert!(ccpa_groups[0].get("description").is_none());
         assert_eq!(aicode_groups[0]["buckets"][0]["window"], "5h");
         assert_eq!(aicode_groups[1]["buckets"][0]["remainingFraction"], Value::Null);
         assert_eq!(summarize_quota_groups(&json!({})), json!([]));
-
-        let merged_groups = merge_quota_groups(Some(ccpa_groups), Some(aicode_groups)).unwrap();
-        assert_eq!(merged_groups[0]["buckets"][0]["remainingFraction"], 0.81);
-        assert_eq!(merged_groups[0]["buckets"][0]["resetTime"], "2026-11-10T20:16:22Z");
-        assert_eq!(merged_groups[0]["buckets"][1]["remainingFraction"], 0.88);
-        assert_eq!(merged_groups.as_array().unwrap().len(), 2);
 
         let merged_models = merge_quota_models(
             Some(json!({ "models": [

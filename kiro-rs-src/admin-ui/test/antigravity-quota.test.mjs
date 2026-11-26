@@ -22,6 +22,10 @@ const geminiGroup = (five, weekly) => ({
   buckets: [bucket('gemini-5h', '5h', ...five), bucket('gemini-weekly', 'weekly', ...weekly)],
 })
 
+const pooled = (id, displayName, pools) => ({
+  id, displayName, remainingFraction: 0, resetTime: null, pools,
+})
+
 const ultraModels = [
   model('claude-opus-4-6-thinking', 1, 'Claude Opus 4.6 (Thinking)'),
   model('claude-sonnet-5-5-high', 0.5, 'Claude Sonnet 5.5 (High)'),
@@ -170,15 +174,15 @@ test('未知 Gemini 模型归 Gemini，其余新模型归 Claude 池，缺展示
   ])
 })
 
-test('Gemini 与 Claude 都展示 5h / 周双窗口；Claude 周池耗尽时单模型 0% 压过仍报 100% 的分组桶', () => {
+test('Gemini 与 Claude 都展示 5h / 周双窗口，以分组桶为准', () => {
   const gem5hReset = '2026-11-10T20:16:22Z'
   const gemWeeklyReset = '2026-11-14T07:35:22Z'
-  const fakeWeeklyReset = '2026-11-17T20:00:00Z'
+  const claudeWeeklyReset = '2026-11-17T20:00:00Z'
   const rows = quotaRows({
     quota: {
       models: ultraModels,
       groups: [
-        claudeGroup([1, fiveHourReset], [1, fakeWeeklyReset]),
+        claudeGroup([0.69, fiveHourReset], [0.85, claudeWeeklyReset]),
         geminiGroup([0.81, gem5hReset], [0.88, gemWeeklyReset]),
       ],
     },
@@ -190,7 +194,41 @@ test('Gemini 与 Claude 都展示 5h / 周双窗口；Claude 周池耗尽时单�
     { label: 'Weekly', fraction: 0.88, resetTime: gemWeeklyReset },
   ])
   assert.deepEqual(rows[1].windows, [
-    { label: '5h', fraction: 1, resetTime: fiveHourReset },
+    { label: '5h', fraction: 0.69, resetTime: fiveHourReset },
+    { label: 'Weekly', fraction: 0.85, resetTime: claudeWeeklyReset },
+  ])
+})
+
+test('分池快照：CCPA 单模型报 0 而分组桶有余量时，周额按分组桶显示', () => {
+  const ccpaModelReset = '2026-11-14T06:29:28Z'
+  const weeklyReset = '2026-11-17T04:13:00Z'
+  const rows = quotaRows({
+    quota: {
+      models: [pooled('claude-opus-5-5-high', 'Claude Opus 5.5 (High)', {
+        ccpa: { remainingFraction: 0, resetTime: ccpaModelReset },
+        aicode: { remainingFraction: 1, resetTime: fiveHourReset },
+      })],
+      groups: [claudeGroup([0.69, fiveHourReset], [0.85, weeklyReset])],
+    },
+    quotaUpdatedMs: NOW_MS,
+  }, ['claude-opus-5-5-high'], NOW_MS)
+  assert.deepEqual(rows[0].windows, [
+    { label: '5h', fraction: 0.69, resetTime: fiveHourReset },
+    { label: 'Weekly', fraction: 0.85, resetTime: weeklyReset },
+    { label: '独立池', fraction: 1, resetTime: fiveHourReset },
+  ])
+})
+
+test('某窗口缺分组桶时用单模型桶顶上', () => {
+  const rows = quotaRows({
+    quota: {
+      models: [model('claude-opus-5-5-high', 0, 'Claude Opus 5.5 (High)', opusWeeklyReset)],
+      groups: [{ displayName: 'Claude and GPT models', buckets: [bucket('3p-5h', '5h', 0.7, fiveHourReset)] }],
+    },
+    quotaUpdatedMs: NOW_MS,
+  }, ['claude-opus-5-5-high'], NOW_MS)
+  assert.deepEqual(rows[0].windows, [
+    { label: '5h', fraction: 0.7, resetTime: fiveHourReset },
     { label: 'Weekly', fraction: 0, resetTime: opusWeeklyReset },
   ])
 })
@@ -246,10 +284,6 @@ test('Gemini 分组缺失时未知周额窗口为 null', () => {
   const rows = quotaRows({ quota: { models: ultraModels }, quotaUpdatedMs: NOW_MS }, ['gemini-2.5-pro'], NOW_MS)
   assert.equal(rows[0].windows[0].fraction, 0.81)
   assert.equal(rows[0].windows[1].fraction, null)
-})
-
-const pooled = (id, displayName, pools) => ({
-  id, displayName, remainingFraction: 0, resetTime: null, pools,
 })
 
 test('分池快照：Claude 的 5h / 周额只看共享池，号自己的独立池单独一块', () => {

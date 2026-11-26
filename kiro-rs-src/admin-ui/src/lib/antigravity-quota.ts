@@ -105,12 +105,21 @@ interface ResolvedSelection {
 }
 
 const bucketLimits = (buckets: AgQuotaBucket[]): QuotaConstraint[] =>
-  buckets.map((b) => ({ fraction: b.remainingFraction, resetTime: b.resetTime }))
+  buckets
+    .filter((b) => b.remainingFraction !== null)
+    .map((b) => ({ fraction: b.remainingFraction, resetTime: b.resetTime }))
+
+/** 有分组桶读数就以它为准；没有时才用单模型桶顶上 */
+const windowLimit = (label: string, buckets: AgQuotaBucket[], models: QuotaConstraint[]): QuotaWindow => {
+  const fromBuckets = bucketLimits(buckets)
+  return tightest(label, fromBuckets.length > 0 ? fromBuckets : models)
+}
 
 /**
- * 共享池（CCPA）取「分组窗口桶 + 已勾选模型在共享池的单模型桶」中的最紧约束，按 5h + 周双窗口展示。
- * 单模型桶按 resetTime 与分组桶同源匹配归窗，匹配不上时超出 5h10m 视为周额。
- * 旧快照不分池，顶层单模型余量混着独立池的数，也按这里合并，与分池前的展示一致。
+ * 共享池（CCPA）按 5h + 周双窗口展示，以分组窗口桶为准。
+ * 单模型桶不参与：CCPA 对 Claude 的单模型余量长期报 0，请求却照常扣分组桶，混进来会把周额误显示成 0%。
+ * 只有某个窗口没有分组桶（拉取失败、旧快照）时，才用已勾选模型的单模型桶顶上：
+ * 按 resetTime 与分组桶同源匹配归窗，匹配不上时超出 5h10m 视为周额。
  */
 const poolWindows = (
   key: PoolKey,
@@ -138,8 +147,8 @@ const poolWindows = (
   }
 
   return [
-    tightest(LABEL_FIVE_HOUR, [...bucketLimits(fiveHourBuckets), ...fiveHourModels]),
-    tightest(LABEL_WEEKLY, [...bucketLimits(weeklyBuckets), ...weeklyModels]),
+    windowLimit(LABEL_FIVE_HOUR, fiveHourBuckets, fiveHourModels),
+    windowLimit(LABEL_WEEKLY, weeklyBuckets, weeklyModels),
   ]
 }
 

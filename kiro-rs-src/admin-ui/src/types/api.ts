@@ -120,8 +120,8 @@ export interface AddCredentialResponse {
 
 // === Antigravity 账号池（/ag/v1） ===
 
-/** 两个互不相通的额度池：ccpa 按订阅共享（官方客户端也扣这份），aicode 按账号独立 */
-export type AgQuotaPool = 'ccpa' | 'aicode'
+/** 额度池：ccpa 按订阅共享（官方客户端也扣这份）。旧快照里可能还留有已停用的 aicode 独立池键，不读取 */
+export type AgQuotaPool = 'ccpa'
 
 /** 一个额度池里该模型的余量 */
 export interface AgPoolQuota {
@@ -132,7 +132,7 @@ export interface AgPoolQuota {
 export interface AgQuotaModel {
   id: string
   displayName: string | null
-  /** 两池中更紧的一方，兼容旧数据 */
+  /** 兼容只认顶层字段的旧数据 */
   remainingFraction: number
   resetTime: string | null
   /** 按池分开的余量；缺键表示该池没有这个模型，旧快照没有此字段 */

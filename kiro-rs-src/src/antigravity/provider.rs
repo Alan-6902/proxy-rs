@@ -23,7 +23,7 @@ use super::consts::{
     RATE_LIMIT_COOLDOWN_SECS, RETRY_IN_PLACE_MAX_SECS, STICKY_SESSION_MAX, EMPTY_DUMP_DIR,
     STICKY_SESSION_TTL_SECS, STREAM_GENERATE_PATH, TOKEN_REFRESH_SKEW_MS, VERSION_REFRESH_SECS,
 };
-use super::converter::{to_aicode_request, upstream_session_id};
+use super::converter::upstream_session_id;
 use super::{converter, models, signatures};
 use super::store::{AgAccount, AgAccountView, AgCounter, AgStore, NewAccount};
 use crate::http_client::{ProxyConfig, build_client, build_streaming_client};
@@ -143,11 +143,11 @@ pub struct AntigravityProvider {
     generate_endpoints: HashMap<QuotaPool, String>,
     /// 登录与刷新 token 用的 OAuth 客户端，来自配置文件
     oauth: OAuthClient,
-    /// (账号, 额度池, 模型) → 冷却到期时刻；额度按池、按模型计，一个池限流不影响同号的另一个池和其它模型
+    /// (账号, 额度池, 模型) → 冷却到期时刻；额度按模型计，一个模型限流不影响同号的其它模型
     cooldowns: Mutex<HashMap<(i64, QuotaPool, String), Instant>>,
     /// 账号 → 冷却到期时刻；403 这类账号级问题，所有模型一起停
     account_cooldowns: Mutex<HashMap<i64, Instant>>,
-    /// (账号, 额度池, 模型) → 连续 429；两池各自阶梯递增
+    /// (账号, 额度池, 模型) → 连续 429，阶梯递增
     failure_streaks: Mutex<HashMap<(i64, QuotaPool, String), FailureStreak>>,
     /// 账号 → (连续 403 次数, 最近一次)；用于 403 阶梯冷却，成功即清零
     forbidden_streaks: Mutex<HashMap<i64, (usize, Instant)>>,
@@ -174,7 +174,7 @@ fn ladder_secs(ladder: &[u64], step: usize) -> f64 {
 }
 
 /// 这个号的这个模型能不能走该额度池：以最近一次额度快照里该池的模型目录为准。
-/// 没拉到该池目录（旧快照、拉取失败），或两池目录里都没有这个模型（别名、隐藏模型）时照常去试
+/// 没拉到该池目录（旧快照、拉取失败），或快照里没有这个模型（别名、隐藏模型）时照常去试
 fn pool_serves(account: &AgAccount, pool: QuotaPool, model: &str) -> bool {
     let Some(quota) = account.quota.as_ref() else { return true };
     let catalog_fetched = quota[client::QUOTA_POOL_CATALOGS_FIELD]
@@ -278,7 +278,7 @@ impl AntigravityProvider {
 
     async fn refresh_quota(&self, account: &AgAccount) -> anyhow::Result<()> {
         let token = self.ensure_token(account, false).await?;
-        let (project, _) = self.ensure_project(account, &token).await;
+        let project = self.ensure_project(account, &token).await;
         let quota = client::fetch_quota(&self.api_client, &token, project.as_deref()).await?;
         self.store.update_quota(account.id, &quota)?;
         Ok(())
@@ -499,7 +499,7 @@ impl AntigravityProvider {
         self.account_cooldowns.lock().insert(id, until);
     }
 
-    /// 429 的冷却秒数：上游给了等待时间就用它，否则按原因与连续次数阶梯递增；两个额度池分开计
+    /// 429 的冷却秒数：上游给了等待时间就用它，否则按原因与连续次数阶梯递增
     fn rate_limit_cooldown(&self, id: i64, pool: QuotaPool, model: &str, kind: RateLimitKind, hinted: Option<f64>) -> f64 {
         let now = Instant::now();
         let mut streaks = self.failure_streaks.lock();
@@ -700,28 +700,20 @@ impl AntigravityProvider {
         }
     }
 
-    async fn ensure_project(&self, account: &AgAccount, token: &str) -> (Option<String>, String) {
+    async fn ensure_project(&self, account: &AgAccount, token: &str) -> Option<String> {
         if account.project_id.is_some() && account.tier.is_some() {
-            return (
-                account.project_id.clone(),
-                client::normalize_user_tier(account.tier.as_deref()),
-            );
+            return account.project_id.clone();
         }
         match client::load_code_assist(&self.api_client, token).await {
             Ok(info) => {
                 if let Err(e) = self.store.update_project(account.id, info.project_id.as_deref(), info.tier.as_deref()) {
                     tracing::warn!("保存 Antigravity projectId 失败: {e}");
                 }
-                let project = info.project_id.or_else(|| account.project_id.clone());
-                let tier = client::normalize_user_tier(info.tier.as_deref().or(account.tier.as_deref()));
-                (project, tier)
+                info.project_id.or_else(|| account.project_id.clone())
             }
             Err(e) => {
                 tracing::warn!("Antigravity 账号 #{} loadCodeAssist 失败: {e}", account.id);
-                (
-                    account.project_id.clone(),
-                    client::normalize_user_tier(account.tier.as_deref()),
-                )
+                account.project_id.clone()
             }
         }
     }
@@ -802,8 +794,8 @@ impl AntigravityProvider {
         }
         // 本请求里已经不能再用的号（token 刷新失败、403）：后面的池也跳过
         let mut skipped: HashSet<i64> = HashSet::new();
-        // 同一个号换池时复用 token、project 与档位，不重复刷新
-        let mut prepared: HashMap<i64, (String, Option<String>, String)> = HashMap::new();
+        // 同一个号换池时复用 token 与 project，不重复刷新
+        let mut prepared: HashMap<i64, (String, Option<String>)> = HashMap::new();
         let mut attempt = 0usize;
 
         for pool in QuotaPool::ORDER {
@@ -826,7 +818,7 @@ impl AntigravityProvider {
                 }
                 attempt += 1;
                 let cached = prepared.get(&account.id).cloned();
-                let (mut token, project, user_tier) = match cached {
+                let (mut token, project) = match cached {
                     Some(ready) => ready,
                     None => {
                         let token = match self.ensure_token(account, false).await {
@@ -838,9 +830,9 @@ impl AntigravityProvider {
                                 continue;
                             }
                         };
-                        let (project, user_tier) = self.ensure_project(account, &token).await;
-                        prepared.insert(account.id, (token.clone(), project.clone(), user_tier.clone()));
-                        (token, project, user_tier)
+                        let project = self.ensure_project(account, &token).await;
+                        prepared.insert(account.id, (token.clone(), project.clone()));
+                        (token, project)
                     }
                 };
                 let session_id = upstream_session_id(account.id, session_key);
@@ -856,8 +848,6 @@ impl AntigravityProvider {
                 }
                 ccpa_body["userAgent"] = Value::String(ENVELOPE_USER_AGENT.to_string());
                 ccpa_body["request"]["sessionId"] = Value::String(session_id.clone());
-                let mut aicode_body = to_aicode_request(&restored, model, &user_tier, &session_id);
-                let aicode = pool == QuotaPool::Aicode;
 
                 let mut retried_auth = false;
                 let mut retried_in_place = false;
@@ -868,13 +858,12 @@ impl AntigravityProvider {
                     }
                     loop {
                         let url = format!("{base}{STREAM_GENERATE_PATH}");
-                        let req_body = if aicode { &aicode_body } else { &ccpa_body };
                         let sent = self
                             .generate_client
                             .post(&url)
                             .bearer_auth(&token)
                             .header(header::USER_AGENT, &user_agent)
-                            .json(req_body)
+                            .json(&ccpa_body)
                             .send()
                             .await;
                         let resp = match sent {
@@ -924,7 +913,6 @@ impl AntigravityProvider {
                                 // 不冷却账号，把客户端指令挪进首条 user 消息后原号重试一次
                                 if suspected_block && !demote_system && converter::demote_system_instruction(&mut ccpa_body) {
                                     demote_system = true;
-                                    aicode_body = to_aicode_request(&ccpa_body, model, &user_tier, &session_id);
                                     tracing::warn!(account_id = account.id, model,
                                         "Antigravity 疑似系统提示含上游拦截句（无明细 429），客户端指令挪进 user 消息后原号重试");
                                     continue;
@@ -993,7 +981,6 @@ impl AntigravityProvider {
                                     if let Some(p) = &project { repaired["project"] = Value::String(p.clone()); }
                                     repaired["userAgent"] = Value::String(ENVELOPE_USER_AGENT.to_string());
                                     repaired["request"]["sessionId"] = Value::String(session_id.clone());
-                                    aicode_body = to_aicode_request(&repaired, model, &user_tier, &session_id);
                                     ccpa_body = repaired;
                                     tracing::warn!(account_id = account.id, model,
                                         "Antigravity 历史思考签名缺失，保留正文和工具、修复缓存后原号重试一次");
@@ -1020,7 +1007,7 @@ impl AntigravityProvider {
                 // 走到这里说明这个号在这个池本轮没成功（400 已提前返回，属于请求本身的问题，不计）
                 self.count(account.id, AgCounter::Failure);
                 if not_found_everywhere {
-                    // 该池每个端点都说没有这个模型：只停这个号在这个池的这个模型，不连坐另一个池和其它模型
+                    // 每个端点都说没有这个模型：只停这个号的这个模型，不连坐其它模型
                     self.cool_down(account.id, pool, model, MODEL_NOT_FOUND_COOLDOWN_SECS);
                 }
             }
@@ -1303,7 +1290,7 @@ mod tests {
             let (_db, mut provider, ids) = provider_with_accounts(&["signature-recovery@test.invalid"]);
             provider.store.update_project(ids[0], Some("p"), Some("g1-ultra-tier")).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            provider.generate_endpoints.insert(QuotaPool::Aicode, format!("http://{}/v1alpha", listener.local_addr().unwrap()));
+            provider.generate_endpoints.insert(QuotaPool::Ccpa, format!("http://{}/v1internal", listener.local_addr().unwrap()));
             provider.generate_client = Client::builder().no_proxy().build().unwrap();
             let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
             let captured = requests.clone();
@@ -1336,7 +1323,7 @@ mod tests {
             });
             let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
             let mut initial = converter::convert(&req, &raw);
-            signatures::prepare(&mut initial.envelope, &initial.model, ids[0], QuotaPool::Aicode, initial.session_key.as_deref()).unwrap()
+            signatures::prepare(&mut initial.envelope, &initial.model, ids[0], QuotaPool::Ccpa, initial.session_key.as_deref()).unwrap()
                 .remember(&[
                     serde_json::json!({ "text": "answer", "thoughtSignature": "private-text" }),
                     serde_json::json!({ "text": "", "thought": true, "thoughtSignature": "opaque-carrier" }),
@@ -1364,18 +1351,18 @@ mod tests {
             let requests = requests.lock();
             assert_eq!(requests.len(), if missing_signature { 2 } else { 1 });
             // 首次请求：缓存里的 thought 已按 Claude 规则合并成一个块并放在正文前。
-            assert_eq!(requests[0]["contents"][1]["parts"][0]["thought"], true);
-            assert_eq!(requests[0]["contents"][1]["parts"][0]["thoughtSignature"], "opaque-carrier");
-            assert_eq!(requests[0]["contents"][1]["parts"][1]["text"], "answer");
+            assert_eq!(requests[0]["request"]["contents"][1]["parts"][0]["thought"], true);
+            assert_eq!(requests[0]["request"]["contents"][1]["parts"][0]["thoughtSignature"], "opaque-carrier");
+            assert_eq!(requests[0]["request"]["contents"][1]["parts"][1]["text"], "answer");
             if missing_signature {
-                let parts = requests[1]["contents"][1]["parts"].as_array().unwrap();
+                let parts = requests[1]["request"]["contents"][1]["parts"].as_array().unwrap();
                 assert_eq!(parts.len(), 2);
                 assert_eq!(parts[0], serde_json::json!({ "text": "answer" }));
                 assert_eq!(parts[1]["functionCall"]["id"], "toolu_recovery");
                 assert_eq!(parts[1]["thoughtSignature"], super::super::consts::PLACEHOLDER_THOUGHT_SIGNATURE);
-                assert_eq!(requests[0]["contents"][2], requests[1]["contents"][2]);
+                assert_eq!(requests[0]["request"]["contents"][2], requests[1]["request"]["contents"][2]);
                 let mut later = converted.envelope.clone();
-                signatures::prepare(&mut later, &converted.model, ids[0], QuotaPool::Aicode, converted.session_key.as_deref());
+                signatures::prepare(&mut later, &converted.model, ids[0], QuotaPool::Ccpa, converted.session_key.as_deref());
                 assert_eq!(&later["request"]["contents"][1]["parts"], &serde_json::json!(parts));
             }
         }
@@ -1636,125 +1623,8 @@ mod tests {
         let _ = server.await;
     }
 
-    /// 本地起一个同时冒充两个池的上游：路径以 `/v1alpha` 开头算 AICode，其余算 CCPA。
-    /// `reply` 按池返回（状态码, 响应体）；返回服务句柄与按顺序记下的 (池, 请求体)
-    async fn two_pool_upstream(
-        provider: &mut AntigravityProvider,
-        reply: fn(QuotaPool) -> (StatusCode, Value),
-    ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<(QuotaPool, Value)>>>) {
-        use axum::{Json, Router, extract::OriginalUri, response::IntoResponse};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        provider.generate_endpoints.insert(QuotaPool::Ccpa, format!("http://{addr}/v1internal"));
-        provider.generate_endpoints.insert(QuotaPool::Aicode, format!("http://{addr}/v1alpha"));
-        provider.generate_client = Client::builder().no_proxy().build().unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let captured = requests.clone();
-        let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri, Json(body): Json<Value>| {
-            let captured = captured.clone();
-            async move {
-                let pool = if uri.path().starts_with("/v1alpha") { QuotaPool::Aicode } else { QuotaPool::Ccpa };
-                captured.lock().push((pool, body));
-                let (status, body) = reply(pool);
-                (status, Json(body)).into_response()
-            }
-        });
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-        (server, requests)
-    }
-
-    fn quota_exhausted_body() -> Value {
-        serde_json::json!({ "error": {
-            "code": 429, "message": "Individual quota reached.", "status": "RESOURCE_EXHAUSTED",
-            "details": [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED",
-                "metadata": { "quotaResetDelay": "3600s" } }]
-        } })
-    }
-
-    /// 先在每个号上用共享的 CCPA，都用完才按账号顺序用各号的 AICode；某池 429 只冷却该池，号仍可接这个模型
-    #[tokio::test]
-    async fn ccpa_runs_on_every_account_before_aicode_and_cools_per_pool() {
-        use crate::anthropic::types::MessagesRequest;
-
-        let (_db, mut provider, ids) = provider_with_accounts(&["pool-a@test.invalid", "pool-b@test.invalid"]);
-        let (server, requests) = two_pool_upstream(&mut provider, |pool| match pool {
-            QuotaPool::Ccpa => (StatusCode::TOO_MANY_REQUESTS, quota_exhausted_body()),
-            QuotaPool::Aicode => (StatusCode::OK, serde_json::json!({})),
-        }).await;
-        let raw = serde_json::json!({ "model": "claude-opus-5-5-high", "max_tokens": 64,
-            "messages": [{ "role": "user", "content": "hello" }] });
-        let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
-        let converted = converter::convert(&req, &raw);
-        let session = "meta:pool-order";
-        let model = converted.model.as_str();
-
-        let (_, _, account) = provider
-            .stream_generate(&converted.envelope, model, Some(session), &req, &raw, &[])
-            .await.unwrap();
-        assert_eq!(account, ids[0]);
-        {
-            let requests = requests.lock();
-            let order: Vec<(QuotaPool, String)> = requests.iter().map(|(pool, body)| {
-                let session_id = if *pool == QuotaPool::Aicode { &body["sessionId"] } else { &body["request"]["sessionId"] };
-                (*pool, session_id.as_str().unwrap().to_string())
-            }).collect();
-            let sid = |id: i64| upstream_session_id(id, Some(session));
-            assert_eq!(order, vec![
-                (QuotaPool::Ccpa, sid(ids[0])),
-                (QuotaPool::Ccpa, sid(ids[1])),
-                (QuotaPool::Aicode, sid(ids[0])),
-            ]);
-            assert_eq!(requests[2].1["aicode"]["experience"], model);
-            assert_eq!(requests[0].1["model"], model);
-        }
-        for id in [ids[0], ids[1]] {
-            assert!(provider.pool_cooling(id, QuotaPool::Ccpa, model));
-            assert!(!provider.pool_cooling(id, QuotaPool::Aicode, model));
-            assert!(!cooling(&provider, id, model), "CCPA 用完后该号仍能走 AICode");
-        }
-
-        // CCPA 冷却期间直接走 AICode，不再先撞一次 429
-        requests.lock().clear();
-        let (_, _, account) = provider
-            .stream_generate(&converted.envelope, model, Some(session), &req, &raw, &[])
-            .await.unwrap();
-        assert_eq!(account, ids[0]);
-        assert_eq!(requests.lock().iter().map(|(pool, _)| *pool).collect::<Vec<_>>(), vec![QuotaPool::Aicode]);
-        server.abort();
-        let _ = server.await;
-    }
-
-    /// 一池 429、另一池没有这个模型（404）时整体仍按限流返回；两池都不可用后该号退出选号
-    #[tokio::test]
-    async fn rate_limit_on_one_pool_and_missing_model_on_other_still_reports_429() {
-        use crate::anthropic::types::MessagesRequest;
-
-        let (_db, mut provider, ids) = provider_with_accounts(&["pool-404@test.invalid"]);
-        let (server, requests) = two_pool_upstream(&mut provider, |pool| match pool {
-            QuotaPool::Ccpa => (StatusCode::TOO_MANY_REQUESTS, quota_exhausted_body()),
-            QuotaPool::Aicode => (StatusCode::NOT_FOUND, serde_json::json!({ "error": {
-                "code": 404, "message": "Requested entity was not found.", "status": "NOT_FOUND" } })),
-        }).await;
-        let raw = serde_json::json!({ "model": "gemini-4-carbon-high", "max_tokens": 64,
-            "messages": [{ "role": "user", "content": "hello" }] });
-        let req: MessagesRequest = serde_json::from_value(raw.clone()).unwrap();
-        let converted = converter::convert(&req, &raw);
-        let model = converted.model.as_str();
-
-        let err = provider.stream_generate(&converted.envelope, model, None, &req, &raw, &[]).await.err().unwrap();
-        server.abort();
-        let _ = server.await;
-        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(err.message.contains("QUOTA_EXHAUSTED"), "{}", err.message);
-        assert_eq!(requests.lock().len(), 2);
-        assert!(provider.pool_cooling(ids[0], QuotaPool::Ccpa, model));
-        assert!(provider.pool_cooling(ids[0], QuotaPool::Aicode, model), "该池没有这个模型，按未找到冷却");
-        assert!(cooling(&provider, ids[0], model));
-        assert_eq!(provider.candidates(model, None).err().unwrap().status, StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    /// 额度快照拉到了哪个池的模型目录，就按目录判断该池能不能走；目录没拉到或两边都没有该模型时照常去试
+    /// 额度快照拉到了 CCPA 目录时按目录判断；目录没拉到或没有该模型时照常去试。
+    /// 旧快照里只在 AICode 目录的模型不再发往 CCPA（独立池已停用）
     #[test]
     fn pool_serves_follows_fetched_catalogs() {
         let (_db, p, ids) = provider_with_accounts(&["catalog@test.invalid"]);
@@ -1775,26 +1645,19 @@ mod tests {
 
         let none = account(None);
         assert!(pool_serves(&none, QuotaPool::Ccpa, "claude-opus-5-5-high"));
-        assert!(pool_serves(&none, QuotaPool::Aicode, "gemini-4-carbon-high"));
 
-        let both = account(Some(models(serde_json::json!(["ccpa", "aicode"]))));
-        assert!(!pool_serves(&both, QuotaPool::Ccpa, "claude-opus-5-5-high"));
-        assert!(pool_serves(&both, QuotaPool::Aicode, "claude-opus-5-5-high"));
-        assert!(pool_serves(&both, QuotaPool::Ccpa, "gemini-4-carbon-high"));
-        assert!(!pool_serves(&both, QuotaPool::Aicode, "gemini-4-carbon-high"));
-        assert!(pool_serves(&both, QuotaPool::Aicode, "legacy-model"));
-        assert!(pool_serves(&both, QuotaPool::Aicode, "hidden-alias"));
-        // CCPA 冷却后，AICode 目录里没有的模型整号退出选号；AICode 有的模型照常可选
-        for model in ["gemini-4-carbon-high", "claude-opus-5-5-high"] {
-            p.cool_down(ids[0], QuotaPool::Ccpa, model, 60.0);
-        }
-        assert!(p.ready_pools(&both, "gemini-4-carbon-high").is_empty());
-        assert_eq!(p.ready_pools(&both, "claude-opus-5-5-high"), vec![QuotaPool::Aicode]);
+        let legacy = account(Some(models(serde_json::json!(["ccpa", "aicode"]))));
+        assert!(!pool_serves(&legacy, QuotaPool::Ccpa, "claude-opus-5-5-high"));
+        assert!(pool_serves(&legacy, QuotaPool::Ccpa, "gemini-4-carbon-high"));
+        assert!(pool_serves(&legacy, QuotaPool::Ccpa, "legacy-model"));
+        assert!(pool_serves(&legacy, QuotaPool::Ccpa, "hidden-alias"));
+        assert!(p.ready_pools(&legacy, "claude-opus-5-5-high").is_empty());
+        p.cool_down(ids[0], QuotaPool::Ccpa, "gemini-4-carbon-high", 60.0);
+        assert!(p.ready_pools(&legacy, "gemini-4-carbon-high").is_empty());
 
-        // 只拉到 CCPA 目录（AICode 拉取失败）：AICode 情况未知，照常去试
-        let ccpa_only = account(Some(models(serde_json::json!(["ccpa"]))));
-        assert!(pool_serves(&ccpa_only, QuotaPool::Aicode, "gemini-4-carbon-high"));
-        assert!(!pool_serves(&ccpa_only, QuotaPool::Ccpa, "claude-opus-5-5-high"));
+        // 没拉到 CCPA 目录：情况未知，照常去试
+        let unknown = account(Some(models(serde_json::json!([]))));
+        assert!(pool_serves(&unknown, QuotaPool::Ccpa, "claude-opus-5-5-high"));
     }
 
     /// 某个号对同一请求必现空流时，空流重试换到下一个号拿到正文，而不是原号重试到 502
@@ -2100,8 +1963,8 @@ mod tests {
             .map(|_| p.rate_limit_cooldown(id, QuotaPool::Ccpa, "m", RateLimitKind::QuotaExhausted, None))
             .collect();
         assert_eq!(quota, vec![60.0, 300.0, 1800.0, 7200.0, 7200.0]);
-        // 另一个额度池单独计，不跟着升档
-        assert_eq!(p.rate_limit_cooldown(id, QuotaPool::Aicode, "m", RateLimitKind::QuotaExhausted, None), 60.0);
+        // 另一个模型单独计，不跟着升档
+        assert_eq!(p.rate_limit_cooldown(id, QuotaPool::Ccpa, "other", RateLimitKind::QuotaExhausted, None), 60.0);
         // 原因变了重新从第一档算
         assert_eq!(p.rate_limit_cooldown(id, QuotaPool::Ccpa, "m", RateLimitKind::Capacity, None), 5.0);
         // 上游给了等待时间就以它为准

@@ -42,23 +42,6 @@ pub const GENERATE_BASE_URLS: &[&str] = &[
     "https://daily-cloudcode-pa.googleapis.com/v1internal",
     "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal",
 ];
-/// AICode v1alpha 端点：许可证档位、模型配置、额度状态与流式生成
-pub const AICODE_FETCH_LICENSES_URLS: &[&str] = &[
-    "https://aicode.googleapis.com/v1alpha:fetchLicenses",
-];
-pub const AICODE_FETCH_CONFIG_URLS: &[&str] = &[
-    "https://aicode.googleapis.com/v1alpha:fetchConfig",
-];
-pub const AICODE_FETCH_QUOTA_URLS: &[&str] = &[
-    "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus",
-];
-pub const AICODE_GENERATE_BASE_URLS: &[&str] = &[
-    "https://aicode.googleapis.com/v1alpha",
-];
-pub const DEFAULT_USER_TIER: &str = "free-tier";
-pub const TIER_ID_PRO: &str = "g1-pro-tier";
-pub const TIER_ID_ULTRA: &str = "g1-ultra-tier";
-pub const TIER_ID_ULTRA_LITE: &str = "g1-ultra-lite-tier";
 pub const STREAM_GENERATE_PATH: &str = ":streamGenerateContent?alt=sse";
 pub const IDE_TYPE: &str = "ANTIGRAVITY";
 /// 信封里的 `userAgent` 字段：官方客户端固定填这个值，不是 HTTP 头里的完整 UA

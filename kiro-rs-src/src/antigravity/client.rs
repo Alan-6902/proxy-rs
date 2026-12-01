@@ -1,6 +1,5 @@
 //! Google OAuth 与 cloudcode-pa v1internal 的 HTTP 调用
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use parking_lot::RwLock;
@@ -9,11 +8,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::consts::{
-    AICODE_FETCH_CONFIG_URLS, AICODE_FETCH_LICENSES_URLS, AICODE_FETCH_QUOTA_URLS,
-    AICODE_GENERATE_BASE_URLS, DEFAULT_USER_TIER, FETCH_MODELS_URLS, GENERATE_BASE_URLS,
-    HUB_MANIFEST_URL, HUB_MANIFEST_USER_AGENT, IDE_TYPE, LOAD_CODE_ASSIST_URLS, MIN_CLIENT_VERSION,
-    OAUTH_AUTH_URL, OAUTH_SCOPES, OAUTH_TOKEN_URL, QUOTA_SUMMARY_URLS, TIER_ID_PRO, TIER_ID_ULTRA,
-    TIER_ID_ULTRA_LITE, USERINFO_URL,
+    FETCH_MODELS_URLS, GENERATE_BASE_URLS, HUB_MANIFEST_URL, HUB_MANIFEST_USER_AGENT, IDE_TYPE,
+    LOAD_CODE_ASSIST_URLS, MIN_CLIENT_VERSION, OAUTH_AUTH_URL, OAUTH_SCOPES, OAUTH_TOKEN_URL,
+    QUOTA_SUMMARY_URLS, USERINFO_URL,
 };
 use crate::model::config::Config;
 
@@ -309,15 +306,13 @@ pub async fn user_info(client: &Client, access_token: &str) -> anyhow::Result<Us
     Ok(into_result(resp).await?.json().await?)
 }
 
-// === v1internal & aicode v1alpha ===
+// === v1internal ===
 
-/// 生成请求扣的额度池，两池互不相通，一池用完另一池照常可用。
-/// CCPA（cloudcode-pa 的 daily / sandbox）按订阅计，同一订阅下的号共用一份，官方客户端扣的也是它；
-/// AICode（aicode.googleapis.com）按账号单独计。
+/// 生成请求扣的额度池。只用 CCPA（cloudcode-pa 的 daily / sandbox）：按订阅计，同一订阅下的号共用一份，
+/// 官方客户端扣的也是它。按账号单独计的 AICode（aicode.googleapis.com）独立池会招致封号，已不再请求。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuotaPool {
     Ccpa,
-    Aicode,
 }
 
 /// 额度快照里按池记模型余量的字段：`models[].pools.<池键>`，缺键表示该池没有这个模型
@@ -326,14 +321,13 @@ pub const QUOTA_POOLS_FIELD: &str = "pools";
 pub const QUOTA_POOL_CATALOGS_FIELD: &str = "poolCatalogs";
 
 impl QuotaPool {
-    /// 选池顺序：先在所有号上用共享的 CCPA，都不可用后再按账号顺序用各号的 AICode
-    pub const ORDER: [QuotaPool; 2] = [QuotaPool::Ccpa, QuotaPool::Aicode];
+    /// 选池顺序
+    pub const ORDER: [QuotaPool; 1] = [QuotaPool::Ccpa];
 
     /// 额度快照 `models[].pools` 里的键
     pub fn key(self) -> &'static str {
         match self {
             QuotaPool::Ccpa => "ccpa",
-            QuotaPool::Aicode => "aicode",
         }
     }
 
@@ -341,7 +335,6 @@ impl QuotaPool {
     pub fn generate_bases(self) -> &'static [&'static str] {
         match self {
             QuotaPool::Ccpa => GENERATE_BASE_URLS,
-            QuotaPool::Aicode => AICODE_GENERATE_BASE_URLS,
         }
     }
 }
@@ -354,40 +347,10 @@ fn internal_post(client: &Client, url: &str, access_token: &str) -> reqwest::Req
         .header(header::CONTENT_TYPE, "application/json")
 }
 
-/// aicode.googleapis.com GET 请求：不带 X-Goog-User-Project（带 aicode-consumers 会被 403 拒绝）
-fn internal_get(client: &Client, url: &str, access_token: &str) -> reqwest::RequestBuilder {
-    client
-        .get(url)
-        .bearer_auth(access_token)
-        .header(header::USER_AGENT, user_agent())
-}
-
 /// loadCodeAssist 的结果
 pub struct ProjectInfo {
     pub project_id: Option<String>,
     pub tier: Option<String>,
-}
-
-/// 将存储中的展示名或原始档位统一规整为 aicode.googleapis.com 要求的 userTier id
-pub fn normalize_user_tier(tier: Option<&str>) -> String {
-    let Some(raw) = tier.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DEFAULT_USER_TIER.to_string();
-    };
-    let lower = raw.to_ascii_lowercase();
-    // 已是上游档位 id（如 g1-ultra-lite-tier）时原样透传，避免把子档位抹成满血 Ultra
-    if lower.starts_with("g1-") && lower.ends_with("-tier") {
-        lower
-    } else if lower.contains("ultra") && lower.contains("lite") {
-        TIER_ID_ULTRA_LITE.to_string()
-    } else if lower.contains("ultra") {
-        TIER_ID_ULTRA.to_string()
-    } else if lower.contains("pro") {
-        TIER_ID_PRO.to_string()
-    } else if matches!(lower.as_str(), "free" | "antigravity" | "free-tier") {
-        DEFAULT_USER_TIER.to_string()
-    } else {
-        raw.to_string()
-    }
 }
 
 fn tier_label(tier: &Value) -> Option<String> {
@@ -424,69 +387,19 @@ fn parse_project_info(v: &Value) -> ProjectInfo {
     ProjectInfo { project_id, tier }
 }
 
-/// 从 `aicode.googleapis.com/v1alpha:fetchLicenses` 获取准确的 `userTier`（如 `g1-ultra-tier`）
-pub async fn fetch_licenses_tier(client: &Client, access_token: &str) -> Option<String> {
-    for url in AICODE_FETCH_LICENSES_URLS {
-        let Ok(resp) = internal_get(client, url, access_token).send().await else {
-            continue;
-        };
-        let Ok(resp) = into_result(resp).await else {
-            continue;
-        };
-        let Ok(v) = resp.json::<Value>().await else {
-            continue;
-        };
-        if let Some(tier) = v["licenses"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|l| l.get("userTier"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(tier.to_string());
-        }
-    }
-    None
-}
-
 pub async fn load_code_assist(client: &Client, access_token: &str) -> anyhow::Result<ProjectInfo> {
-    let license_tier = fetch_licenses_tier(client, access_token).await;
     let body = json!({ "metadata": { "ideType": IDE_TYPE } });
     let mut last_err = None;
     for url in LOAD_CODE_ASSIST_URLS {
         match internal_post(client, url, access_token).json(&body).send().await {
             Ok(resp) => match into_result(resp).await {
-                Ok(resp) => {
-                    let mut info = parse_project_info(&resp.json::<Value>().await?);
-                    if license_tier.is_some() {
-                        info.tier = license_tier;
-                    }
-                    return Ok(info);
-                }
+                Ok(resp) => return Ok(parse_project_info(&resp.json::<Value>().await?)),
                 Err(e) => last_err = Some(e),
             },
             Err(e) => last_err = Some(e.into()),
         }
-    }
-    if let Some(tier) = license_tier {
-        return Ok(ProjectInfo { project_id: None, tier: Some(tier) });
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("loadCodeAssist 无可用端点")))
-}
-
-async fn fetch_aicode_json(client: &Client, urls: &[&str], access_token: &str) -> anyhow::Result<Value> {
-    let mut last_err = None;
-    for url in urls {
-        match internal_get(client, url, access_token).send().await {
-            Ok(resp) => match into_result(resp).await {
-                Ok(resp) => return Ok(resp.json::<Value>().await?),
-                Err(e) => last_err = Some(e),
-            },
-            Err(e) => last_err = Some(e.into()),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("AICode 接口无可用端点")))
 }
 
 async fn fetch_ccpa_models(client: &Client, access_token: &str, project_id: Option<&str>) -> anyhow::Result<Value> {
@@ -518,137 +431,33 @@ async fn fetch_ccpa_models(client: &Client, access_token: &str, project_id: Opti
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("fetchAvailableModels 无可用端点")))
 }
 
-/// 合并 AICode (`fetchConfig` + `fetchQuotaStatus`) 与 CCPA (`fetchAvailableModels` + `retrieveUserQuotaSummary`) 模型目录及额度
+/// CCPA (`fetchAvailableModels` + `retrieveUserQuotaSummary`) 的模型目录及额度
 pub async fn fetch_quota(client: &Client, access_token: &str, project_id: Option<&str>) -> anyhow::Result<Value> {
-    let (aicode_config, aicode_status, ccpa, ccpa_groups) = tokio::join!(
-        fetch_aicode_json(client, AICODE_FETCH_CONFIG_URLS, access_token),
-        fetch_aicode_json(client, AICODE_FETCH_QUOTA_URLS, access_token),
+    let (ccpa, ccpa_groups) = tokio::join!(
         fetch_ccpa_models(client, access_token, project_id),
         fetch_quota_groups(client, access_token, project_id),
     );
-    let aicode_status = aicode_status.ok();
-
-    let aicode = aicode_config
-        .as_ref()
-        .ok()
-        .map(|cfg| summarize_aicode_quota(cfg, aicode_status.as_ref()));
-
-    if aicode.is_none() && ccpa.is_err() {
-        return Err(ccpa.err().or_else(|| aicode_config.err()).unwrap());
-    }
-
-    let catalogs: Vec<&str> = [(QuotaPool::Ccpa, ccpa.is_ok()), (QuotaPool::Aicode, aicode.is_some())]
-        .into_iter()
-        .filter_map(|(pool, fetched)| fetched.then(|| pool.key()))
-        .collect();
-    let mut quota = merge_quota_models(aicode, ccpa.ok());
-    quota[QUOTA_POOL_CATALOGS_FIELD] = json!(catalogs);
-    // 分组桶（5h / 周额）只取 CCPA：卡片上这两块就是共享池；AICode 的 quotaSummary 是恒 1.0 的占位数据，
-    // 并进来会在 CCPA 缺组时冒充真实余量
+    let mut quota = tag_pool_quota(ccpa?);
+    quota[QUOTA_POOL_CATALOGS_FIELD] = json!([QuotaPool::Ccpa.key()]);
     if let Some(groups) = ccpa_groups.filter(|g| g.as_array().is_some_and(|a| !a.is_empty())) {
         quota["groups"] = groups;
     }
     Ok(quota)
 }
 
-fn summarize_aicode_quota(config: &Value, quota_status: Option<&Value>) -> Value {
-    let mut bucket_map: HashMap<String, (f64, Value)> = HashMap::new();
-    if let Some(buckets) = quota_status.and_then(|s| s.get("buckets")).and_then(Value::as_array) {
-        for b in buckets {
-            if let Some(mid) = b["model"]["modelId"].as_str().filter(|s| !s.is_empty()) {
-                let rem = b.get("remainingFraction").and_then(Value::as_f64).unwrap_or(0.0);
-                let reset = b.get("resetTime").cloned().unwrap_or(Value::Null);
-                bucket_map.insert(mid.to_string(), (rem, reset));
-            }
-        }
-    }
-    let mut models: Vec<Value> = config
-        .get("availableExperiences")
-        .and_then(Value::as_array)
-        .map(|exps| {
-            exps.iter()
-                .filter_map(|exp| {
-                    if exp["surfaceConfig"]["disabled"].as_bool() == Some(true) {
-                        return None;
-                    }
-                    let id = exp.get("name").and_then(Value::as_str)?.trim();
-                    if id.is_empty() {
-                        return None;
-                    }
-                    let model = &exp["model"];
-                    let model_id = model.get("modelId").and_then(Value::as_str).unwrap_or(id);
-                    let (rem, reset) = bucket_map
-                        .get(model_id)
-                        .or_else(|| bucket_map.get(id))
-                        .cloned()
-                        .unwrap_or((1.0, Value::Null));
-                    Some(json!({
-                        "id": id,
-                        "displayName": model.get("displayName").cloned().unwrap_or(Value::Null),
-                        "maxTokens": model.get("inputTokenLimit").cloned().unwrap_or(Value::Null),
-                        "remainingFraction": rem,
-                        "resetTime": reset,
-                    }))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    json!({ "models": models })
-}
-
-/// 一个池里该模型的余量，存进 `models[].pools`
-fn pool_quota(model: &Value) -> Value {
-    json!({ "remainingFraction": model["remainingFraction"], "resetTime": model["resetTime"] })
-}
-
-/// 合并两边的模型目录。`pools` 分别记两池各自的余量（键见 [`QuotaPool::key`]），缺键表示该池没有这个模型；
-/// 顶层 `remainingFraction` / `resetTime` 仍取两池中更紧的一方，兼容只认顶层字段的旧数据。
-fn merge_quota_models(aicode: Option<Value>, ccpa: Option<Value>) -> Value {
-    let mut by_id: HashMap<String, Value> = HashMap::new();
-    if let Some(ccpa_models) = ccpa.as_ref().and_then(|v| v["models"].as_array()) {
-        for m in ccpa_models {
-            if let Some(id) = m["id"].as_str() {
-                let mut entry = m.clone();
-                let mut pools = Map::new();
-                pools.insert(QuotaPool::Ccpa.key().to_string(), pool_quota(m));
-                entry[QUOTA_POOLS_FIELD] = Value::Object(pools);
-                by_id.insert(id.to_string(), entry);
-            }
-        }
-    }
-    if let Some(aicode_models) = aicode.as_ref().and_then(|v| v["models"].as_array()) {
-        for m in aicode_models {
-            let Some(id) = m["id"].as_str() else { continue };
-            let mut merged = m.clone();
+/// 给每个模型补上 `pools.ccpa`（键见 [`QuotaPool::key`]），前端按池读余量；顶层字段保持不变
+fn tag_pool_quota(mut ccpa: Value) -> Value {
+    if let Some(models) = ccpa["models"].as_array_mut() {
+        for m in models {
             let mut pools = Map::new();
-            if let Some(prev) = by_id.get(id) {
-                let prev_tighter = match (
-                    prev["remainingFraction"].as_f64(),
-                    merged["remainingFraction"].as_f64(),
-                ) {
-                    (Some(p), Some(a)) => p < a,
-                    _ => false,
-                };
-                if (merged["resetTime"].is_null() && !prev["resetTime"].is_null()) || prev_tighter {
-                    merged["remainingFraction"] = prev["remainingFraction"].clone();
-                    merged["resetTime"] = prev["resetTime"].clone();
-                }
-                if merged["displayName"].is_null() && !prev["displayName"].is_null() {
-                    merged["displayName"] = prev["displayName"].clone();
-                }
-                if let Some(prev_pools) = prev[QUOTA_POOLS_FIELD].as_object() {
-                    pools = prev_pools.clone();
-                }
-            }
-            pools.insert(QuotaPool::Aicode.key().to_string(), pool_quota(m));
-            merged[QUOTA_POOLS_FIELD] = Value::Object(pools);
-            by_id.insert(id.to_string(), merged);
+            pools.insert(
+                QuotaPool::Ccpa.key().to_string(),
+                json!({ "remainingFraction": m["remainingFraction"], "resetTime": m["resetTime"] }),
+            );
+            m[QUOTA_POOLS_FIELD] = Value::Object(pools);
         }
     }
-    let mut models: Vec<Value> = by_id.into_values().collect();
-    models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    json!({ "models": models })
+    ccpa
 }
 
 fn summarize_quota(v: &Value) -> Value {
@@ -996,19 +805,6 @@ mod tests {
         assert_eq!(aicode_groups[0]["buckets"][0]["window"], "5h");
         assert_eq!(aicode_groups[1]["buckets"][0]["remainingFraction"], Value::Null);
         assert_eq!(summarize_quota_groups(&json!({})), json!([]));
-
-        let merged_models = merge_quota_models(
-            Some(json!({ "models": [
-                { "id": "gemini-3.8-flash-high", "displayName": "Gemini 3.8 Flash (High)", "remainingFraction": 1.0, "resetTime": "2026-11-11T01:07:54Z" },
-                { "id": "claude-opus-5-5-high", "displayName": "Claude Opus 5.5 (High)", "remainingFraction": 0.0, "resetTime": "2026-11-11T14:42:17Z" }
-            ]})),
-            Some(json!({ "models": [
-                { "id": "gemini-3.8-flash-high", "displayName": "Gemini 3.8 Flash (High)", "remainingFraction": 0.81, "resetTime": "2026-11-10T20:16:22Z" }
-            ]})),
-        );
-        let flash = merged_models["models"].as_array().unwrap().iter().find(|m| m["id"] == "gemini-3.8-flash-high").unwrap();
-        assert_eq!(flash["remainingFraction"], 0.81);
-        assert_eq!(flash["resetTime"], "2026-11-10T20:16:22Z");
     }
 
     #[test]
@@ -1180,32 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_and_merges_aicode_and_ccpa_quotas() {
-        let cfg = json!({
-            "availableExperiences": [
-                {
-                    "name": "claude-opus-5-5-high",
-                    "model": {
-                        "modelId": "claude-opus-5-5",
-                        "displayName": "Claude Opus 5.5 (High)",
-                        "inputTokenLimit": 1_000_000
-                    }
-                },
-                {
-                    "name": "disabled-exp",
-                    "surfaceConfig": { "disabled": true },
-                    "model": { "modelId": "disabled" }
-                }
-            ]
-        });
-        let status = json!({
-            "buckets": [{
-                "remainingFraction": 0.88,
-                "resetTime": "2026-11-04T20:00:00Z",
-                "model": { "modelId": "claude-opus-5-5" }
-            }]
-        });
-        let aicode = summarize_aicode_quota(&cfg, Some(&status));
+    fn tags_ccpa_quota_per_model() {
         let ccpa = summarize_quota(&json!({
             "models": {
                 "gemini-4-argon-high": {
@@ -1215,34 +986,11 @@ mod tests {
                 }
             }
         }));
-        let merged = merge_quota_models(Some(aicode), Some(ccpa));
-        let models = merged["models"].as_array().unwrap();
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0]["id"], "claude-opus-5-5-high");
-        assert_eq!(models[0]["maxTokens"], 1_000_000);
-        assert_eq!(models[0]["remainingFraction"], 0.88);
-        // 只在 AICode 目录里的模型只记 AICode 池，只在 CCPA 目录里的只记 CCPA 池
-        assert_eq!(models[0]["pools"], json!({ "aicode": { "remainingFraction": 0.88, "resetTime": "2026-11-04T20:00:00Z" } }));
-        assert_eq!(models[1]["id"], "gemini-4-argon-high");
-        assert_eq!(models[1]["pools"], json!({ "ccpa": { "remainingFraction": 0.95, "resetTime": "2026-11-04T18:00:00Z" } }));
-
-        // 两边都有的模型：两池余量分开记，顶层仍取更紧的一方
-        let both = merge_quota_models(
-            Some(json!({ "models": [{ "id": "claude-opus-5-5-high", "displayName": null,
-                "remainingFraction": 0.15, "resetTime": "2026-11-25T03:02:24Z" }] })),
-            Some(json!({ "models": [{ "id": "claude-opus-5-5-high", "displayName": "Claude Opus 5.5 (High)",
-                "remainingFraction": 0.99, "resetTime": "2026-11-23T11:29:28Z" }] })),
-        );
-        let opus = &both["models"][0];
-        assert_eq!(opus["remainingFraction"], 0.15);
-        assert_eq!(opus["displayName"], "Claude Opus 5.5 (High)");
-        assert_eq!(opus["pools"]["ccpa"], json!({ "remainingFraction": 0.99, "resetTime": "2026-11-23T11:29:28Z" }));
-        assert_eq!(opus["pools"]["aicode"], json!({ "remainingFraction": 0.15, "resetTime": "2026-11-25T03:02:24Z" }));
-        assert_eq!(normalize_user_tier(Some("Google AI Ultra")), "g1-ultra-tier");
-        assert_eq!(normalize_user_tier(Some("Google AI Pro")), "g1-pro-tier");
-        assert_eq!(normalize_user_tier(None), "free-tier");
-        assert_eq!(normalize_user_tier(Some("g1-ultra-lite-tier")), "g1-ultra-lite-tier");
-        assert_eq!(normalize_user_tier(Some("g1-ultra-tier")), "g1-ultra-tier");
-        assert_eq!(normalize_user_tier(Some("Google AI Ultra Lite")), "g1-ultra-lite-tier");
+        let tagged = tag_pool_quota(ccpa);
+        let models = tagged["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "gemini-4-argon-high");
+        assert_eq!(models[0]["remainingFraction"], 0.95);
+        assert_eq!(models[0]["pools"], json!({ "ccpa": { "remainingFraction": 0.95, "resetTime": "2026-11-04T18:00:00Z" } }));
     }
 }

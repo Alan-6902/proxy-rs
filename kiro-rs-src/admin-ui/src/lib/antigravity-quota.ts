@@ -28,10 +28,8 @@ const POOL_LABELS: Record<PoolKey, string> = {
 }
 const LABEL_FIVE_HOUR = '5h'
 const LABEL_WEEKLY = 'Weekly'
-/** 按账号单独计的 AICode 额度；5h / 周额两块是同一订阅下共享的 CCPA 额度 */
-const LABEL_OWN_POOL = '独立池'
+/** 5h / 周额两块是同一订阅下共享的 CCPA 额度 */
 const QUOTA_POOL_SHARED: AgQuotaPool = 'ccpa'
-const QUOTA_POOL_OWN: AgQuotaPool = 'aicode'
 
 /** 一行额度（Gemini 或 Claude）；同款模型合并为一个开关。 */
 export interface QuotaRow {
@@ -159,27 +157,16 @@ const poolRow = (
   refMs: number,
 ): QuotaRow => {
   const sharedConstraints: QuotaConstraint[] = []
-  const ownConstraints: QuotaConstraint[] = []
-  let servedByShared = false
   const seenQuotaIds = new Set<string>()
   for (const { quotaModel } of selections) {
     if (seenQuotaIds.has(quotaModel.id)) continue
     seenQuotaIds.add(quotaModel.id)
-    // 旧快照不分池：顶层余量按共享池算
+    // 不分池的旧快照：顶层余量按共享池算；分池快照里只有 aicode 独立池的余量（已停用）不再展示
     const shared = quotaModel.pools ? quotaModel.pools[QUOTA_POOL_SHARED] : quotaModel
-    if (shared) {
-      servedByShared = true
-      sharedConstraints.push({ fraction: shared.remainingFraction, resetTime: shared.resetTime })
-    }
-    const own = quotaModel.pools?.[QUOTA_POOL_OWN]
-    if (own) ownConstraints.push({ fraction: own.remainingFraction, resetTime: own.resetTime })
+    if (shared) sharedConstraints.push({ fraction: shared.remainingFraction, resetTime: shared.resetTime })
   }
 
-  // 勾选的模型都只在独立池时不展示共享池：那里的分组额度属于别的模型
-  const windows = [
-    ...(servedByShared || ownConstraints.length === 0 ? poolWindows(key, sharedConstraints, groups, refMs) : []),
-    ...(ownConstraints.length > 0 ? [tightest(LABEL_OWN_POOL, ownConstraints)] : []),
-  ]
+  const windows = poolWindows(key, sharedConstraints, groups, refMs)
 
   const grouped = new Map<string, { label: string; modes: { rank: number; text: string }[]; modelIds: string[] }>()
   for (const item of selections) {
@@ -215,7 +202,7 @@ const poolRow = (
   }
 }
 
-/** 勾选模型按 Gemini / Claude 两行展示：共享池的 5h 与周额，加上该号的独立池（模型在独立池有额度时）；同款模型的多个思考模式合并为一个开关。 */
+/** 勾选模型按 Gemini / Claude 两行展示：共享池的 5h 与周额；同款模型的多个思考模式合并为一个开关。 */
 export function quotaRows(
   account: Pick<AgAccount, 'quota'> & { quotaUpdatedMs?: number | null },
   enabledModels?: Iterable<EnabledModelInput>,

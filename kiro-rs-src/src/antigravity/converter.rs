@@ -635,29 +635,6 @@ fn to_snake_tool_config(config: &Value) -> Value {
     })
 }
 
-/// 将 v1internal 信封转换为 aicode.googleapis.com/v1alpha 的顶层 GenerateContentRequest。
-/// AICode 的 ToolConfig 仅包含 `functionCallingConfig`，且 `Mode` 枚举不含 `VALIDATED`。
-pub fn to_aicode_request(envelope: &Value, model: &str, user_tier: &str, session_id: &str) -> Value {
-    let req = &envelope["request"];
-    let mut out = Map::new();
-    out.insert("entitlement".into(), json!({ "userTier": user_tier }));
-    out.insert("aicode".into(), json!({ "experience": model }));
-    out.insert("sessionId".into(), Value::String(session_id.to_string()));
-    for key in ["systemInstruction", "tools", "safetySettings", "generationConfig", "contents"] {
-        if let Some(v) = req.get(key) {
-            out.insert(key.into(), v.clone());
-        }
-    }
-    if let Some(tc) = req.get("toolConfig") {
-        let mut fcc = tc["functionCallingConfig"].clone();
-        if fcc.get("mode").and_then(Value::as_str) == Some(MODE_VALIDATED) {
-            fcc["mode"] = json!(MODE_AUTO);
-        }
-        out.insert("toolConfig".into(), json!({ "functionCallingConfig": fcc }));
-    }
-    Value::Object(out)
-}
-
 // === contents ===
 
 fn with_signature(mut part: Value, sig: &str) -> Value {
@@ -1213,26 +1190,6 @@ mod tests {
             assert_eq!(gc["thinkingConfig"]["thinkingLevel"], expected_level);
             assert!(gc["thinkingConfig"].get("thinkingBudget").is_none());
         }
-    }
-
-    #[test]
-    fn builds_aicode_request_with_entitlement_and_auto_tool_mode() {
-        let out = convert_json(json!({
-            "model": "claude-opus-5-5-high",
-            "max_tokens": 4096,
-            "tools": [
-                { "name": "read", "description": "r", "input_schema": { "type": "object" } }
-            ],
-            "messages": [{ "role": "user", "content": "hi" }]
-        }));
-        let aicode = to_aicode_request(&out.envelope, &out.model, "g1-ultra-tier", "-42");
-        assert_eq!(aicode["entitlement"]["userTier"], "g1-ultra-tier");
-        assert_eq!(aicode["aicode"]["experience"], "claude-opus-5-5-high");
-        assert_eq!(aicode["sessionId"], "-42");
-        assert_eq!(aicode["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
-        assert!(aicode["toolConfig"].get("includeServerSideToolInvocations").is_none());
-        assert!(aicode.get("tool_config").is_none());
-        assert!(aicode.get("request").is_none());
     }
 
     #[test]

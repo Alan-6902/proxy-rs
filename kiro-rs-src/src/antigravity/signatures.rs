@@ -1,7 +1,7 @@
 //! 签名只留在反代内部：按会话、实际模型、账号、额度池和完整历史前缀恢复。
 //!
 //! 客户端可丢弃无签名的 thinking；缓存仍通过正文和工具调用定位原回复。
-//! 不凭首条用户文本推断会话，不向别的账号、额度池或模型回放签名（两池后端不保证认对方的签名）。
+//! 不凭首条用户文本推断会话，不向别的账号、额度池或模型回放签名。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -265,7 +265,7 @@ mod tests {
         ] }));
         for (model, account, pool, session) in [
             ("model-b", 1, QuotaPool::Ccpa, "meta:scope-test"), ("model-a", 2, QuotaPool::Ccpa, "meta:scope-test"),
-            ("model-a", 1, QuotaPool::Ccpa, "meta:other-test"), ("model-a", 1, QuotaPool::Aicode, "meta:scope-test"),
+            ("model-a", 1, QuotaPool::Ccpa, "meta:other-test"),
         ] {
             let mut other = initial.clone();
             prepare(&mut other, model, account, pool, Some(session));

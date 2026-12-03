@@ -260,6 +260,8 @@ describe('先问、偏好与反馈信号', () => {
     const sure = decideFromClassification(config, classified({ confidence: 0.9 }), ctx)
     expect(sure.decision).toBe('dispatch')
     expect(sure.text).toContain('--task-title "<标题> [ir:abc1234567]"')
+    expect(ask.text).toContain('start-unconfirmed')
+    expect(sure.text).toContain('send --to dispatch:<dispatchId>')
     // askBelow 不大于下限即关闭先问
     expect(
       decideFromClassification({ ...config, askBelow: 0.5 }, classified({ confidence: 0.7 }), ctx)
@@ -275,6 +277,7 @@ describe('先问、偏好与反馈信号', () => {
     })
     expect(learned).toMatchObject({ decision: 'dispatch', agent: 'codex', learned: true })
     expect(learned.text).toContain('依据：你过去 3 次在类似消息上选了 codex')
+    expect(learned.text).not.toContain('start-unconfirmed')
     const toSelf = decideFromClassification(config, classified({}), ctx, {
       choice: 'claude',
       model: '',

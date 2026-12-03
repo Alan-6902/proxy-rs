@@ -229,6 +229,13 @@ function askCandidates(advice: Omit<IntentAdvice, 'text'>, context: DecideContex
   return ['自己做', ...agents.map(describe)]
 }
 
+/**
+ * agy 在登录完成前就报「可输入」，Orca 此时打进去的任务说明会被登录后的重绘吞掉，
+ * 回执表现为 start-unconfirmed、屏幕停在空输入框。停掉重派只会再丢一次，补发才有效。
+ */
+const AGY_START_UNCONFIRMED_HINT =
+  'agy 若回 start-unconfirmed（屏幕停在空输入框）：任务说明是在登录期间被吞掉的，确认已登录后用 `orca orchestration send --to dispatch:<dispatchId> --subject "任务说明" --body-file <同一说明文件>` 补发，不要停掉重派。'
+
 function header(advice: Omit<IntentAdvice, 'text'>): string {
   const facts = [`意图：${advice.intentLabel}`]
   if (advice.confidence !== null) facts.push(`置信度 ${advice.confidence.toFixed(2)}`)
@@ -267,6 +274,7 @@ function finalize(
     lines.push(
       `选了派发就按下面的命令模板派，标题末尾保留${tag || '建议编号'}：${dispatchCommand(advice.agent ?? 'antigravity', advice.model, advice.effort, advice.id)}`
     )
+    if ((advice.agent ?? 'antigravity') === 'antigravity') lines.push(AGY_START_UNCONFIRMED_HINT)
   } else if (advice.agent) {
     const target = [
       advice.model && `--model ${advice.model}`,
@@ -285,6 +293,7 @@ function finalize(
     lines.push(
       `命令模板（标题末尾保留${tag || '建议编号'}，用来回收派发效果）：${dispatchCommand(advice.agent, advice.model, advice.effort, advice.id)}`
     )
+    if (advice.agent === 'antigravity') lines.push(AGY_START_UNCONFIRMED_HINT)
     lines.push('派发后结束本轮等 Orca 唤醒；回传后核对交付物，并在 agy 日志里核对实际模型。')
   }
   lines.push('（这是 Proxy RS 意图识别的参考建议；用户点名和护栏优先，最终由你判断。）')

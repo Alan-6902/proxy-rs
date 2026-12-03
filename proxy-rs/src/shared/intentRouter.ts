@@ -12,7 +12,16 @@ export const INTENT_ROUTER_CHANNEL = {
   testOnce: 'intent-router:test-once',
   benchmark: 'intent-router:benchmark',
   fetchModels: 'intent-router:fetch-models',
-  discover: 'intent-router:discover'
+  discover: 'intent-router:discover',
+  stats: 'intent-router:stats',
+  labelEvent: 'intent-router:label-event',
+  evolve: 'intent-router:evolve',
+  applySuggestion: 'intent-router:apply-suggestion',
+  startEvolveWorker: 'intent-router:start-evolve-worker',
+  decideProposal: 'intent-router:decide-proposal',
+  rollback: 'intent-router:rollback',
+  removeExample: 'intent-router:remove-example',
+  listWorktrees: 'intent-router:list-worktrees'
 } as const
 
 export const INTENT_ROUTER_EVENT = {
@@ -27,6 +36,23 @@ export const INTENT_ROUTER_TOKEN_FILE = 'token'
 export const INTENT_ROUTER_ENDPOINT_FILE = 'endpoint.json'
 export const INTENT_ROUTER_TOKEN_HEADER = 'x-intent-token'
 export const INTENT_ROUTER_ROUTE_PATH = '/v1/route'
+/** hook / 主 agent 回报反馈（先问的选择、派发的 dispatch） */
+export const INTENT_ROUTER_FEEDBACK_PATH = '/v1/feedback'
+/** 进化 worker 提交改写后的意图表 */
+export const INTENT_ROUTER_PROPOSAL_PATH = '/v1/proposal'
+/** 建议 id 写进派发标题与询问文本的标记：[ir:<id>]；进化 worker 用 [ir-evolve:<id>] */
+export const INTENT_TAG_PATTERN = /\[ir:([a-z0-9]{6,16})\]/
+export const INTENT_EVOLVE_TAG_PATTERN = /\[ir-evolve:([a-z0-9]{6,16})\]/
+/** 识别事件与反馈的保留天数 */
+export const INTENT_EVENT_RETENTION_DAYS = 90
+/** 事件里保存的提示词前缀长度 */
+export const INTENT_EVENT_PROMPT_CHARS = 500
+/** 同一会话里多久之内的下一条消息算作对上一条建议的反馈 */
+export const INTENT_FOLLOWUP_WINDOW_MS = 30 * 60_000
+export const INTENT_STATS_WINDOWS = [7, 30, 90] as const
+export const INTENT_EXAMPLE_LIMIT = 200
+/** 识别时拼进提示词的相似示例条数 */
+export const INTENT_EXAMPLE_SHOTS = 3
 export const INTENT_ROUTER_HEALTH_PATH = '/health'
 /** 请求体上限：提示词超长时 hook 只发前面一段 */
 export const INTENT_ROUTER_BODY_LIMIT = 64 * 1024
@@ -139,8 +165,19 @@ export interface IntentRouterSettings {
   maxTokens: number
   /** 置信度低于此值时不建议派发 */
   minConfidence: number
+  /** 置信度落在 [minConfidence, askBelow) 时先问用户用哪个执行者；不大于 minConfidence 即关闭 */
+  askBelow: number
   /** 短于此字数的消息不识别（多是续答、确认） */
   minPromptChars: number
+  /** 进化 worker 用的 Orca 工作区（worktree 路径）；空串表示没选 */
+  evolveWorktree: string
+}
+
+/** 用户确认过意图的样本：识别时取相似的几条当示例 */
+export interface IntentExample {
+  prompt: string
+  intent: string
+  at: number
 }
 
 export interface IntentRouterConfig extends IntentRouterSettings {
@@ -148,18 +185,21 @@ export interface IntentRouterConfig extends IntentRouterSettings {
   models: IntentModelEndpoint[]
   intents: IntentPolicy[]
   testCases: IntentTestCase[]
+  examples: IntentExample[]
 }
 
 export interface IntentRouterConfigView extends IntentRouterSettings {
   models: IntentModelEndpointView[]
   intents: IntentPolicy[]
   testCases: IntentTestCase[]
+  examples: IntentExample[]
 }
 
 export interface IntentRouterConfigInput extends Partial<IntentRouterSettings> {
   models?: IntentModelEndpointInput[]
   intents?: IntentPolicy[]
   testCases?: IntentTestCase[]
+  examples?: IntentExample[]
 }
 
 export interface IntentClassification {
@@ -185,6 +225,10 @@ export interface IntentAdvice {
   downgrade: string | null
   latencyMs: number | null
   modelLabel: string | null
+  /** 按用户过去在相似消息上的选择决定时为 true */
+  learned: boolean
+  /** 对应识别事件的 id；写进派发标题和询问文本，用来回收反馈 */
+  id: string
   /** 注入给主 agent 的文本；decision 为 none 时为空串 */
   text: string
 }
@@ -194,6 +238,8 @@ export interface IntentRouteRequest {
   host: IntentHost
   inOrca: boolean
   cwd?: string
+  /** 宿主的会话 id；没有时按宿主 + cwd 归并 */
+  session?: string
 }
 
 export type IntentSkipReason =
@@ -210,15 +256,239 @@ export interface IntentRouteResponse {
   error?: string
 }
 
+/** 统计口径：每条识别事件归入一类 */
+export type IntentCategory =
+  | 'dispatchAgy'
+  | 'dispatchGpt'
+  | 'dispatchOther'
+  | 'self'
+  | 'fallback'
+  | 'ask'
+  | 'failed'
+  | 'skipped'
+
+export const INTENT_CATEGORIES: readonly IntentCategory[] = [
+  'dispatchAgy',
+  'dispatchGpt',
+  'dispatchOther',
+  'self',
+  'fallback',
+  'ask',
+  'failed',
+  'skipped'
+]
+
+/** 一次识别（含跳过）落盘的记录 */
+export interface IntentRouteEvent {
+  type: 'route'
+  id: string
+  at: number
+  host: IntentHost
+  session: string
+  inOrca: boolean
+  prompt: string
+  skip: IntentSkipReason | null
+  error?: string
+  decision: IntentDecision | null
+  intent: string | null
+  confidence: number | null
+  scale: IntentScale | null
+  agent: IntentAgent | null
+  model: string
+  effort: string
+  downgrade: string | null
+  explicit: boolean
+  learned: boolean
+  latencyMs: number | null
+  modelLabel: string | null
+}
+
+/** 执行者选择：自己做或某个 agent */
+export type IntentChoice = 'self' | IntentAgent
+export const INTENT_CHOICES: readonly IntentChoice[] = ['self', ...INTENT_AGENTS]
+
+export type IntentFeedbackKind =
+  /** 先问时用户的选择 */
+  | 'answer'
+  /** 建议之后用户点名换了执行方式 */
+  | 'correction'
+  /** 建议之后用户要求重来，或重发了相似的消息 */
+  | 'retry'
+  /** 主 agent 按建议派发了（带 dispatch） */
+  | 'dispatched'
+  /** Orca 上派发任务的结果 */
+  | 'dispatchResult'
+  /** 用户在页面上标注了真实意图 */
+  | 'label'
+
+export type IntentFeedbackSource = 'hook' | 'command' | 'message' | 'orca' | 'ui'
+export type IntentDispatchStatus = 'succeeded' | 'failed' | 'stuck'
+
+export interface IntentFeedbackEvent {
+  type: 'feedback'
+  /** 对应的识别事件 id */
+  id: string
+  at: number
+  kind: IntentFeedbackKind
+  source: IntentFeedbackSource
+  choice?: IntentChoice
+  model?: string
+  dispatchId?: string
+  taskId?: string
+  status?: IntentDispatchStatus
+  /** 同一建议在 Orca 上派过几次（含重试） */
+  attempts?: number
+  intent?: string
+  note?: string
+}
+
+export type IntentEventRecord = IntentRouteEvent | IntentFeedbackEvent
+
 export interface IntentRecentItem {
+  id: string
   at: number
   host: IntentHost
   preview: string
   skip: IntentSkipReason | null
   decision: IntentDecision | null
   intent: string | null
+  agent: IntentAgent | null
+  category: IntentCategory
+  confidence: number | null
   latencyMs: number | null
+  learned: boolean
+  feedback: IntentFeedbackKind[]
+  /** 最近一次 Orca 派发结果 */
+  dispatchStatus: IntentDispatchStatus | null
+  labeled: string | null
   error?: string
+}
+
+export type IntentCategoryCounts = Record<IntentCategory, number>
+
+export interface IntentIntentStats {
+  intent: string
+  label: string
+  total: number
+  dispatch: number
+  ask: number
+  self: number
+  fallback: number
+  corrections: number
+  retries: number
+  answers: number
+  dispatchOk: number
+  dispatchFail: number
+}
+
+export interface IntentStats {
+  days: number
+  total: number
+  counts: IntentCategoryCounts
+  daily: Array<{ day: string; counts: IntentCategoryCounts }>
+  byIntent: IntentIntentStats[]
+  byHost: Array<{ host: IntentHost; total: number }>
+  latency: { p50: number | null; p95: number | null }
+  feedback: {
+    answers: number
+    corrections: number
+    retries: number
+    dispatchOk: number
+    dispatchFail: number
+    dispatchStuck: number
+    repeated: number
+  }
+}
+
+/** 执行者目标：直接写进策略表的那一部分 */
+export interface IntentTarget {
+  executor: IntentExecutor
+  agent: IntentAgent
+  model: string
+  effort: string
+}
+
+export type IntentSuggestionKind = 'executor' | 'rewrite'
+
+export interface IntentSuggestion {
+  id: string
+  kind: IntentSuggestionKind
+  intent: string
+  intentLabel: string
+  title: string
+  /** 支撑这条建议的数字说明 */
+  detail: string
+  /** 相关样本的提示词预览 */
+  samples: string[]
+  /** executor 类建议的推荐目标；rewrite 类没有 */
+  target?: IntentTarget
+}
+
+export interface IntentProposal {
+  id: string
+  at: number
+  /** 来自哪次进化 worker */
+  runId: string | null
+  summary: string
+  intents: IntentPolicy[]
+  status: 'pending' | 'applied' | 'rejected'
+}
+
+export interface IntentLedgerEntry {
+  id: string
+  at: number
+  kind: 'executor' | 'rewrite' | 'rollback'
+  summary: string
+  intentIds: string[]
+  before: IntentPolicy[]
+  after: IntentPolicy[]
+  rolledBack: boolean
+}
+
+export interface IntentEffectWindow {
+  advised: number
+  corrections: number
+  retries: number
+  dispatchOk: number
+  dispatchFail: number
+}
+
+export interface IntentEffect {
+  entryId: string
+  days: number
+  before: IntentEffectWindow
+  after: IntentEffectWindow
+}
+
+export interface IntentEvolveRun {
+  id: string
+  at: number
+  agent: IntentAgent
+  model: string
+  effort: string
+  worktree: string
+  suggestionId: string | null
+  taskId: string | null
+  dispatchId: string | null
+  status: 'started' | 'running' | 'succeeded' | 'failed' | 'stuck'
+}
+
+export interface IntentEvolveSnapshot {
+  suggestions: IntentSuggestion[]
+  proposals: IntentProposal[]
+  ledger: IntentLedgerEntry[]
+  effects: IntentEffect[]
+  runs: IntentEvolveRun[]
+  examples: IntentExample[]
+  orcaAvailable: boolean
+}
+
+export interface IntentEvolveWorkerInput {
+  suggestionId: string | null
+  agent: IntentAgent
+  model: string
+  effort: string
+  worktree: string
 }
 
 export interface IntentRouterStatus {
@@ -288,6 +558,23 @@ export interface IntentRouterApi {
   benchmark(modelIds: string[], repeat: number): Promise<IpcResult<IntentBenchResult>>
   fetchModels(input: IntentModelEndpointInput): Promise<IpcResult<string[]>>
   discover(): Promise<IpcResult<IntentDiscoveredSource[]>>
+  stats(days: number): Promise<IpcResult<IntentStats>>
+  /** 标注真实意图：写入示例记忆；addToTests 为 true 时同时加进测试集 */
+  labelEvent(
+    eventId: string,
+    intent: string,
+    addToTests: boolean
+  ): Promise<IpcResult<IntentRouterSnapshot>>
+  evolve(): Promise<IpcResult<IntentEvolveSnapshot>>
+  applySuggestion(
+    suggestionId: string,
+    target: IntentTarget
+  ): Promise<IpcResult<IntentEvolveSnapshot>>
+  startEvolveWorker(input: IntentEvolveWorkerInput): Promise<IpcResult<IntentEvolveSnapshot>>
+  decideProposal(proposalId: string, accept: boolean): Promise<IpcResult<IntentEvolveSnapshot>>
+  rollback(entryId: string): Promise<IpcResult<IntentEvolveSnapshot>>
+  removeExample(at: number): Promise<IpcResult<IntentEvolveSnapshot>>
+  listWorktrees(): Promise<IpcResult<string[]>>
   onBenchmarkProgress(listener: (progress: IntentBenchProgress) => void): () => void
 }
 
@@ -442,9 +729,12 @@ export function defaultIntentRouterConfig(): IntentRouterConfig {
     timeoutMs: 6_000,
     maxTokens: 300,
     minConfidence: 0.6,
+    askBelow: 0.85,
     minPromptChars: 8,
+    evolveWorktree: '',
     models: [],
     intents: DEFAULT_INTENTS.map((item) => ({ ...item })),
-    testCases: DEFAULT_TEST_CASES.map((item) => ({ ...item }))
+    testCases: DEFAULT_TEST_CASES.map((item) => ({ ...item })),
+    examples: []
   }
 }

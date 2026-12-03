@@ -83,14 +83,24 @@ function headersFor(endpoint: IntentModelEndpoint, apiKey: string | null): Recor
   return headers
 }
 
-export function buildSystemPrompt(intents: IntentPolicy[]): string {
+/** 示例里每条提示词最多给这么多字，免得示例撑大识别请求 */
+const EXAMPLE_CHARS = 200
+
+export function buildSystemPrompt(
+  intents: IntentPolicy[],
+  examples: Array<{ prompt: string; intent: string }> = []
+): string {
   const lines = intents.map((item) => `- ${item.id}：${item.label}——${item.description}`)
+  const shots = examples.map(
+    (item) => `- 「${item.prompt.replace(/\s+/g, ' ').slice(0, EXAMPLE_CHARS)}」→ ${item.intent}`
+  )
   return [
     '你是任务意图分类器。读一条用户发给编码助手的消息，判断它属于哪一类任务。',
     '只输出一行 JSON，不要解释，不要代码块。',
     '类别：',
     ...lines,
     `- ${INTENT_OTHER}：闲聊、简单问答、对上一轮的确认或续答、单步配置或操作指令、无法归类`,
+    ...(shots.length ? ['用户确认过的相似消息（仅供参考）：', ...shots] : []),
     '输出格式：{"intent":"<类别 id>","confidence":<0 到 1 的小数>,"scale":"small 或 large","reason":"<20 字内的中文理由>"}',
     'scale：预计要读 5 个以上文件或耗时 3 分钟以上为 large，否则为 small。'
   ].join('\n')
@@ -182,6 +192,8 @@ export interface ClassifyOptions {
   prompt: string
   timeoutMs: number
   maxTokens: number
+  /** 用户确认过的相似示例 */
+  examples?: Array<{ prompt: string; intent: string }>
 }
 
 export interface ClassifyOutcome {
@@ -191,8 +203,8 @@ export interface ClassifyOutcome {
 }
 
 export async function classifyIntent(options: ClassifyOptions): Promise<ClassifyOutcome> {
-  const { endpoint, apiKey, intents, prompt, timeoutMs, maxTokens } = options
-  const system = buildSystemPrompt(intents)
+  const { endpoint, apiKey, intents, prompt, timeoutMs, maxTokens, examples } = options
+  const system = buildSystemPrompt(intents, examples)
   const content = userContent(prompt)
   const url =
     endpoint.protocol === 'anthropic'

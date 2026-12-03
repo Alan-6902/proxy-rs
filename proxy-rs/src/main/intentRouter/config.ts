@@ -3,12 +3,15 @@ import { dirname, join } from 'node:path'
 import {
   INTENT_AGENTS,
   INTENT_EFFORTS,
+  INTENT_EVENT_PROMPT_CHARS,
+  INTENT_EXAMPLE_LIMIT,
   INTENT_EXECUTORS,
   INTENT_KEY_SOURCES,
   INTENT_OTHER,
   INTENT_PROTOCOLS,
   defaultIntentRouterConfig,
   type IntentAgent,
+  type IntentExample,
   type IntentModelEndpoint,
   type IntentModelEndpointInput,
   type IntentPolicy,
@@ -120,6 +123,16 @@ function testCase(raw: IntentTestCase): IntentTestCase {
   return result
 }
 
+function example(raw: IntentExample): IntentExample {
+  const result = {
+    prompt: text(raw?.prompt, 'example.prompt', INTENT_EVENT_PROMPT_CHARS),
+    intent: id(raw?.intent, 'example.intent'),
+    at: bounded(raw?.at, 'example.at', 0, Number.MAX_SAFE_INTEGER)
+  }
+  if (!result.prompt) throw new IntentConfigError('示例提示词不能为空')
+  return result
+}
+
 function unique<T>(items: T[], key: (item: T) => string, field: string): T[] {
   const seen = new Set<string>()
   for (const item of items) {
@@ -148,8 +161,15 @@ export function mergeIntentConfig(
     next.maxTokens = Math.round(bounded(input.maxTokens, 'maxTokens', 32, 4_096))
   if (input.minConfidence !== undefined)
     next.minConfidence = bounded(input.minConfidence, 'minConfidence', 0, 1)
+  if (input.askBelow !== undefined) next.askBelow = bounded(input.askBelow, 'askBelow', 0, 1)
   if (input.minPromptChars !== undefined)
     next.minPromptChars = Math.round(bounded(input.minPromptChars, 'minPromptChars', 0, 200))
+  if (input.evolveWorktree !== undefined)
+    next.evolveWorktree = text(input.evolveWorktree, 'evolveWorktree', 1_024)
+  if (input.examples !== undefined) {
+    const items = list<IntentExample>(input.examples, 'examples').map(example)
+    next.examples = items.slice(-INTENT_EXAMPLE_LIMIT)
+  }
   if (input.models !== undefined) {
     const previous = new Map(current.models.map((item) => [item.id, item]))
     next.models = unique(
@@ -160,14 +180,7 @@ export function mergeIntentConfig(
       '模型 id'
     )
   }
-  if (input.intents !== undefined) {
-    next.intents = unique(
-      list<IntentPolicy>(input.intents, 'intents').map(policy),
-      (item) => item.id,
-      '意图 id'
-    )
-    if (!next.intents.length) throw new IntentConfigError('至少保留一类意图')
-  }
+  if (input.intents !== undefined) next.intents = validatePolicies(input.intents)
   if (input.testCases !== undefined)
     next.testCases = list<IntentTestCase>(input.testCases, 'testCases').map(testCase)
   if (input.activeModelId !== undefined) {
@@ -178,6 +191,17 @@ export function mergeIntentConfig(
   if (next.activeModelId && !next.models.some((item) => item.id === next.activeModelId))
     next.activeModelId = null
   return next
+}
+
+/** 校验单条意图策略；进化 worker 的提案也走这里 */
+export function validatePolicies(items: unknown): IntentPolicy[] {
+  const result = unique(
+    list<IntentPolicy>(items, 'intents').map(policy),
+    (item) => item.id,
+    '意图 id'
+  )
+  if (!result.length) throw new IntentConfigError('至少保留一类意图')
+  return result
 }
 
 export function toConfigView(config: IntentRouterConfig): IntentRouterConfigView {

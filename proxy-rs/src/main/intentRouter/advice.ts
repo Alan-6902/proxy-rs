@@ -1,5 +1,6 @@
 import {
   HOST_AGENT,
+  INTENT_AGENTS,
   INTENT_OTHER,
   type IntentAdvice,
   type IntentAgent,
@@ -52,7 +53,20 @@ export interface DecideContext {
   inOrca: boolean
   latencyMs: number | null
   modelLabel: string | null
+  /** 识别事件 id：写进派发标题和询问文本 */
+  id?: string
+  /** hook 脚本路径：写进回报命令；没有时用默认安装位置 */
+  hookPath?: string
 }
+
+/** 按过去选择决定时用到的偏好 */
+export interface LearnedPreference {
+  choice: IntentAgent | 'self'
+  model: string
+  votes: number
+}
+
+const DEFAULT_HOOK_PATH = '~/.local/share/proxy-rs/intent-router/intent-hook.py'
 
 function emptyAdvice(
   context: DecideContext
@@ -67,8 +81,16 @@ function emptyAdvice(
     effort: '',
     downgrade: null,
     latencyMs: context.latencyMs,
-    modelLabel: context.modelLabel
+    modelLabel: context.modelLabel,
+    learned: false,
+    id: context.id ?? ''
   }
+}
+
+/** 策略表里第一条同 agent、配了模型的意图：点名或学到的偏好沿用它的模型与强度 */
+function presetFor(intents: IntentPolicy[], agent: IntentAgent): { model: string; effort: string } {
+  const preset = intents.find((item) => item.agent === agent && item.model)
+  return { model: preset?.model ?? '', effort: preset?.effort ?? '' }
 }
 
 /** 派发前置检查不过时降级成自己做，并写明原因 */
@@ -79,9 +101,11 @@ function dispatchBlocker(agent: IntentAgent, context: DecideContext): string | n
 }
 
 export function decideFromClassification(
-  config: Pick<IntentRouterConfig, 'intents' | 'minConfidence'>,
+  config: Pick<IntentRouterConfig, 'intents' | 'minConfidence'> &
+    Partial<Pick<IntentRouterConfig, 'askBelow'>>,
   classification: IntentClassification,
-  context: DecideContext
+  context: DecideContext,
+  learned: LearnedPreference | null = null
 ): IntentAdvice {
   const policy = config.intents.find((item) => item.id === classification.intent)
   const base = {
@@ -93,11 +117,35 @@ export function decideFromClassification(
     reason: classification.reason
   }
   if (!policy || classification.intent === INTENT_OTHER)
-    return finalize({ ...base, decision: 'none' }, policy)
-  if (policy.executor === 'self') return finalize({ ...base, decision: 'self' }, policy)
+    return finalize({ ...base, decision: 'none' }, context, policy)
+  // 用户在相似消息上一致的选择优先于策略表
+  if (learned) {
+    const why = `你过去 ${learned.votes} 次在类似消息上选了${learned.choice === 'self' ? '自己做' : ` ${learned.choice}`}`
+    if (learned.choice === 'self')
+      return finalize({ ...base, decision: 'self', learned: true, reason: why }, context, policy)
+    const preset =
+      learned.choice === policy.agent
+        ? { model: policy.model, effort: policy.effort }
+        : presetFor(config.intents, learned.choice)
+    const target = {
+      agent: learned.choice,
+      model: learned.model || preset.model,
+      effort: learned.model && learned.model !== preset.model ? '' : preset.effort
+    }
+    const blocker = dispatchBlocker(learned.choice, context)
+    return finalize(
+      blocker
+        ? { ...base, ...target, decision: 'self', downgrade: blocker, learned: true, reason: why }
+        : { ...base, ...target, decision: 'dispatch', learned: true, reason: why },
+      context,
+      policy
+    )
+  }
+  if (policy.executor === 'self') return finalize({ ...base, decision: 'self' }, context, policy)
   if (policy.executor === 'ask')
     return finalize(
       { ...base, decision: 'ask', agent: policy.agent, model: policy.model, effort: policy.effort },
+      context,
       policy
     )
   const target = { agent: policy.agent, model: policy.model, effort: policy.effort }
@@ -106,12 +154,22 @@ export function decideFromClassification(
     downgrade = `置信度 ${classification.confidence.toFixed(2)} 低于 ${config.minConfidence}`
   else if (classification.scale === 'small') downgrade = '预计规模小，派发的冷启动开销不划算'
   else downgrade = dispatchBlocker(policy.agent, context)
-  return finalize(
-    downgrade
-      ? { ...base, ...target, decision: 'self', downgrade }
-      : { ...base, ...target, decision: 'dispatch' },
-    policy
-  )
+  if (downgrade)
+    return finalize({ ...base, ...target, decision: 'self', downgrade }, context, policy)
+  // 中间档：能派发但没把握，先问用户用哪个执行者
+  const askBelow = config.askBelow ?? 0
+  if (askBelow > config.minConfidence && classification.confidence < askBelow)
+    return finalize(
+      {
+        ...base,
+        ...target,
+        decision: 'ask',
+        downgrade: `置信度 ${classification.confidence.toFixed(2)} 介于 ${config.minConfidence} 和 ${askBelow} 之间`
+      },
+      context,
+      policy
+    )
+  return finalize({ ...base, ...target, decision: 'dispatch' }, context, policy)
 }
 
 export function decideFromExplicit(
@@ -126,15 +184,14 @@ export function decideFromExplicit(
     intentLabel: '用户点名',
     reason: '消息里点名了执行方式'
   }
-  if (choice.decision === 'self') return finalize({ ...base, decision: 'self' })
-  // 点名的 agent 沿用策略表里第一条同 agent 的模型与强度
-  const preset = config.intents.find((item) => item.agent === choice.agent && item.model)
-  const target = { agent: choice.agent, model: preset?.model ?? '', effort: preset?.effort ?? '' }
+  if (choice.decision === 'self') return finalize({ ...base, decision: 'self' }, context)
+  const target = { agent: choice.agent, ...presetFor(config.intents, choice.agent) }
   const downgrade = dispatchBlocker(choice.agent, context)
   return finalize(
     downgrade
       ? { ...base, ...target, decision: 'self', downgrade }
-      : { ...base, ...target, decision: 'dispatch' }
+      : { ...base, ...target, decision: 'dispatch' },
+    context
   )
 }
 
@@ -142,15 +199,34 @@ function shellQuote(value: string): string {
   return /^[\w./:-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
 }
 
-export function dispatchCommand(agent: IntentAgent, model: string, effort: string): string {
+export function dispatchCommand(
+  agent: IntentAgent,
+  model: string,
+  effort: string,
+  id = ''
+): string {
   const parts = [
     'orca orchestration worker-start --environment local --worktree current',
     `--agent ${agent}`
   ]
   if (model) parts.push(`--model ${shellQuote(model)}`)
   if (model && effort) parts.push(`--effort ${effort}`)
-  parts.push('--task-title "<标题>" --spec-file <任务说明文件> --json')
+  parts.push(`--task-title "<标题>${id ? ` [ir:${id}]` : ''}" --spec-file <任务说明文件> --json`)
   return parts.join(' ')
+}
+
+/** 先问时给的候选：策略目标排第一，其余 agent 去掉当前宿主自己 */
+function askCandidates(advice: Omit<IntentAdvice, 'text'>, context: DecideContext): string[] {
+  const self = HOST_AGENT[context.host]
+  const agents = [advice.agent, ...INTENT_AGENTS].filter(
+    (agent, index, all): agent is IntentAgent =>
+      Boolean(agent) && agent !== self && all.indexOf(agent) === index
+  )
+  const describe = (agent: IntentAgent): string =>
+    agent === advice.agent && advice.model
+      ? `派 ${agent}（${[advice.model, advice.effort].filter(Boolean).join(' ')}）`
+      : `派 ${agent}`
+  return ['自己做', ...agents.map(describe)]
 }
 
 function header(advice: Omit<IntentAdvice, 'text'>): string {
@@ -162,19 +238,35 @@ function header(advice: Omit<IntentAdvice, 'text'>): string {
   return `【意图路由建议】${facts.join(' · ')}`
 }
 
-function finalize(advice: Omit<IntentAdvice, 'text'>, policy?: IntentPolicy): IntentAdvice {
+function finalize(
+  advice: Omit<IntentAdvice, 'text'>,
+  context: DecideContext,
+  policy?: IntentPolicy
+): IntentAdvice {
   if (advice.decision === 'none') return { ...advice, text: '' }
   const lines = [header(advice)]
-  const reason = advice.reason ? `理由：${advice.reason}` : ''
+  const reason = advice.reason ? `${advice.learned ? '依据' : '理由'}：${advice.reason}` : ''
   const note = policy?.note ? `条件：${policy.note}` : ''
+  const tag = advice.id ? ` [ir:${advice.id}]` : ''
   if (advice.decision === 'self') {
     lines.push(`建议：自己完成${advice.downgrade ? `（${advice.downgrade}）` : ''}。`)
     if (reason) lines.push(reason)
   } else if (advice.decision === 'ask') {
-    const target = [advice.agent, advice.model, advice.effort].filter(Boolean).join(' ')
-    lines.push(`建议：先用结构化询问问用户是自己做还是经 Orca 派给 ${target}。`)
+    lines.push(
+      `建议：先用结构化询问问用户用哪个执行者${advice.downgrade ? `（${advice.downgrade}）` : ''}。`
+    )
     if (reason) lines.push(reason)
     if (note) lines.push(note)
+    lines.push(
+      `询问要求：问题文本末尾带上${tag || '建议编号'}；选项按顺序给「${askCandidates(advice, context).join('」「')}」，label 以「自己做」或「派 <agent>」开头。`
+    )
+    if (advice.id)
+      lines.push(
+        `用户选完后回报一次（Claude Code 会自动记录，可省略）：python3 "${context.hookPath ?? DEFAULT_HOOK_PATH}" feedback ${advice.id} <self|${INTENT_AGENTS.join('|')}>`
+      )
+    lines.push(
+      `选了派发就按下面的命令模板派，标题末尾保留${tag || '建议编号'}：${dispatchCommand(advice.agent ?? 'antigravity', advice.model, advice.effort, advice.id)}`
+    )
   } else if (advice.agent) {
     const target = [
       advice.model && `--model ${advice.model}`,
@@ -190,7 +282,9 @@ function finalize(advice: Omit<IntentAdvice, 'text'>, policy?: IntentPolicy): In
     lines.push(
       '派发前自查：护栏（密钥、账号库、部署目录、GUI、跨工作区、需要和用户来回确认）命中任一就自己做；先 `orca orchestration worker-list --environment local --json` 确认没有同类 worker 在跑。'
     )
-    lines.push(`命令模板：${dispatchCommand(advice.agent, advice.model, advice.effort)}`)
+    lines.push(
+      `命令模板（标题末尾保留${tag || '建议编号'}，用来回收派发效果）：${dispatchCommand(advice.agent, advice.model, advice.effort, advice.id)}`
+    )
     lines.push('派发后结束本轮等 Orca 唤醒；回传后核对交付物，并在 agy 日志里核对实际模型。')
   }
   lines.push('（这是 Proxy RS 意图识别的参考建议；用户点名和护栏优先，最终由你判断。）')

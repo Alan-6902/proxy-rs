@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Copy, Play, Plus, RefreshCw, Route, Save, Trash2 } from 'lucide-react'
-import { Badge, Button, Card, Input, PageHeader, SegmentedTabs, Select, Switch } from '../ui'
+import { Badge, Button, Input, PageHeader, SegmentedTabs, Select, Switch } from '../ui'
 import { useTranslation } from '../../hooks/useTranslation'
 import {
   DEFAULT_INTENTS,
@@ -32,15 +32,20 @@ import {
   type IntentTestCase,
   type IntentTestResult
 } from '../../../../shared/intentRouter'
+import { EvolveTab } from './intentRouter/IntentRouterEvolve'
+import { RecentPanel, StatsPanel } from './intentRouter/IntentRouterStats'
+import { ms, recentVersion, type Translate } from './intentRouter/format'
+import { Section } from './intentRouter/parts'
 
-type Tab = 'service' | 'models' | 'policies' | 'bench'
-type Translate = (key: string, params?: Record<string, string | number>) => string
+type Tab = 'service' | 'models' | 'policies' | 'bench' | 'evolve'
 
 const HOST_EVENTS = [
   { host: 'claude', agent: 'Claude Code', event: 'UserPromptSubmit' },
   { host: 'codex', agent: 'Codex', event: 'UserPromptSubmit' },
   { host: 'cursor', agent: 'Cursor', event: 'beforeSubmitPrompt' },
-  { host: 'kiro', agent: 'Kiro CLI', event: 'userPromptSubmit' }
+  { host: 'kiro', agent: 'Kiro CLI', event: 'userPromptSubmit' },
+  // 自动回收先问的选择与派发的 dispatch；matcher 设为 AskUserQuestion|Bash
+  { host: 'post claude', agent: 'postHookRow', event: 'PostToolUse' }
 ] as const
 
 const textareaClass =
@@ -53,14 +58,6 @@ function newId(prefix: string): string {
 function toInput(view: IntentModelEndpointView): IntentModelEndpointInput {
   const { hasApiKey: _hasApiKey, ...rest } = view
   return rest
-}
-
-function ms(value: number | null): string {
-  return value === null ? '—' : value >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${value}ms`
-}
-
-function time(at: number): string {
-  return new Date(at).toLocaleTimeString()
 }
 
 function casesToText(cases: IntentTestCase[]): string {
@@ -90,31 +87,6 @@ function pickBest(models: IntentBenchModelResult[]): string | null {
     (a, b) => b.accuracy - a.accuracy || (a.p95Ms ?? Infinity) - (b.p95Ms ?? Infinity)
   )
   return ranked[0] && ranked[0].correct > 0 ? ranked[0].modelId : null
-}
-
-function Section({
-  title,
-  help,
-  actions,
-  children
-}: {
-  title: string
-  help?: string
-  actions?: React.ReactNode
-  children: React.ReactNode
-}): React.JSX.Element {
-  return (
-    <Card variant="glass-strong" className="space-y-3 p-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h2 className="font-semibold">{title}</h2>
-          {help && <p className="mt-0.5 text-xs text-muted-foreground">{help}</p>}
-        </div>
-        {actions && <div className="flex flex-wrap gap-2">{actions}</div>}
-      </div>
-      {children}
-    </Card>
-  )
 }
 
 function NumberField({
@@ -147,15 +119,19 @@ function NumberField({
 function ServiceTab({
   snapshot,
   s,
+  api,
   busy,
-  onSave
+  onSave,
+  onSnapshot
 }: {
   snapshot: IntentRouterSnapshot
   s: Translate
+  api: IntentRouterApi
   busy: boolean
   onSave: (input: IntentRouterConfigInput) => Promise<boolean>
+  onSnapshot: (snapshot: IntentRouterSnapshot) => void
 }): React.JSX.Element {
-  const { config, status, recent } = snapshot
+  const { config, status } = snapshot
   const [draft, setDraft] = useState<IntentRouterSettings>(config)
   const [copied, setCopied] = useState<string | null>(null)
   useEffect(() => setDraft(config), [config])
@@ -176,6 +152,8 @@ function ServiceTab({
   ]
   return (
     <div className="space-y-4">
+      <StatsPanel api={api} s={s} version={recentVersion(snapshot)} />
+      <RecentPanel snapshot={snapshot} api={api} s={s} onSnapshot={onSnapshot} />
       <Section
         title={s('tabService')}
         actions={
@@ -187,6 +165,7 @@ function ServiceTab({
                 port: draft.port,
                 timeoutMs: draft.timeoutMs,
                 minConfidence: draft.minConfidence,
+                askBelow: draft.askBelow,
                 minPromptChars: draft.minPromptChars,
                 maxTokens: draft.maxTokens,
                 activeModelId: draft.activeModelId
@@ -239,6 +218,13 @@ function ServiceTab({
             onChange={(v) => set('minConfidence', v)}
           />
           <NumberField
+            label={s('askBelow')}
+            help={s('askBelowHelp')}
+            step={0.05}
+            value={draft.askBelow}
+            onChange={(v) => set('askBelow', v)}
+          />
+          <NumberField
             label={s('minPromptChars')}
             help={s('minPromptCharsHelp')}
             value={draft.minPromptChars}
@@ -273,7 +259,9 @@ function ServiceTab({
             <tbody>
               {HOST_EVENTS.map((item) => (
                 <tr key={item.host} className="border-t border-border/60">
-                  <td className="py-1.5 pr-3 whitespace-nowrap">{item.agent}</td>
+                  <td className="py-1.5 pr-3 whitespace-nowrap">
+                    {item.agent === 'postHookRow' ? s('postHookRow') : item.agent}
+                  </td>
                   <td className="py-1.5 pr-3 font-mono whitespace-nowrap">{item.event}</td>
                   <td className="py-1.5">
                     <div className="flex items-center gap-2">
@@ -293,46 +281,6 @@ function ServiceTab({
             </tbody>
           </table>
         </div>
-      </Section>
-
-      <Section title={s('recent')}>
-        {recent.length === 0 ? (
-          <p className="text-sm text-muted-foreground">{s('recentEmpty')}</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="text-muted-foreground">
-                <tr>
-                  {['colTime', 'colHost', 'colPrompt', 'colResult', 'colLatency'].map((key) => (
-                    <th key={key} className="py-1 pr-3 font-medium">
-                      {s(key)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {recent.map((item) => (
-                  <tr
-                    key={`${item.at}-${item.preview}`}
-                    className="border-t border-border/60 align-top"
-                  >
-                    <td className="py-1.5 pr-3 whitespace-nowrap tabular-nums">{time(item.at)}</td>
-                    <td className="py-1.5 pr-3">{item.host}</td>
-                    <td className="max-w-[24rem] truncate py-1.5 pr-3" title={item.preview}>
-                      {item.preview}
-                    </td>
-                    <td className="py-1.5 pr-3 whitespace-nowrap" title={item.error}>
-                      {item.skip
-                        ? s(`skip.${item.skip}`)
-                        : `${s(`decision.${item.decision ?? 'none'}`)} · ${item.intent ?? ''}`}
-                    </td>
-                    <td className="py-1.5 tabular-nums">{ms(item.latencyMs)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
       </Section>
     </div>
   )
@@ -1226,7 +1174,8 @@ export function IntentRouterPage({
             { value: 'service', label: s('tabService') },
             { value: 'models', label: s('tabModels') },
             { value: 'policies', label: s('tabPolicies') },
-            { value: 'bench', label: s('tabBench') }
+            { value: 'bench', label: s('tabBench') },
+            { value: 'evolve', label: s('tabEvolve') }
           ]}
         />
         {notice && <span className="text-sm text-emerald-600 dark:text-emerald-400">{notice}</span>}
@@ -1234,13 +1183,28 @@ export function IntentRouterPage({
       </div>
       {snapshot &&
         (tab === 'service' ? (
-          <ServiceTab snapshot={snapshot} s={s} busy={busy} onSave={save} />
+          <ServiceTab
+            snapshot={snapshot}
+            s={s}
+            api={api}
+            busy={busy}
+            onSave={save}
+            onSnapshot={setSnapshot}
+          />
         ) : tab === 'models' ? (
           <ModelsTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
         ) : tab === 'policies' ? (
           <PoliciesTab snapshot={snapshot} s={s} busy={busy} onSave={save} />
-        ) : (
+        ) : tab === 'bench' ? (
           <BenchTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
+        ) : (
+          <EvolveTab
+            api={api}
+            s={s}
+            intents={snapshot.config.intents}
+            defaultWorktree={snapshot.config.evolveWorktree}
+            onIntentsChanged={() => void refresh()}
+          />
         ))}
     </div>
   )

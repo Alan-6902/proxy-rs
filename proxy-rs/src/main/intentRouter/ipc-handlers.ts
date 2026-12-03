@@ -3,14 +3,18 @@ import type { IpcResult } from '../../shared/ipcResult'
 import {
   INTENT_ROUTER_CHANNEL,
   INTENT_ROUTER_EVENT,
+  type IntentEvolveWorkerInput,
   type IntentModelEndpointInput,
-  type IntentRouterConfigInput
+  type IntentRouterConfigInput,
+  type IntentTarget
 } from '../../shared/intentRouter'
 import { isSerenaSender } from '../serena/ipc-handlers'
 import { IntentRouterError, type IntentRouterService } from './service'
 
 const PROMPT_LIMIT = 20_000
 const ID_LIMIT = 64
+/** 建议 id 形如 executor:<意图 id>:<执行者> */
+const SUGGESTION_ID_LIMIT = 160
 
 function requireString(value: unknown, limit: number): string {
   if (typeof value !== 'string' || !value.trim() || value.length > limit)
@@ -61,4 +65,30 @@ export function registerIntentRouterIpcHandlers(
     service.fetchModels(requireObject<IntentModelEndpointInput>(input))
   )
   handle(INTENT_ROUTER_CHANNEL.discover, async () => service.discover())
+  handle(INTENT_ROUTER_CHANNEL.stats, async (days) => service.stats(Number(days)))
+  handle(INTENT_ROUTER_CHANNEL.labelEvent, async (eventId, intent, addToTests) =>
+    service.labelEvent(
+      requireString(eventId, ID_LIMIT),
+      requireString(intent, ID_LIMIT),
+      addToTests === true
+    )
+  )
+  handle(INTENT_ROUTER_CHANNEL.evolve, async () => service.evolve())
+  handle(INTENT_ROUTER_CHANNEL.applySuggestion, async (suggestionId, target) =>
+    service.applySuggestion(
+      requireString(suggestionId, SUGGESTION_ID_LIMIT),
+      requireObject<IntentTarget>(target)
+    )
+  )
+  handle(INTENT_ROUTER_CHANNEL.startEvolveWorker, async (input) =>
+    service.startEvolveWorker(requireObject<IntentEvolveWorkerInput>(input))
+  )
+  handle(INTENT_ROUTER_CHANNEL.decideProposal, async (proposalId, accept) =>
+    service.decideProposal(requireString(proposalId, ID_LIMIT), accept === true)
+  )
+  handle(INTENT_ROUTER_CHANNEL.rollback, async (entryId) =>
+    service.rollback(requireString(entryId, ID_LIMIT))
+  )
+  handle(INTENT_ROUTER_CHANNEL.removeExample, async (at) => service.removeExample(Number(at)))
+  handle(INTENT_ROUTER_CHANNEL.listWorktrees, async () => service.listWorktrees())
 }

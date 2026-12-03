@@ -1,35 +1,62 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import {
+  INTENT_AGENTS,
+  INTENT_CHOICES,
+  INTENT_EFFORTS,
+  INTENT_FOLLOWUP_WINDOW_MS,
   INTENT_HOSTS,
+  INTENT_OTHER,
+  INTENT_EVENT_PROMPT_CHARS,
+  INTENT_EVENT_RETENTION_DAYS,
+  INTENT_EXECUTORS,
   INTENT_ROUTER_BENCH_MAX_REPEAT,
   INTENT_ROUTER_BODY_LIMIT,
   INTENT_ROUTER_ENDPOINT_FILE,
+  INTENT_ROUTER_FEEDBACK_PATH,
   INTENT_ROUTER_HEALTH_PATH,
   INTENT_ROUTER_HOOK_FILE,
-  INTENT_ROUTER_PREVIEW_CHARS,
+  INTENT_ROUTER_PROPOSAL_PATH,
   INTENT_ROUTER_RECENT_LIMIT,
   INTENT_ROUTER_ROUTE_PATH,
   INTENT_ROUTER_TOKEN_FILE,
   INTENT_ROUTER_TOKEN_HEADER,
   type IntentAdvice,
+  type IntentAgent,
   type IntentBenchProgress,
   type IntentBenchResult,
+  type IntentChoice,
   type IntentDiscoveredSource,
+  type IntentEvolveRun,
+  type IntentEvolveSnapshot,
+  type IntentEvolveWorkerInput,
+  type IntentExample,
+  type IntentFeedbackEvent,
   type IntentHost,
+  type IntentLedgerEntry,
   type IntentModelEndpoint,
   type IntentModelEndpointInput,
-  type IntentRecentItem,
+  type IntentPolicy,
+  type IntentProposal,
+  type IntentRouteEvent,
   type IntentRouteRequest,
   type IntentRouteResponse,
   type IntentRouterConfig,
   type IntentRouterConfigInput,
   type IntentRouterSnapshot,
+  type IntentStats,
+  type IntentTarget,
   type IntentTestResult
 } from '../../shared/intentRouter'
-import { decideFromClassification, decideFromExplicit, explicitChoice, skipReason } from './advice'
+import {
+  decideFromClassification,
+  decideFromExplicit,
+  explicitChoice,
+  skipReason,
+  type DecideContext
+} from './advice'
 import { runBenchmark } from './benchmark'
 import {
   classifyIntent,
@@ -43,13 +70,40 @@ import {
   loadIntentConfig,
   mergeIntentConfig,
   saveIntentConfig,
-  toConfigView
+  toConfigView,
+  validatePolicies
 } from './config'
 import { discoverSources } from './discovery'
+import { IntentEventStore } from './events'
+import {
+  applyTarget,
+  buildEvolveSpec,
+  computeEffects,
+  computeSuggestions,
+  loadEvolveState,
+  rollbackIntents,
+  saveEvolveState,
+  type IntentEvolveState
+} from './evolve'
+import { followUpSignal, learnedChoice, parseChoice, pickExamples } from './feedback'
+import { dispatchStatusFromTask, OrcaCli, type OrcaClient } from './orca'
+import { computeStats, toRecentItem } from './stats'
 
 /** hook 在识别超时之外多等这么久，留给网络与进程开销 */
 export const HOOK_TIMEOUT_SLACK_MS = 1_500
 const TOKEN_BYTES = 32
+const EVENT_ID_BYTES = 5
+const DAY_MS = 86_400_000
+/** 多久同步一次 Orca 上带 [ir:…] 标记的派发任务 */
+const ORCA_SYNC_MS = 3 * 60_000
+/** 启动后等一会儿再做第一次同步，避开 App 启动高峰 */
+const ORCA_FIRST_SYNC_MS = 15_000
+/** 只追踪这么多天内的派发 */
+const ORCA_TRACK_DAYS = 7
+/** 进化 worker 的证据条数上限 */
+const EVOLVE_EVIDENCE_LIMIT = 60
+const PROPOSAL_SUMMARY_CHARS = 300
+const SESSION_CHARS = 200
 
 export class IntentRouterError extends Error {
   constructor(readonly code: string) {
@@ -69,6 +123,9 @@ export interface IntentRouterServiceOptions {
   discoverTimeoutMs?: number
   /** App 内置的 hook 脚本；开发期或测试可为 null */
   hookSource: string | null
+  /** Orca CLI；测试可换成假的，null 表示不用 Orca */
+  orca?: OrcaClient | null
+  now?: () => number
   log?: (message: string) => void
 }
 
@@ -79,11 +136,24 @@ function writePrivate(file: string, content: string, mode = 0o600): void {
   renameSync(temp, file)
 }
 
-function preview(prompt: string): string {
-  const flat = prompt.replace(/\s+/g, ' ').trim()
-  return flat.length > INTENT_ROUTER_PREVIEW_CHARS
-    ? `${flat.slice(0, INTENT_ROUTER_PREVIEW_CHARS)}…`
-    : flat
+function newId(): string {
+  return randomBytes(EVENT_ID_BYTES).toString('hex')
+}
+
+export interface IntentFeedbackRequest {
+  id: string
+  kind: 'answer' | 'dispatched'
+  source: 'hook' | 'command'
+  choice?: IntentChoice
+  model?: string
+  dispatchId?: string
+  taskId?: string
+}
+
+export interface IntentProposalRequest {
+  tag: string | null
+  summary: string
+  intents: unknown
 }
 
 export class IntentRouterService {
@@ -93,16 +163,36 @@ export class IntentRouterService {
   private listeningPort: number | null = null
   private serverError: string | null = null
   private token = ''
-  private recent: IntentRecentItem[] = []
   private benchmarking = false
+  private readonly events: IntentEventStore
+  private evolveState: IntentEvolveState
+  private readonly orca: OrcaClient | null
+  private readonly now: () => number
+  private syncTimer: NodeJS.Timeout | null = null
+  private firstSync: NodeJS.Timeout | null = null
+  private syncing = false
 
   constructor(private readonly options: IntentRouterServiceOptions) {
+    this.now = options.now ?? Date.now
     try {
       this.config = loadIntentConfig(options.configDir)
     } catch (error) {
       this.loadError = `配置文件无法读取，暂用默认值：${(error as Error).message}`
       this.config = loadIntentConfig(join(options.configDir, '__missing__'))
     }
+    mkdirSync(options.configDir, { recursive: true })
+    this.events = new IntentEventStore(options.configDir, this.now)
+    try {
+      this.evolveState = loadEvolveState(options.configDir)
+    } catch (error) {
+      this.log(`进化记录无法读取，从空记录开始：${(error as Error).message}`)
+      this.evolveState = { proposals: [], ledger: [], runs: [] }
+    }
+    this.orca = options.orca === undefined ? new OrcaCli() : options.orca
+  }
+
+  private log(message: string): void {
+    this.options.log?.(`[IntentRouter] ${message}`)
   }
 
   get hookPath(): string {
@@ -115,9 +205,19 @@ export class IntentRouterService {
     this.installHook()
     this.writeEndpoint()
     await this.applyServerState()
+    if (this.orca?.available()) {
+      this.firstSync = setTimeout(() => void this.syncOrca(), ORCA_FIRST_SYNC_MS)
+      this.syncTimer = setInterval(() => void this.syncOrca(), ORCA_SYNC_MS)
+      this.firstSync.unref?.()
+      this.syncTimer.unref?.()
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.firstSync) clearTimeout(this.firstSync)
+    if (this.syncTimer) clearInterval(this.syncTimer)
+    this.firstSync = null
+    this.syncTimer = null
     await this.closeServer()
   }
 
@@ -132,11 +232,21 @@ export class IntentRouterService {
         hookInstalled: existsSync(this.hookPath),
         homeDir: this.options.homeDir
       },
-      recent: [...this.recent]
+      recent: this.events
+        .latest(INTENT_ROUTER_RECENT_LIMIT)
+        .map((event) => toRecentItem(event, this.events.feedbackOf(event.id)))
     }
   }
 
   async save(input: IntentRouterConfigInput): Promise<IntentRouterSnapshot> {
+    this.commit(input)
+    this.writeEndpoint()
+    await this.applyServerState()
+    return this.snapshot()
+  }
+
+  /** 校验并落盘一次配置改动 */
+  private commit(input: IntentRouterConfigInput): void {
     let next: IntentRouterConfig
     try {
       next = mergeIntentConfig(this.config, input)
@@ -147,9 +257,6 @@ export class IntentRouterService {
     saveIntentConfig(this.options.configDir, next)
     this.config = next
     this.loadError = null
-    this.writeEndpoint()
-    await this.applyServerState()
-    return this.snapshot()
   }
 
   private endpointById(modelId: string): IntentModelEndpoint {
@@ -162,62 +269,479 @@ export class IntentRouterService {
     return endpoint.label || endpoint.model
   }
 
-  private async classify(endpoint: IntentModelEndpoint, prompt: string): Promise<ClassifyOutcome> {
+  private async classify(
+    endpoint: IntentModelEndpoint,
+    prompt: string,
+    useExamples = true
+  ): Promise<ClassifyOutcome> {
+    const known = new Set([...this.config.intents.map((item) => item.id), INTENT_OTHER])
     return classifyIntent({
       endpoint,
       apiKey: resolveApiKey(endpoint, this.options.kiroConfigPath()),
       intents: this.config.intents,
       prompt,
       timeoutMs: this.config.timeoutMs,
-      maxTokens: this.config.maxTokens
+      maxTokens: this.config.maxTokens,
+      examples: useExamples ? pickExamples(this.config.examples, prompt, known) : []
     })
   }
 
+  private history(): IntentRouteEvent[] {
+    return this.events.routesSince(this.now() - INTENT_EVENT_RETENTION_DAYS * DAY_MS)
+  }
+
   async route(request: IntentRouteRequest): Promise<IntentRouteResponse> {
+    const id = newId()
+    const at = this.now()
+    const session = (request.session || `${request.host}:${request.cwd ?? ''}`).slice(
+      0,
+      SESSION_CHARS
+    )
     const record = (response: IntentRouteResponse): IntentRouteResponse => {
-      this.remember(request, response)
+      this.remember({ id, at, session, request, response })
       return response
     }
     if (!this.config.enabled) return record({ skip: 'disabled', advice: null })
     const skip = skipReason(request.prompt, this.config.minPromptChars)
     if (skip) return record({ skip, advice: null })
-    const context = {
+    const explicit = explicitChoice(request.prompt)
+    this.collectFollowUp(session, at, request.prompt, explicit)
+    const context: DecideContext = {
       host: request.host,
       inOrca: request.inOrca,
       latencyMs: null,
-      modelLabel: null
+      modelLabel: null,
+      id,
+      hookPath: this.hookPath
     }
-    const explicit = explicitChoice(request.prompt)
     if (explicit)
       return record({ skip: null, advice: decideFromExplicit(this.config, explicit, context) })
     const endpoint = this.config.models.find((item) => item.id === this.config.activeModelId)
     if (!endpoint) return record({ skip: 'noModel', advice: null })
     try {
       const outcome = await this.classify(endpoint, request.prompt)
-      const advice = decideFromClassification(this.config, outcome.classification, {
-        ...context,
-        latencyMs: outcome.latencyMs,
-        modelLabel: this.label(endpoint)
-      })
+      const learned = learnedChoice(
+        this.history(),
+        (eventId) => this.events.feedbackOf(eventId),
+        outcome.classification.intent,
+        request.prompt
+      )
+      const advice = decideFromClassification(
+        this.config,
+        outcome.classification,
+        { ...context, latencyMs: outcome.latencyMs, modelLabel: this.label(endpoint) },
+        learned
+      )
       return record({ skip: null, advice })
     } catch (error) {
       return record({ skip: 'classifyFailed', advice: null, error: (error as Error).message })
     }
   }
 
-  private remember(request: IntentRouteRequest, response: IntentRouteResponse): void {
+  /** 新消息对同一会话上一条建议的反馈：点名纠正、要求重来、重发相似消息 */
+  private collectFollowUp(
+    session: string,
+    at: number,
+    prompt: string,
+    explicit: ReturnType<typeof explicitChoice>
+  ): void {
+    const previous = this.events.previousInSession(session, at, INTENT_FOLLOWUP_WINDOW_MS)
+    if (!previous) return
+    const signal = followUpSignal(previous, prompt, explicit)
+    if (!signal) return
+    this.events.addFeedback({
+      type: 'feedback',
+      id: previous.id,
+      at,
+      kind: signal.kind,
+      source: 'message',
+      note: signal.note,
+      ...(signal.choice ? { choice: signal.choice } : {})
+    })
+  }
+
+  private remember(entry: {
+    id: string
+    at: number
+    session: string
+    request: IntentRouteRequest
+    response: IntentRouteResponse
+  }): void {
+    const { id, at, session, request, response } = entry
     const advice: IntentAdvice | null = response.advice
-    this.recent.unshift({
-      at: Date.now(),
+    this.events.addRoute({
+      type: 'route',
+      id,
+      at,
       host: request.host,
-      preview: preview(request.prompt),
+      session,
+      inOrca: request.inOrca,
+      prompt: request.prompt.slice(0, INTENT_EVENT_PROMPT_CHARS),
       skip: response.skip,
+      ...(response.error ? { error: response.error.slice(0, 300) } : {}),
       decision: advice?.decision ?? null,
       intent: advice?.intent ?? null,
+      confidence: advice?.confidence ?? null,
+      scale: advice?.scale ?? null,
+      agent: advice?.agent ?? null,
+      model: advice?.model ?? '',
+      effort: advice?.effort ?? '',
+      downgrade: advice?.downgrade ?? null,
+      explicit: advice?.explicit ?? false,
+      learned: advice?.learned ?? false,
       latencyMs: advice?.latencyMs ?? null,
-      ...(response.error ? { error: response.error } : {})
+      modelLabel: advice?.modelLabel ?? null
     })
-    this.recent.length = Math.min(this.recent.length, INTENT_ROUTER_RECENT_LIMIT)
+  }
+
+  /** hook / 主 agent 的回报；识别事件不存在时报错 */
+  recordFeedback(request: IntentFeedbackRequest): void {
+    const event: IntentFeedbackEvent = {
+      type: 'feedback',
+      id: request.id,
+      at: this.now(),
+      kind: request.kind,
+      source: request.source,
+      ...(request.choice ? { choice: request.choice } : {}),
+      ...(request.model ? { model: request.model } : {}),
+      ...(request.dispatchId ? { dispatchId: request.dispatchId } : {}),
+      ...(request.taskId ? { taskId: request.taskId } : {})
+    }
+    if (!this.events.addFeedback(event)) throw new IntentRouterError('建议编号不存在')
+  }
+
+  /** 进化 worker 提交的意图表：校验通过后挂起，等用户在页面上采纳 */
+  submitProposal(request: IntentProposalRequest): IntentProposal {
+    let intents: IntentPolicy[]
+    try {
+      intents = validatePolicies(request.intents)
+    } catch (error) {
+      if (error instanceof IntentConfigError) throw new IntentRouterError(error.message)
+      throw error
+    }
+    const run = request.tag
+      ? this.evolveState.runs.find((item) => item.id === request.tag)
+      : undefined
+    const proposal: IntentProposal = {
+      id: newId(),
+      at: this.now(),
+      runId: run?.id ?? null,
+      summary: request.summary.slice(0, PROPOSAL_SUMMARY_CHARS),
+      intents,
+      status: 'pending'
+    }
+    this.evolveState.proposals.push(proposal)
+    this.saveEvolve()
+    return proposal
+  }
+
+  stats(days: number): IntentStats {
+    if (!Number.isInteger(days) || days < 1 || days > INTENT_EVENT_RETENTION_DAYS)
+      throw new IntentRouterError(`统计天数必须是 1 到 ${INTENT_EVENT_RETENTION_DAYS}`)
+    const now = this.now()
+    // 窗口从 days 天前的零点算起，和按日趋势的天数对齐
+    const start = new Date(now - (days - 1) * DAY_MS)
+    start.setHours(0, 0, 0, 0)
+    return computeStats(
+      this.events.routesSince(start.getTime()),
+      (id) => this.events.feedbackOf(id),
+      this.config.intents,
+      days,
+      now
+    )
+  }
+
+  /** 标注真实意图：写进示例记忆，可选加进测试集 */
+  labelEvent(eventId: string, intent: string, addToTests: boolean): IntentRouterSnapshot {
+    const event = this.events.route(eventId)
+    if (!event) throw new IntentRouterError('识别记录不存在')
+    const known = new Set([...this.config.intents.map((item) => item.id), INTENT_OTHER])
+    if (!known.has(intent)) throw new IntentRouterError('意图不存在')
+    const prompt = event.prompt.trim()
+    if (!prompt) throw new IntentRouterError('这条记录没有可用的提示词')
+    const example: IntentExample = { prompt, intent, at: this.now() }
+    const examples = [...this.config.examples.filter((item) => item.prompt !== prompt), example]
+    const testCases =
+      addToTests && !this.config.testCases.some((item) => item.prompt === prompt)
+        ? [...this.config.testCases, { expected: intent, prompt }]
+        : this.config.testCases
+    this.commit({ examples, testCases })
+    this.events.addFeedback({
+      type: 'feedback',
+      id: eventId,
+      at: example.at,
+      kind: 'label',
+      source: 'ui',
+      intent
+    })
+    return this.snapshot()
+  }
+
+  removeExample(at: number): IntentEvolveSnapshot {
+    this.commit({ examples: this.config.examples.filter((item) => item.at !== at) })
+    return this.evolve()
+  }
+
+  evolve(): IntentEvolveSnapshot {
+    const routes = this.history()
+    const feedbackOf = (id: string): IntentFeedbackEvent[] => this.events.feedbackOf(id)
+    return {
+      suggestions: computeSuggestions(routes, feedbackOf, this.config.intents),
+      proposals: [...this.evolveState.proposals].reverse(),
+      ledger: [...this.evolveState.ledger].reverse(),
+      effects: computeEffects(this.evolveState.ledger, routes, feedbackOf, this.now()),
+      runs: [...this.evolveState.runs].reverse(),
+      examples: [...this.config.examples].reverse(),
+      orcaAvailable: Boolean(this.orca?.available())
+    }
+  }
+
+  private changeIntents(
+    kind: IntentLedgerEntry['kind'],
+    summary: string,
+    next: IntentPolicy[]
+  ): IntentLedgerEntry {
+    const before = this.config.intents
+    this.commit({ intents: next })
+    const beforeById = new Map(before.map((item) => [item.id, item]))
+    const afterById = new Map(this.config.intents.map((item) => [item.id, item]))
+    const ids = [...new Set([...beforeById.keys(), ...afterById.keys()])].filter(
+      (id) => JSON.stringify(beforeById.get(id)) !== JSON.stringify(afterById.get(id))
+    )
+    const entry: IntentLedgerEntry = {
+      id: newId(),
+      at: this.now(),
+      kind,
+      summary,
+      intentIds: ids,
+      before: before.filter((item) => ids.includes(item.id)),
+      after: this.config.intents.filter((item) => ids.includes(item.id)),
+      rolledBack: false
+    }
+    this.evolveState.ledger.push(entry)
+    this.saveEvolve()
+    return entry
+  }
+
+  applySuggestion(suggestionId: string, target: IntentTarget): IntentEvolveSnapshot {
+    const suggestion = this.evolve().suggestions.find((item) => item.id === suggestionId)
+    if (!suggestion) throw new IntentRouterError('建议已失效，请刷新')
+    const checked = parseTarget(target)
+    let next: IntentPolicy[]
+    try {
+      next = applyTarget(this.config.intents, suggestion.intent, checked)
+    } catch (error) {
+      throw new IntentRouterError((error as Error).message)
+    }
+    const where =
+      checked.executor === 'dispatch'
+        ? `派给 ${checked.agent}${checked.model ? `（${[checked.model, checked.effort].filter(Boolean).join(' ')}）` : ''}`
+        : checked.executor === 'self'
+          ? '自己做'
+          : '先问'
+    this.changeIntents(
+      'executor',
+      `「${suggestion.intentLabel}」改为${where}：${suggestion.detail}`,
+      next
+    )
+    return this.evolve()
+  }
+
+  async startEvolveWorker(input: IntentEvolveWorkerInput): Promise<IntentEvolveSnapshot> {
+    if (!this.orca?.available()) throw new IntentRouterError('没有找到 Orca CLI')
+    if (!(INTENT_AGENTS as readonly string[]).includes(input.agent))
+      throw new IntentRouterError('执行者无效')
+    if (!(INTENT_EFFORTS as readonly string[]).includes(input.effort))
+      throw new IntentRouterError('强度无效')
+    if (input.effort && !input.model) throw new IntentRouterError('指定强度时必须指定模型')
+    const model = typeof input.model === 'string' ? input.model.trim().slice(0, 200) : ''
+    const worktree = typeof input.worktree === 'string' ? input.worktree.trim() : ''
+    if (!worktree || !isAbsolute(worktree)) throw new IntentRouterError('请选择 Orca 工作区')
+    const suggestion = input.suggestionId
+      ? this.evolve().suggestions.find((item) => item.id === input.suggestionId)
+      : null
+    if (input.suggestionId && !suggestion) throw new IntentRouterError('建议已失效，请刷新')
+    const evolveId = newId()
+    const evidence = this.evidence(suggestion?.intent ?? null)
+    const specDir = join(this.options.configDir, 'intent-router-evolve')
+    mkdirSync(specDir, { recursive: true, mode: 0o700 })
+    const specFile = join(specDir, `${evolveId}.md`)
+    writePrivate(
+      specFile,
+      buildEvolveSpec({
+        evolveId,
+        suggestion: suggestion ?? null,
+        intents: this.config.intents,
+        evidence,
+        hookPath: this.hookPath
+      })
+    )
+    const title = `意图路由进化：${suggestion?.title ?? '全面复盘意图表'} [ir-evolve:${evolveId}]`
+    let started: { taskId: string | null; dispatchId: string | null }
+    try {
+      started = await this.orca.startWorker({
+        worktree,
+        agent: input.agent,
+        model,
+        effort: input.effort,
+        title,
+        specFile
+      })
+    } catch (error) {
+      throw new IntentRouterError((error as Error).message)
+    }
+    const run: IntentEvolveRun = {
+      id: evolveId,
+      at: this.now(),
+      agent: input.agent as IntentAgent,
+      model,
+      effort: input.effort,
+      worktree,
+      suggestionId: suggestion?.id ?? null,
+      taskId: started.taskId,
+      dispatchId: started.dispatchId,
+      status: 'started'
+    }
+    this.evolveState.runs.push(run)
+    this.saveEvolve()
+    if (this.config.evolveWorktree !== worktree) this.commit({ evolveWorktree: worktree })
+    return this.evolve()
+  }
+
+  /** 给进化 worker 的证据：指定意图时取它和标注成它的记录，否则取最近的 */
+  private evidence(intent: string | null): Array<{
+    prompt: string
+    intent: string | null
+    decision: string | null
+    feedback: string[]
+    label: string | null
+  }> {
+    const routes = this.history().filter((event) => !event.skip && !event.explicit)
+    const picked = routes.filter((event) => {
+      if (!intent) return true
+      if (event.intent === intent) return true
+      return this.events
+        .feedbackOf(event.id)
+        .some((item) => item.kind === 'label' && item.intent === intent)
+    })
+    return picked.slice(-EVOLVE_EVIDENCE_LIMIT).map((event) => {
+      const feedback = this.events.feedbackOf(event.id)
+      const label = [...feedback].reverse().find((item) => item.kind === 'label')
+      return {
+        prompt: event.prompt.slice(0, 200),
+        intent: event.intent,
+        decision: event.decision === 'dispatch' ? `dispatch:${event.agent}` : event.decision,
+        feedback: feedback
+          .filter((item) => item.kind !== 'label')
+          .map((item) => [item.kind, item.choice, item.status].filter(Boolean).join(':')),
+        label: label?.intent ?? null
+      }
+    })
+  }
+
+  decideProposal(proposalId: string, accept: boolean): IntentEvolveSnapshot {
+    const proposal = this.evolveState.proposals.find((item) => item.id === proposalId)
+    if (!proposal) throw new IntentRouterError('提案不存在')
+    if (proposal.status !== 'pending') throw new IntentRouterError('提案已处理')
+    if (accept) this.changeIntents('rewrite', proposal.summary || '采纳进化提案', proposal.intents)
+    proposal.status = accept ? 'applied' : 'rejected'
+    this.saveEvolve()
+    return this.evolve()
+  }
+
+  rollback(entryId: string): IntentEvolveSnapshot {
+    const entry = this.evolveState.ledger.find((item) => item.id === entryId)
+    if (!entry || entry.kind === 'rollback') throw new IntentRouterError('台账记录不存在')
+    if (entry.rolledBack) throw new IntentRouterError('已经回滚过')
+    this.changeIntents(
+      'rollback',
+      `回滚：${entry.summary}`,
+      rollbackIntents(this.config.intents, entry)
+    )
+    entry.rolledBack = true
+    this.saveEvolve()
+    return this.evolve()
+  }
+
+  async listWorktrees(): Promise<string[]> {
+    if (!this.orca?.available()) throw new IntentRouterError('没有找到 Orca CLI')
+    try {
+      return await this.orca.listWorktrees()
+    } catch (error) {
+      throw new IntentRouterError((error as Error).message)
+    }
+  }
+
+  private saveEvolve(): void {
+    saveEvolveState(this.options.configDir, this.evolveState)
+  }
+
+  /** 拉 Orca 上带标记的任务：派发结果写成反馈，进化 worker 更新状态 */
+  async syncOrca(): Promise<void> {
+    if (this.syncing || !this.orca?.available()) return
+    const since = this.now() - ORCA_TRACK_DAYS * DAY_MS
+    const tracking =
+      this.events
+        .routesSince(since)
+        .some((event) => event.decision === 'dispatch' || event.decision === 'ask') ||
+      this.evolveState.runs.some((run) => run.status === 'started' || run.status === 'running')
+    if (!tracking) return
+    this.syncing = true
+    try {
+      const tasks = await this.orca.listTaggedTasks()
+      const byTag = new Map<string, typeof tasks>()
+      for (const task of tasks) {
+        const key = `${task.evolve ? 'e' : 'r'}:${task.tag}`
+        byTag.set(key, [...(byTag.get(key) ?? []), task])
+      }
+      let evolveChanged = false
+      for (const [key, list] of byTag) {
+        const [kind, tag] = [key[0], key.slice(2)]
+        const last = list[list.length - 1]
+        const status = dispatchStatusFromTask(last.status)
+        if (kind === 'e') {
+          const run = this.evolveState.runs.find((item) => item.id === tag)
+          if (!run) continue
+          const next = status ?? 'running'
+          if (run.status !== next || run.taskId !== last.taskId) {
+            run.status = next
+            run.taskId = last.taskId
+            evolveChanged = true
+          }
+          continue
+        }
+        const event = this.events.route(tag)
+        if (!event || event.at < since) continue
+        const feedback = this.events.feedbackOf(tag)
+        if (!feedback.some((item) => item.kind === 'dispatched'))
+          this.events.addFeedback({
+            type: 'feedback',
+            id: tag,
+            at: this.now(),
+            kind: 'dispatched',
+            source: 'orca',
+            taskId: last.taskId
+          })
+        if (!status) continue
+        const previous = [...feedback].reverse().find((item) => item.kind === 'dispatchResult')
+        if (previous?.status === status && previous.attempts === list.length) continue
+        this.events.addFeedback({
+          type: 'feedback',
+          id: tag,
+          at: this.now(),
+          kind: 'dispatchResult',
+          source: 'orca',
+          taskId: last.taskId,
+          status,
+          attempts: list.length
+        })
+      }
+      if (evolveChanged) this.saveEvolve()
+    } catch (error) {
+      this.log(`同步 Orca 派发结果失败：${(error as Error).message}`)
+    } finally {
+      this.syncing = false
+    }
   }
 
   async testOnce(modelId: string, prompt: string): Promise<IntentTestResult> {
@@ -265,8 +789,9 @@ export class IntentRouterService {
         testCases: this.config.testCases,
         repeat,
         onProgress,
+        // 批量对比只比模型本身：不带示例记忆，避免测试集里标注过的样本直接给出答案
         classify: async (endpoint, prompt) => {
-          const outcome = await this.classify(endpoint, prompt)
+          const outcome = await this.classify(endpoint, prompt, false)
           return { intent: outcome.classification.intent, latencyMs: outcome.latencyMs }
         }
       })
@@ -349,7 +874,7 @@ export class IntentRouterService {
       server.once('error', (error: NodeJS.ErrnoException) => {
         this.serverError =
           error.code === 'EADDRINUSE' ? `端口 ${port} 已被占用` : `监听失败：${error.message}`
-        this.options.log?.(`[IntentRouter] ${this.serverError}`)
+        this.log(this.serverError)
         this.server = null
         this.listeningPort = null
         resolve()
@@ -392,22 +917,35 @@ export class IntentRouterService {
     const path = (req.url ?? '').split('?')[0]
     if (req.method === 'GET' && path === INTENT_ROUTER_HEALTH_PATH)
       return send(200, { ok: true, enabled: this.config.enabled })
-    if (path !== INTENT_ROUTER_ROUTE_PATH) return send(404, { error: 'notFound' })
+    const known = [
+      INTENT_ROUTER_ROUTE_PATH,
+      INTENT_ROUTER_FEEDBACK_PATH,
+      INTENT_ROUTER_PROPOSAL_PATH
+    ]
+    if (!known.includes(path)) return send(404, { error: 'notFound' })
     if (req.method !== 'POST') return send(405, { error: 'methodNotAllowed' })
     if (!this.authorized(req)) return send(401, { error: 'unauthorized' })
-    let body: string
+    let body: unknown
     try {
-      body = await readBody(req)
-    } catch {
-      return send(413, { error: 'tooLarge' })
+      body = JSON.parse(await readBody(req))
+    } catch (error) {
+      return send((error as Error).message === 'tooLarge' ? 413 : 400, { error: 'invalidRequest' })
     }
-    let request: IntentRouteRequest
     try {
-      request = parseRouteRequest(JSON.parse(body))
-    } catch {
-      return send(400, { error: 'invalidRequest' })
+      if (path === INTENT_ROUTER_FEEDBACK_PATH) {
+        this.recordFeedback(parseFeedbackRequest(body))
+        return send(200, { ok: true })
+      }
+      if (path === INTENT_ROUTER_PROPOSAL_PATH) {
+        const proposal = this.submitProposal(parseProposalRequest(body))
+        return send(200, { ok: true, proposalId: proposal.id, intents: proposal.intents.length })
+      }
+      return send(200, await this.route(parseRouteRequest(body)))
+    } catch (error) {
+      if (error instanceof IntentRouterError) return send(400, { error: error.message })
+      this.log(`请求处理失败：${(error as Error).message}`)
+      return send(500, { error: 'internal' })
     }
-    send(200, await this.route(request))
   }
 }
 
@@ -431,7 +969,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 export function parseRouteRequest(value: unknown): IntentRouteRequest {
   const raw = value as Partial<IntentRouteRequest> | null
-  if (!raw || typeof raw.prompt !== 'string') throw new Error('invalidRequest')
+  if (!raw || typeof raw.prompt !== 'string') throw new IntentRouterError('invalidRequest')
   const host: IntentHost = (INTENT_HOSTS as readonly string[]).includes(raw.host as string)
     ? (raw.host as IntentHost)
     : 'unknown'
@@ -439,6 +977,63 @@ export function parseRouteRequest(value: unknown): IntentRouteRequest {
     prompt: raw.prompt,
     host,
     inOrca: raw.inOrca === true,
-    ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : {})
+    ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : {}),
+    ...(typeof raw.session === 'string' && raw.session ? { session: raw.session } : {})
+  }
+}
+
+const SHORT_ID = /^[a-z0-9]{6,16}$/
+const ORCA_ID = /^[A-Za-z0-9_-]{1,64}$/
+
+export function parseFeedbackRequest(value: unknown): IntentFeedbackRequest {
+  const raw = value as Record<string, unknown> | null
+  if (!raw || typeof raw.id !== 'string' || !SHORT_ID.test(raw.id))
+    throw new IntentRouterError('建议编号无效')
+  if (raw.kind !== 'answer' && raw.kind !== 'dispatched')
+    throw new IntentRouterError('反馈类型无效')
+  const source = raw.source === 'hook' ? 'hook' : 'command'
+  const result: IntentFeedbackRequest = { id: raw.id, kind: raw.kind, source }
+  if (raw.kind === 'answer') {
+    const choice = typeof raw.choice === 'string' ? parseChoice(raw.choice) : null
+    if (!choice || !(INTENT_CHOICES as readonly string[]).includes(choice))
+      throw new IntentRouterError('选择无效，应为 self 或 agent id')
+    result.choice = choice
+    if (typeof raw.model === 'string' && raw.model.trim())
+      result.model = raw.model.trim().slice(0, 200)
+  }
+  if (typeof raw.dispatchId === 'string' && ORCA_ID.test(raw.dispatchId))
+    result.dispatchId = raw.dispatchId
+  if (typeof raw.taskId === 'string' && ORCA_ID.test(raw.taskId)) result.taskId = raw.taskId
+  if (raw.kind === 'dispatched' && !result.dispatchId && !result.taskId)
+    throw new IntentRouterError('派发回报缺少 dispatchId 或 taskId')
+  return result
+}
+
+export function parseProposalRequest(value: unknown): IntentProposalRequest {
+  const raw = value as Record<string, unknown> | null
+  if (!raw || !Array.isArray(raw.intents)) throw new IntentRouterError('提案缺少 intents')
+  return {
+    tag: typeof raw.tag === 'string' && SHORT_ID.test(raw.tag) ? raw.tag : null,
+    summary: typeof raw.summary === 'string' ? raw.summary.trim() : '',
+    intents: raw.intents
+  }
+}
+
+export function parseTarget(value: IntentTarget): IntentTarget {
+  const raw = value as Partial<IntentTarget> | null
+  if (!raw) throw new IntentRouterError('目标无效')
+  if (!(INTENT_EXECUTORS as readonly string[]).includes(raw.executor as string))
+    throw new IntentRouterError('执行方式无效')
+  if (!(INTENT_AGENTS as readonly string[]).includes(raw.agent as string))
+    throw new IntentRouterError('执行者无效')
+  if (!(INTENT_EFFORTS as readonly string[]).includes(raw.effort as string))
+    throw new IntentRouterError('强度无效')
+  const model = typeof raw.model === 'string' ? raw.model.trim().slice(0, 200) : ''
+  if (raw.effort && !model) throw new IntentRouterError('指定强度时必须指定模型')
+  return {
+    executor: raw.executor as IntentTarget['executor'],
+    agent: raw.agent as IntentAgent,
+    model,
+    effort: raw.effort as string
   }
 }

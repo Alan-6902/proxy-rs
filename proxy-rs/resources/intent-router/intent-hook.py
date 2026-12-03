@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Proxy RS 意图路由 hook：用户提交消息时向本机服务要一条执行建议，注入给主 agent。
 
-用法：intent-hook.py <claude|codex|cursor|kiro>
-- claude / codex：UserPromptSubmit，输出 hookSpecificOutput.additionalContext
-- cursor：beforeSubmitPrompt，输出 {"continue": true, "additional_context": ...}
-- kiro：userPromptSubmit，stdout 纯文本即追加的上下文
+用法：
+  intent-hook.py <claude|codex|cursor|kiro>     提交消息前要建议（各宿主的提交前 hook）
+    - claude / codex：UserPromptSubmit，输出 hookSpecificOutput.additionalContext
+    - cursor：beforeSubmitPrompt，输出 {"continue": true, "additional_context": ...}
+    - kiro：userPromptSubmit，stdout 纯文本即追加的上下文
+  intent-hook.py post claude                   Claude Code PostToolUse：自动记下先问的选择和派发的 dispatch
+  intent-hook.py feedback <建议编号> <self|agent> [--model <模型>]   主 agent 回报用户的选择
+  intent-hook.py propose <提案文件> [--tag <进化编号>]               进化 worker 提交改写后的意图表
 
-任何故障（服务没开、超时、令牌缺失、输入异常）都静默放行，绝不挡住用户的消息。
+提交前与 PostToolUse 两种 hook 的任何故障都静默放行，绝不挡住会话。
 设置环境变量 PROXY_RS_INTENT_ROUTER=0 可临时关闭；PROXY_RS_INTENT_DEBUG=1 把故障写到 stderr。
 """
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -21,6 +26,9 @@ TOKEN_FILE = os.path.join(HOME_DIR, "token")
 ENDPOINT_FILE = os.path.join(HOME_DIR, "endpoint.json")
 TOKEN_HEADER = "x-intent-token"
 ROUTE_PATH = "/v1/route"
+FEEDBACK_PATH = "/v1/feedback"
+PROPOSAL_PATH = "/v1/proposal"
+COMMAND_TIMEOUT_MS = 5000
 DEFAULT_PORT = 12895
 DEFAULT_TIMEOUT_MS = 7500
 # 服务端请求体上限是 64 KiB；中文按 3 字节算，留足余量
@@ -28,6 +36,10 @@ PROMPT_CHARS = 16000
 HOSTS = ("claude", "codex", "cursor", "kiro")
 PROMPT_KEYS = ("prompt", "user_prompt", "userPrompt", "message")
 ORCA_ENV_KEYS = ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_AGENT_PANE")
+SESSION_KEYS = ("session_id", "sessionId", "conversation_id", "conversationId")
+TAG_PATTERN = re.compile(r"\[ir:([a-z0-9]{6,16})\]")
+DISPATCH_PATTERN = re.compile(r"\bctx_[A-Za-z0-9]+\b")
+TASK_PATTERN = re.compile(r"\btask_[A-Za-z0-9]+\b")
 
 
 def debug(message):
@@ -88,34 +100,56 @@ def read_token():
         return ""
 
 
-def request_advice(host, event):
-    prompt = extract_prompt(event)
-    if not prompt.strip():
-        return ""
+def post_json(path, payload, timeout_ms):
     token = read_token()
     if not token:
-        debug("令牌不存在，Proxy RS 可能没启动过")
-        return ""
-    port, timeout_ms = read_endpoint()
-    body = json.dumps(
-        {
-            "prompt": prompt[:PROMPT_CHARS],
-            "host": host,
-            "inOrca": any(os.environ.get(key) for key in ORCA_ENV_KEYS),
-            "cwd": event.get("cwd") if isinstance(event.get("cwd"), str) else os.getcwd(),
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
+        raise OSError("令牌不存在，Proxy RS 可能没启动过")
+    port, _ = read_endpoint()
     req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{ROUTE_PATH}",
-        data=body,
+        f"http://127.0.0.1:{port}{path}",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         method="POST",
         headers={"content-type": "application/json", TOKEN_HEADER: token},
     )
     # 本机地址不走任何代理（宿主可能带着 HTTP(S)_PROXY）
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=max(timeout_ms, 500) / 1000) as response:
-        data = json.loads(response.read().decode("utf-8"))
+    try:
+        with opener.open(req, timeout=max(timeout_ms, 500) / 1000) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        try:
+            detail = json.loads(error.read().decode("utf-8")).get("error")
+        except (ValueError, OSError, AttributeError):
+            detail = None
+        raise OSError(f"HTTP {error.code}：{detail or error.reason}") from error
+
+
+def session_of(event):
+    for key in SESSION_KEYS:
+        value = event.get(key) if isinstance(event, dict) else None
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def request_advice(host, event):
+    prompt = extract_prompt(event)
+    if not prompt.strip():
+        return ""
+    if not read_token():
+        debug("令牌不存在，Proxy RS 可能没启动过")
+        return ""
+    _, timeout_ms = read_endpoint()
+    payload = {
+        "prompt": prompt[:PROMPT_CHARS],
+        "host": host,
+        "inOrca": any(os.environ.get(key) for key in ORCA_ENV_KEYS),
+        "cwd": event.get("cwd") if isinstance(event.get("cwd"), str) else os.getcwd(),
+    }
+    session = session_of(event)
+    if session:
+        payload["session"] = session
+    data = post_json(ROUTE_PATH, payload, timeout_ms)
     advice = data.get("advice") if isinstance(data, dict) else None
     if not advice:
         debug(f"未注入：skip={data.get('skip')} error={data.get('error')}")
@@ -124,8 +158,138 @@ def request_advice(host, event):
     return text if isinstance(text, str) else ""
 
 
+CHOICE_ALIASES = (
+    (re.compile(r"自己|self", re.I), "self"),
+    (re.compile(r"agy|antigravity|gemini", re.I), "antigravity"),
+    (re.compile(r"codex|gpt", re.I), "codex"),
+    (re.compile(r"claude", re.I), "claude"),
+    (re.compile(r"cursor", re.I), "cursor"),
+)
+
+
+def choice_of(label):
+    for pattern, choice in CHOICE_ALIASES:
+        if pattern.search(label or ""):
+            return choice
+    return ""
+
+
+def find_answers(value):
+    """在 AskUserQuestion 的返回里找 {问题: 选项} 映射，兼容对象和纯文本两种形态。"""
+    if isinstance(value, dict):
+        answers = value.get("answers")
+        if isinstance(answers, dict):
+            return {str(k): str(v) for k, v in answers.items()}
+        for item in value.values():
+            found = find_answers(item)
+            if found:
+                return found
+    if isinstance(value, list):
+        for item in value:
+            found = find_answers(item)
+            if found:
+                return found
+    if isinstance(value, str):
+        pairs = re.findall(r'"([^"]+)"="([^"]*)"', value)
+        if pairs:
+            return dict(pairs)
+    return {}
+
+
+def handle_post_tool(event):
+    """PostToolUse：只处理带 [ir:<编号>] 的询问和派发，其余工具调用原样放过。"""
+    tool = event.get("tool_name")
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    response = event.get("tool_response")
+    if tool == "AskUserQuestion":
+        answers = find_answers(response)
+        for question in tool_input.get("questions") or []:
+            text = question.get("question") if isinstance(question, dict) else ""
+            match = TAG_PATTERN.search(text or "")
+            if not match:
+                continue
+            choice = choice_of(answers.get(text, ""))
+            if choice:
+                post_json(FEEDBACK_PATH, {"id": match.group(1), "kind": "answer", "choice": choice, "source": "hook"}, COMMAND_TIMEOUT_MS)
+        return
+    if tool == "Bash":
+        command = tool_input.get("command") or ""
+        match = TAG_PATTERN.search(command)
+        if "worker-start" not in command or not match:
+            return
+        output = json.dumps(response, ensure_ascii=False) if not isinstance(response, str) else response
+        payload = {"id": match.group(1), "kind": "dispatched", "source": "hook"}
+        dispatch = DISPATCH_PATTERN.search(output)
+        task = TASK_PATTERN.search(output)
+        if dispatch:
+            payload["dispatchId"] = dispatch.group(0)
+        if task:
+            payload["taskId"] = task.group(0)
+        if dispatch or task:
+            post_json(FEEDBACK_PATH, payload, COMMAND_TIMEOUT_MS)
+
+
+def option(args, name):
+    if name in args:
+        index = args.index(name)
+        if index + 1 < len(args):
+            return args[index + 1]
+    return None
+
+
+def command_feedback(args):
+    if len(args) < 2:
+        print("用法：intent-hook.py feedback <建议编号> <self|antigravity|codex|claude|cursor> [--model <模型>]", file=sys.stderr)
+        return 2
+    payload = {"id": args[0], "kind": "answer", "choice": args[1], "source": "command"}
+    model = option(args, "--model")
+    if model:
+        payload["model"] = model
+    post_json(FEEDBACK_PATH, payload, COMMAND_TIMEOUT_MS)
+    print(f"已记录：建议 {args[0]} → {args[1]}")
+    return 0
+
+
+def command_propose(args):
+    if not args:
+        print("用法：intent-hook.py propose <提案文件> [--tag <进化编号>]", file=sys.stderr)
+        return 2
+    with open(args[0], encoding="utf-8") as handle:
+        proposal = json.load(handle)
+    if not isinstance(proposal, dict):
+        print("提案文件必须是 JSON 对象：{\"summary\": ..., \"intents\": [...]}", file=sys.stderr)
+        return 2
+    payload = {"summary": proposal.get("summary", ""), "intents": proposal.get("intents")}
+    tag = option(args, "--tag")
+    if tag:
+        payload["tag"] = tag
+    result = post_json(PROPOSAL_PATH, payload, COMMAND_TIMEOUT_MS)
+    print(f"已提交提案 {result.get('proposalId')}（{result.get('intents')} 类意图），等用户在 Proxy RS 页面上采纳")
+    return 0
+
+
+def run_command(name, args):
+    """主 agent / worker 主动调用的子命令：失败要明确报错，便于对方修正后重试。"""
+    try:
+        return command_feedback(args) if name == "feedback" else command_propose(args)
+    except (OSError, ValueError, urllib.error.URLError) as error:
+        print(f"失败：{error}", file=sys.stderr)
+        return 1
+
+
 def main():
-    host = sys.argv[1] if len(sys.argv) > 1 else ""
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode in ("feedback", "propose"):
+        sys.exit(run_command(mode, sys.argv[2:]))
+    if mode == "post":
+        event = read_event()
+        if os.environ.get("PROXY_RS_INTENT_ROUTER") != "0" and isinstance(event, dict):
+            try:
+                handle_post_tool(event)
+            except Exception as error:  # noqa: BLE001 — hook 自身故障永远不能挡住会话
+                debug(f"PostToolUse 处理失败：{error}")
+        return
+    host = mode
     if host not in HOSTS:
         debug(f"未知宿主参数：{host!r}")
         return

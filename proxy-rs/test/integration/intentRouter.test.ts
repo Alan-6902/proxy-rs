@@ -12,7 +12,8 @@ import {
   INTENT_ROUTER_TOKEN_HEADER,
   MAGPIE_DEFAULT_ADDR,
   defaultIntentRouterConfig,
-  type IntentClassification
+  type IntentClassification,
+  type IntentRouteEvent
 } from '../../src/shared/intentRouter'
 import {
   IntentConfigError,
@@ -27,6 +28,9 @@ import {
   buildSystemPrompt
 } from '../../src/main/intentRouter/classifier'
 import { readMagpieAddr } from '../../src/main/intentRouter/discovery'
+import { IntentEventStore, similarity } from '../../src/main/intentRouter/events'
+import { followUpSignal, parseChoice } from '../../src/main/intentRouter/feedback'
+import { categoryOf } from '../../src/main/intentRouter/stats'
 import {
   decideFromClassification,
   decideFromExplicit,
@@ -36,6 +40,7 @@ import {
 } from '../../src/main/intentRouter/advice'
 import { percentile, summarize } from '../../src/main/intentRouter/benchmark'
 import { IntentRouterService, parseRouteRequest } from '../../src/main/intentRouter/service'
+import type { OrcaClient, OrcaTaggedTask } from '../../src/main/intentRouter/orca'
 
 const run = promisify(execFile)
 const HOOK = resolve(import.meta.dirname, '../../resources/intent-router/intent-hook.py')
@@ -240,6 +245,107 @@ describe('决策与降级', () => {
   })
 })
 
+describe('先问、偏好与反馈信号', () => {
+  const config = { intents: DEFAULT_INTENTS, minConfidence: 0.6, askBelow: 0.85 }
+  const ctx = { ...inOrca, id: 'abc1234567', hookPath: '/x/intent-hook.py' }
+
+  it('置信度在中间档时先问，询问与派发都带建议编号', () => {
+    const ask = decideFromClassification(config, classified({ confidence: 0.7 }), ctx)
+    expect(ask).toMatchObject({ decision: 'ask', agent: 'antigravity', id: 'abc1234567' })
+    expect(ask.text).toContain('[ir:abc1234567]')
+    expect(ask.text).toContain('"/x/intent-hook.py" feedback abc1234567')
+    expect(ask.text).toContain('「自己做」「派 antigravity（gemini-4-hydrogen medium）」')
+    // 当前宿主 claude 不出现在候选里
+    expect(ask.text).not.toContain('派 claude')
+    const sure = decideFromClassification(config, classified({ confidence: 0.9 }), ctx)
+    expect(sure.decision).toBe('dispatch')
+    expect(sure.text).toContain('--task-title "<标题> [ir:abc1234567]"')
+    // askBelow 不大于下限即关闭先问
+    expect(
+      decideFromClassification({ ...config, askBelow: 0.5 }, classified({ confidence: 0.7 }), ctx)
+        .decision
+    ).toBe('dispatch')
+  })
+
+  it('学到的偏好优先于策略表，派给自己时仍降级', () => {
+    const learned = decideFromClassification(config, classified({ confidence: 0.7 }), ctx, {
+      choice: 'codex',
+      model: '',
+      votes: 3
+    })
+    expect(learned).toMatchObject({ decision: 'dispatch', agent: 'codex', learned: true })
+    expect(learned.text).toContain('依据：你过去 3 次在类似消息上选了 codex')
+    const toSelf = decideFromClassification(config, classified({}), ctx, {
+      choice: 'claude',
+      model: '',
+      votes: 2
+    })
+    expect(toSelf).toMatchObject({ decision: 'self', learned: true })
+  })
+
+  it('纠正与重来的识别', () => {
+    const previous = {
+      decision: 'dispatch',
+      agent: 'antigravity',
+      prompt: '解释一下号池调度的实现细节'
+    } as IntentRouteEvent
+    expect(followUpSignal(previous, '不要派，你自己做', { decision: 'self' })).toMatchObject({
+      kind: 'correction',
+      choice: 'self'
+    })
+    expect(
+      followUpSignal(previous, '交给 agy', { decision: 'dispatch', agent: 'antigravity' })
+    ).toBeNull()
+    expect(followUpSignal(previous, '还是不对，重来', null)).toMatchObject({ kind: 'retry' })
+    expect(followUpSignal(previous, '解释一下号池调度的实现细节吧', null)).toMatchObject({
+      kind: 'retry'
+    })
+    expect(followUpSignal(previous, '顺便看看日志轮转', null)).toBeNull()
+    expect(similarity('解释号池调度', '解释号池调度')).toBe(1)
+    expect(parseChoice('派 codex（gpt）')).toBe('codex')
+    expect(parseChoice('自己做')).toBe('self')
+  })
+
+  it('统计口径：派发按执行者分，降级和其他算兜底', () => {
+    const base = {
+      skip: null,
+      decision: 'dispatch',
+      agent: 'antigravity',
+      downgrade: null
+    } as const
+    expect(categoryOf(base)).toBe('dispatchAgy')
+    expect(categoryOf({ ...base, agent: 'codex' })).toBe('dispatchGpt')
+    expect(categoryOf({ ...base, decision: 'self', downgrade: '不在 Orca' })).toBe('fallback')
+    expect(categoryOf({ ...base, decision: 'none' })).toBe('fallback')
+    expect(categoryOf({ ...base, decision: 'self' })).toBe('self')
+    expect(categoryOf({ ...base, skip: 'classifyFailed' })).toBe('failed')
+    expect(categoryOf({ ...base, skip: 'tooShort' })).toBe('skipped')
+  })
+
+  it('事件超过保留期在启动时清掉', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'intent-events-'))
+    let now = Date.UTC(2026, 0, 1)
+    const store = new IntentEventStore(dir, () => now)
+    store.addRoute({ type: 'route', id: 'old0000001', at: now } as IntentRouteEvent)
+    store.addFeedback({
+      type: 'feedback',
+      id: 'old0000001',
+      at: now,
+      kind: 'retry',
+      source: 'message'
+    })
+    now += 91 * 86_400_000
+    store.addRoute({ type: 'route', id: 'new0000001', at: now } as IntentRouteEvent)
+    const reopened = new IntentEventStore(dir, () => now)
+    expect(reopened.route('old0000001')).toBeUndefined()
+    expect(reopened.route('new0000001')).toBeDefined()
+    expect(readFileSync(join(dir, 'intent-router-events.jsonl'), 'utf8')).not.toContain(
+      'old0000001'
+    )
+    expect(statSync(join(dir, 'intent-router-events.jsonl')).mode & 0o777).toBe(0o600)
+  })
+})
+
 describe('批量统计', () => {
   it('分位数取真实样本，失败不计入耗时', () => {
     expect(percentile([100, 200, 300, 400], 50)).toBe(200)
@@ -324,6 +430,27 @@ function fakeModel(): Promise<{
   )
 }
 
+/** 假的 Orca：任务列表和启动记录都在内存里 */
+class FakeOrca implements OrcaClient {
+  tasks: OrcaTaggedTask[] = []
+  started: Array<Parameters<OrcaClient['startWorker']>[0]> = []
+  available(): boolean {
+    return true
+  }
+  async listTaggedTasks(): Promise<OrcaTaggedTask[]> {
+    return this.tasks
+  }
+  async listWorktrees(): Promise<string[]> {
+    return ['/tmp/worktree-a']
+  }
+  async startWorker(
+    options: Parameters<OrcaClient['startWorker']>[0]
+  ): Promise<{ taskId: string | null; dispatchId: string | null }> {
+    this.started.push(options)
+    return { taskId: 'task_evolve1', dispatchId: 'ctx_evolve1' }
+  }
+}
+
 function freePort(): Promise<number> {
   return new Promise((done) => {
     const server = createServer()
@@ -341,9 +468,11 @@ describe('服务与 hook 端到端', () => {
   let port: number
 
   let offlinePort: number
+  let orca: FakeOrca
 
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), 'intent-home-'))
+    orca = new FakeOrca()
     model = await fakeModel()
     port = await freePort()
     offlinePort = await freePort()
@@ -367,7 +496,8 @@ describe('服务与 hook 端到端', () => {
       kiroConfigPath: () => kiroConfig,
       magpieGatewayPath: gateway,
       discoverTimeoutMs: 1_500,
-      hookSource: HOOK
+      hookSource: HOOK,
+      orca
     })
     await service.start()
     await service.save({
@@ -391,6 +521,8 @@ describe('服务与 hook 端到端', () => {
     await new Promise((done) => model.server.close(done))
   })
 
+  const run_ = (...args: string[]): Promise<{ stdout: string; stderr: string }> =>
+    run('python3', [HOOK, ...args], { env: { PATH: process.env.PATH ?? '', HOME: home } })
   const token = (): string =>
     readFileSync(join(home, ...INTENT_ROUTER_HOME_SEGMENTS, 'token'), 'utf8').trim()
   const post = (headers: Record<string, string>, body: unknown): Promise<Response> =>
@@ -546,6 +678,193 @@ describe('服务与 hook 端到端', () => {
         env: { PATH: process.env.PATH ?? '', HOME: home }
       })
       expect(stdout).toBe('')
+    })
+  })
+  describe('反馈、学习与进化', () => {
+    const route = async (
+      prompt: string,
+      session = 's1'
+    ): Promise<{ advice: { id: string; decision: string; learned?: boolean } | null }> =>
+      (await (
+        await post(
+          { [INTENT_ROUTER_TOKEN_HEADER]: token() },
+          { prompt, host: 'claude', inOrca: true, session }
+        )
+      ).json()) as { advice: { id: string; decision: string; learned?: boolean } | null }
+    const feedback = (body: unknown): Promise<Response> =>
+      fetch(`http://127.0.0.1:${port}/v1/feedback`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [INTENT_ROUTER_TOKEN_HEADER]: token() },
+        body: JSON.stringify(body)
+      })
+
+    it('识别落盘带编号，同会话点名改执行者记为纠正，并计入统计', async () => {
+      const first = await route('解释一下号池调度的实现')
+      expect(first.advice).toMatchObject({ decision: 'dispatch' })
+      const id = first.advice?.id ?? ''
+      expect(service.snapshot().recent[0]).toMatchObject({ id, category: 'dispatchAgy' })
+      await route('这次你自己做，不要派')
+      expect(service.snapshot().recent[1]).toMatchObject({ id, feedback: ['correction'] })
+      const stats = service.stats(7)
+      expect(stats.counts).toMatchObject({ dispatchAgy: 1, self: 1 })
+      expect(stats.feedback.corrections).toBe(1)
+      expect(stats.daily).toHaveLength(7)
+    })
+
+    it('回报接口校验编号与选择，三次一致的选择变成偏好并产生建议', async () => {
+      expect((await feedback({ id: 'zzzzzzzz', kind: 'answer', choice: 'codex' })).status).toBe(400)
+      for (const suffix of ['', '的细节', '的流程']) {
+        const result = await route(`解释一下号池调度的实现${suffix}`, `s-${suffix}`)
+        const response = await feedback({
+          id: result.advice?.id,
+          kind: 'answer',
+          choice: 'codex',
+          source: 'command'
+        })
+        expect(response.status).toBe(200)
+      }
+      expect(
+        (
+          await feedback({
+            id: (await route('解释号池', 'x')).advice?.id,
+            kind: 'answer',
+            choice: 'bogus'
+          })
+        ).status
+      ).toBe(400)
+      const learned = await route('解释一下号池调度的实现原理', 'fresh')
+      expect(learned.advice).toMatchObject({ decision: 'dispatch', learned: true })
+      const evolve = service.evolve()
+      const suggestion = evolve.suggestions.find((item) => item.id === 'executor:explain:codex')
+      expect(suggestion?.target).toMatchObject({ executor: 'dispatch', agent: 'codex' })
+      const applied = service.applySuggestion('executor:explain:codex', {
+        executor: 'dispatch',
+        agent: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'high'
+      })
+      expect(applied.ledger[0]).toMatchObject({ kind: 'executor', intentIds: ['explain'] })
+      expect(service.snapshot().config.intents.find((item) => item.id === 'explain')).toMatchObject(
+        {
+          agent: 'codex',
+          model: 'gpt-6.2-sol'
+        }
+      )
+      const rolled = service.rollback(applied.ledger[0].id)
+      expect(rolled.ledger[0].kind).toBe('rollback')
+      expect(service.snapshot().config.intents.find((item) => item.id === 'explain')).toMatchObject(
+        {
+          agent: 'antigravity',
+          model: 'gemini-4-hydrogen'
+        }
+      )
+    })
+
+    it('标注写进示例记忆，识别时带上相似示例；可选加进测试集', async () => {
+      const result = await route('把告警阈值的判断逻辑讲清楚')
+      const id = result.advice?.id ?? service.snapshot().recent[0].id
+      const before = service.snapshot().config.testCases.length
+      const snapshot = service.labelEvent(id, 'explain', true)
+      expect(snapshot.config.examples.at(-1)).toMatchObject({ intent: 'explain' })
+      expect(snapshot.config.testCases).toHaveLength(before + 1)
+      expect(snapshot.recent.find((item) => item.id === id)?.labeled).toBe('explain')
+      await route('把告警阈值的判断逻辑讲清楚一点', 'other-session')
+      const last = model.requests.at(-1) as { body: { system: string } }
+      expect(last.body.system).toContain('用户确认过的相似消息')
+      expect(last.body.system).toContain('把告警阈值的判断逻辑讲清楚」→ explain')
+    })
+
+    it('同步 Orca：按标题里的编号写派发结果，重试计次', async () => {
+      const result = await route('解释一下号池调度的实现')
+      const id = result.advice?.id ?? ''
+      orca.tasks = [
+        { taskId: 'task_a', title: `读码 [ir:${id}]`, status: 'blocked', tag: id, evolve: false },
+        { taskId: 'task_b', title: `读码 [ir:${id}]`, status: 'completed', tag: id, evolve: false }
+      ]
+      await service.syncOrca()
+      await service.syncOrca()
+      const item = service.snapshot().recent[0]
+      expect(item).toMatchObject({ id, dispatchStatus: 'succeeded' })
+      expect(item.feedback).toEqual(['dispatched', 'dispatchResult'])
+      expect(service.stats(7).feedback).toMatchObject({ dispatchOk: 1, repeated: 1 })
+    })
+
+    it('进化 worker：生成任务说明并启动；提案经接口提交、采纳后进台账', async () => {
+      const evolve = await service.startEvolveWorker({
+        suggestionId: null,
+        agent: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'high',
+        worktree: '/tmp/worktree-a'
+      })
+      const run = evolve.runs[0]
+      expect(run).toMatchObject({ agent: 'codex', taskId: 'task_evolve1', status: 'started' })
+      const started = orca.started[0]
+      expect(started.title).toContain(`[ir-evolve:${run.id}]`)
+      expect(readFileSync(started.specFile, 'utf8')).toContain(
+        `propose /tmp/intent-proposal-${run.id}.json --tag ${run.id}`
+      )
+      expect(service.snapshot().config.evolveWorktree).toBe('/tmp/worktree-a')
+      const intents = service
+        .snapshot()
+        .config.intents.map((item) =>
+          item.id === 'tidy' ? { ...item, description: '只写摘要' } : item
+        )
+      const proposalFile = join(home, 'proposal.json')
+      writeFileSync(proposalFile, JSON.stringify({ summary: '收窄轻量整理', intents }))
+      const { stdout } = await run_('propose', proposalFile, '--tag', run.id)
+      expect(stdout).toContain('已提交提案')
+      const bad = join(home, 'bad.json')
+      writeFileSync(bad, JSON.stringify({ intents: [{ id: 'other' }] }))
+      await expect(run_('propose', bad)).rejects.toThrow()
+      const pending = service.evolve().proposals[0]
+      expect(pending).toMatchObject({ status: 'pending', runId: run.id })
+      const accepted = service.decideProposal(pending.id, true)
+      expect(accepted.ledger[0]).toMatchObject({ kind: 'rewrite', intentIds: ['tidy'] })
+      expect(
+        service.snapshot().config.intents.find((item) => item.id === 'tidy')?.description
+      ).toBe('只写摘要')
+      orca.tasks = [
+        { taskId: 'task_evolve1', title: 'x', status: 'completed', tag: run.id, evolve: true }
+      ]
+      await service.syncOrca()
+      expect(service.evolve().runs[0].status).toBe('succeeded')
+    })
+
+    it('hook 子命令与 Claude PostToolUse 自动回报', async () => {
+      const result = await route('解释一下号池调度的实现')
+      const id = result.advice?.id ?? ''
+      const { stdout } = await run_('feedback', id, 'codex')
+      expect(stdout).toContain(`已记录：建议 ${id} → codex`)
+      await expect(run_('feedback', 'zzzzzzzz', 'codex')).rejects.toThrow()
+      const second = (await route('解释一下告警阈值的实现', 's9')).advice?.id ?? ''
+      const question = `用哪个执行者？[ir:${second}]`
+      const env = { PATH: process.env.PATH ?? '', HOME: home }
+      const posted = execFile('python3', [HOOK, 'post', 'claude'], { env })
+      posted.stdin?.end(
+        JSON.stringify({
+          tool_name: 'AskUserQuestion',
+          tool_input: { questions: [{ question, header: '执行者', options: [] }] },
+          tool_response: { answers: { [question]: '派 antigravity（gemini-4-neon xhigh）' } }
+        })
+      )
+      await new Promise((done) => posted.on('close', done))
+      const bash = execFile('python3', [HOOK, 'post', 'claude'], { env })
+      bash.stdin?.end(
+        JSON.stringify({
+          tool_name: 'Bash',
+          tool_input: {
+            command: `orca orchestration worker-start --task-title "读码 [ir:${second}]"`
+          },
+          tool_response: {
+            stdout: '{"ok":true,"result":{"dispatchId":"ctx_abc123","taskId":"task_xyz789"}}'
+          }
+        })
+      )
+      await new Promise((done) => bash.on('close', done))
+      const items = service.snapshot().recent
+      expect(items.find((item) => item.id === id)?.feedback).toContain('answer')
+      expect(items.find((item) => item.id === second)?.feedback).toEqual(['answer', 'dispatched'])
     })
   })
 })

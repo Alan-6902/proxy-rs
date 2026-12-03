@@ -1,0 +1,187 @@
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { delimiter } from 'node:path'
+import {
+  INTENT_EVOLVE_TAG_PATTERN,
+  INTENT_TAG_PATTERN,
+  type IntentAgent,
+  type IntentDispatchStatus
+} from '../../shared/intentRouter'
+
+/** Orca 自带的 CLI；App 主进程的 PATH 里通常没有它 */
+const ORCA_BUNDLED_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
+const ORCA_TIMEOUT_MS = 20_000
+/** 一次同步最多翻这么多个 Run，旧 Run 里的任务早已结束 */
+const ORCA_RUN_SCAN_LIMIT = 30
+
+export interface OrcaTaggedTask {
+  taskId: string
+  title: string
+  status: string
+  /** [ir:<id>] 里的识别事件 id，或 [ir-evolve:<id>] 里的进化 id */
+  tag: string
+  evolve: boolean
+}
+
+export interface OrcaClient {
+  available(): boolean
+  listTaggedTasks(): Promise<OrcaTaggedTask[]>
+  listWorktrees(): Promise<string[]>
+  startWorker(options: {
+    worktree: string
+    agent: IntentAgent
+    model: string
+    effort: string
+    title: string
+    specFile: string
+  }): Promise<{ taskId: string | null; dispatchId: string | null }>
+}
+
+/** Orca 任务状态 → 派发结果；还在跑的返回 null */
+export function dispatchStatusFromTask(status: string): IntentDispatchStatus | null {
+  if (status === 'completed' || status === 'succeeded') return 'succeeded'
+  if (status === 'failed' || status === 'canceled' || status === 'cancelled') return 'failed'
+  if (status === 'blocked') return 'stuck'
+  return null
+}
+
+export function parseTaggedTitle(title: string): { tag: string; evolve: boolean } | null {
+  const evolve = INTENT_EVOLVE_TAG_PATTERN.exec(title)
+  if (evolve) return { tag: evolve[1], evolve: true }
+  const plain = INTENT_TAG_PATTERN.exec(title)
+  return plain ? { tag: plain[1], evolve: false } : null
+}
+
+type Json = Record<string, unknown>
+
+function asArray(value: unknown, key: string): Json[] {
+  if (Array.isArray(value)) return value as Json[]
+  const inner = (value as Json | null)?.[key]
+  return Array.isArray(inner) ? (inner as Json[]) : []
+}
+
+export class OrcaCli implements OrcaClient {
+  constructor(private readonly binary: string | null = OrcaCli.resolve()) {}
+
+  static resolve(): string | null {
+    if (existsSync(ORCA_BUNDLED_CLI)) return ORCA_BUNDLED_CLI
+    for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+      const candidate = `${dir}/orca`
+      if (dir && existsSync(candidate)) return candidate
+    }
+    return null
+  }
+
+  available(): boolean {
+    return this.binary !== null
+  }
+
+  private run(args: string[]): Promise<Json> {
+    const binary = this.binary
+    if (!binary) return Promise.reject(new Error('没有找到 Orca CLI'))
+    return new Promise((resolve, reject) => {
+      execFile(
+        binary,
+        [...args, '--json'],
+        {
+          timeout: ORCA_TIMEOUT_MS,
+          maxBuffer: 8 * 1024 * 1024,
+          // 只认本机 Orca：不继承宿主里可能残留的配对环境
+          env: { ...process.env, ORCA_ENVIRONMENT: '', ORCA_PAIRING_CODE: '' }
+        },
+        (error, stdout) => {
+          let parsed: Json | null = null
+          try {
+            parsed = JSON.parse(stdout) as Json
+          } catch {
+            parsed = null
+          }
+          if (parsed && parsed.ok === false) {
+            const detail =
+              (parsed.error as Json | undefined)?.message ?? JSON.stringify(parsed.error)
+            reject(new Error(`Orca 报错：${String(detail).slice(0, 300)}`))
+            return
+          }
+          if (error && !parsed) {
+            reject(new Error(`Orca 调用失败：${error.message.slice(0, 300)}`))
+            return
+          }
+          resolve(((parsed?.result as Json | undefined) ?? parsed ?? {}) as Json)
+        }
+      )
+    })
+  }
+
+  async listTaggedTasks(): Promise<OrcaTaggedTask[]> {
+    const runs = asArray(
+      await this.run(['orchestration', 'run-list', '--environment', 'local']),
+      'runs'
+    )
+    const result: OrcaTaggedTask[] = []
+    for (const run of runs.slice(0, ORCA_RUN_SCAN_LIMIT)) {
+      if (typeof run.id !== 'string') continue
+      let tasks: Json[]
+      try {
+        tasks = asArray(
+          await this.run(['orchestration', 'task-list', '--environment', 'local', '--run', run.id]),
+          'tasks'
+        )
+      } catch {
+        continue
+      }
+      for (const task of tasks) {
+        const title = typeof task.title === 'string' ? task.title : ''
+        const tagged = parseTaggedTitle(title)
+        if (!tagged || typeof task.id !== 'string') continue
+        result.push({
+          taskId: task.id,
+          title,
+          status: typeof task.status === 'string' ? task.status : '',
+          ...tagged
+        })
+      }
+    }
+    return result
+  }
+
+  async listWorktrees(): Promise<string[]> {
+    const result = await this.run(['worktree', 'list'])
+    return asArray(result, 'worktrees')
+      .map((item) => item.path)
+      .filter((path): path is string => typeof path === 'string' && path.length > 0)
+  }
+
+  async startWorker(options: {
+    worktree: string
+    agent: IntentAgent
+    model: string
+    effort: string
+    title: string
+    specFile: string
+  }): Promise<{ taskId: string | null; dispatchId: string | null }> {
+    const args = [
+      'orchestration',
+      'worker-start',
+      '--environment',
+      'local',
+      '--worktree',
+      `path:${options.worktree}`,
+      '--agent',
+      options.agent,
+      '--task-title',
+      options.title,
+      '--spec-file',
+      options.specFile
+    ]
+    if (options.model) args.push('--model', options.model)
+    if (options.model && options.effort) args.push('--effort', options.effort)
+    const result = await this.run(args)
+    const pick = (key: string, nested: string): string | null => {
+      const direct = result[key]
+      if (typeof direct === 'string') return direct
+      const inner = (result[nested] as Json | undefined)?.id
+      return typeof inner === 'string' ? inner : null
+    }
+    return { taskId: pick('taskId', 'task'), dispatchId: pick('dispatchId', 'dispatch') }
+  }
+}

@@ -66,6 +66,7 @@ const api: KiroApi = {
     benchmark: (modelIds, repeat) =>
       ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.benchmark, modelIds, repeat),
     fetchModels: (input) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.fetchModels, input),
+    discover: () => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.discover),
     onBenchmarkProgress: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, progress: IntentBenchProgress): void =>
         listener(progress)

@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks'
 import { fetch as undiciFetch, type Dispatcher, type RequestInit } from 'undici'
 import { getSystemProxy, safeCreateProxyAgent } from '../proxy/systemProxy'
 import {
+  INTENT_BANNED_MODEL_PATTERN,
   INTENT_OTHER,
   INTENT_ROUTER_PROMPT_CHARS,
   type IntentClassification,
@@ -224,11 +225,25 @@ export async function classifyIntent(options: ClassifyOptions): Promise<Classify
   return { classification, latencyMs: Math.round(performance.now() - started), rawText }
 }
 
-/** 拉端点的模型列表：两种协议都是 GET <base>/v1/models 或 <base>/models */
-export async function listModels(
+export interface ModelEntry {
+  id: string
+  label: string
+  ownedBy: string
+}
+
+/** agy / Antigravity 不能当识别模型（服务条款 6(b)），列表里一律不给 */
+export function isBannedModel(entry: Pick<ModelEntry, 'id' | 'ownedBy'>): boolean {
+  return (
+    INTENT_BANNED_MODEL_PATTERN.test(entry.id) || INTENT_BANNED_MODEL_PATTERN.test(entry.ownedBy)
+  )
+}
+
+/** 拉端点的模型列表：两种协议都是 GET <base>/v1/models 或 <base>/models；已按 id 去重排序 */
+export async function listModelEntries(
   endpoint: IntentModelEndpoint,
-  apiKey: string | null
-): Promise<string[]> {
+  apiKey: string | null,
+  timeoutMs = MODELS_TIMEOUT_MS
+): Promise<ModelEntry[]> {
   const url =
     endpoint.protocol === 'anthropic'
       ? `${endpoint.baseUrl}/v1/models`
@@ -237,17 +252,38 @@ export async function listModels(
   try {
     response = await undiciFetch(url, {
       headers: headersFor(endpoint, apiKey),
-      signal: AbortSignal.timeout(MODELS_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
       dispatcher: dispatcherFor(url)
     })
   } catch (error) {
-    throw new IntentClassifyError(`请求失败：${(error as Error).message}`)
+    const name = (error as Error).name
+    throw new IntentClassifyError(
+      name === 'TimeoutError' || name === 'AbortError'
+        ? `超时（${timeoutMs} ms）`
+        : `请求失败：${(error as Error).message}`
+    )
   }
   if (!response.ok) throw new IntentClassifyError(`HTTP ${response.status}`)
-  const body = (await response.json()) as { data?: Array<{ id?: string }> }
-  return [
-    ...new Set(
-      (body.data ?? []).map((item) => item.id).filter((value): value is string => Boolean(value))
-    )
-  ].sort()
+  const body = (await response.json()) as {
+    data?: Array<{ id?: string; display_name?: string; owned_by?: string }>
+  }
+  const entries = new Map<string, ModelEntry>()
+  for (const item of body.data ?? []) {
+    if (!item.id || entries.has(item.id)) continue
+    entries.set(item.id, {
+      id: item.id,
+      label: item.display_name?.trim() || item.id,
+      ownedBy: item.owned_by ?? ''
+    })
+  }
+  return [...entries.values()].sort((a, b) => a.id.localeCompare(b.id))
+}
+
+export async function listModels(
+  endpoint: IntentModelEndpoint,
+  apiKey: string | null
+): Promise<string[]> {
+  return (await listModelEntries(endpoint, apiKey))
+    .filter((entry) => !isBannedModel(entry))
+    .map((entry) => entry.id)
 }

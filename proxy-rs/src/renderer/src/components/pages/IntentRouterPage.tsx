@@ -17,6 +17,8 @@ import {
   type IntentBenchModelResult,
   type IntentBenchProgress,
   type IntentBenchResult,
+  type IntentDiscoveredModel,
+  type IntentDiscoveredSource,
   type IntentExecutor,
   type IntentKeySource,
   type IntentModelEndpointInput,
@@ -33,13 +35,6 @@ import {
 
 type Tab = 'service' | 'models' | 'policies' | 'bench'
 type Translate = (key: string, params?: Record<string, string | number>) => string
-
-/** 本机三个反代的默认端口；改过端口的在编辑表单里调 */
-const LOCAL_PRESETS = [
-  { key: 'addKiro', prefix: 'kiro', label: 'Kiro RS', baseUrl: 'http://127.0.0.1:12888' },
-  { key: 'addQoder', prefix: 'qoder', label: 'Qoder RS', baseUrl: 'http://127.0.0.1:12890' },
-  { key: 'addAihub', prefix: 'aihub', label: 'AIHub RS', baseUrl: 'http://127.0.0.1:12891' }
-] as const
 
 const HOST_EVENTS = [
   { host: 'claude', agent: 'Claude Code', event: 'UserPromptSubmit' },
@@ -571,6 +566,130 @@ function TestPanel({
   )
 }
 
+/** 自动发现：本机反代与 Magpie 网关的模型，点一下就添加为识别端点 */
+function DiscoverPanel({
+  models,
+  activeModelId,
+  s,
+  api,
+  busy,
+  onAdd,
+  onActivate
+}: {
+  models: IntentModelEndpointView[]
+  activeModelId: string | null
+  s: Translate
+  api: IntentRouterApi
+  busy: boolean
+  onAdd: (value: IntentModelEndpointInput) => Promise<boolean>
+  onActivate: (id: string) => void
+}): React.JSX.Element {
+  const [sources, setSources] = useState<IntentDiscoveredSource[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    const result = await api.discover()
+    setLoading(false)
+    if (result.success) setSources(result.data)
+    else setError(result.error)
+  }, [api])
+  useEffect(() => {
+    void load()
+  }, [load])
+  const saved = (
+    source: IntentDiscoveredSource,
+    modelId: string
+  ): IntentModelEndpointView | undefined =>
+    models.find((item) => item.baseUrl === source.baseUrl && item.model === modelId)
+  const add = (source: IntentDiscoveredSource, model: IntentDiscoveredModel): void =>
+    void onAdd({
+      id: newId(source.kind),
+      label: `${source.label} · ${model.label}`,
+      protocol: source.protocol,
+      baseUrl: source.baseUrl,
+      model: model.id,
+      keySource: source.keySource
+    })
+  return (
+    <Section
+      title={s('sourcesTitle')}
+      help={s('sourcesHelp')}
+      actions={
+        <Button size="sm" variant="outline" disabled={loading} onClick={() => void load()}>
+          <RefreshCw className={`size-4 ${loading ? 'animate-spin' : ''}`} />
+          {s('refresh')}
+        </Button>
+      }
+    >
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      {!sources && !error && <p className="text-sm text-muted-foreground">{s('sourcesLoading')}</p>}
+      <div className="grid gap-2">
+        {sources?.map((source) => (
+          <div
+            key={source.kind}
+            className="space-y-2 rounded-xl border border-border/70 bg-muted/10 px-3 py-2 text-sm"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <strong>{source.label}</strong>
+              <Badge variant={source.online ? 'success' : 'secondary'}>
+                {s(source.online ? 'sourceOnline' : 'sourceOffline')}
+              </Badge>
+              <code className="text-xs text-muted-foreground">{source.baseUrl}</code>
+              <Badge variant="outline">{s(`keySource.${source.keySource}`)}</Badge>
+              {source.online && (
+                <span className="text-xs text-muted-foreground">
+                  {s('sourceModels', { count: source.models.length })}
+                  {source.excluded > 0 && ` · ${s('sourceExcluded', { count: source.excluded })}`}
+                </span>
+              )}
+            </div>
+            {source.error && (
+              <p className="break-all text-xs text-muted-foreground">{source.error}</p>
+            )}
+            {source.models.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {source.models.map((model) => {
+                  const existing = saved(source, model.id)
+                  const active = existing?.id === activeModelId
+                  return (
+                    <Button
+                      key={model.id}
+                      size="sm"
+                      variant={existing ? 'secondary' : 'outline'}
+                      disabled={busy}
+                      title={
+                        existing
+                          ? active
+                            ? undefined
+                            : s('sourceSetActiveTitle')
+                          : s('sourceAddTitle')
+                      }
+                      onClick={() => {
+                        if (!existing) add(source, model)
+                        else if (!active) onActivate(existing.id)
+                      }}
+                    >
+                      {existing ? null : <Plus className="size-3.5" />}
+                      <span className="font-mono text-xs">{model.id}</span>
+                      {existing && (
+                        <span className="text-xs text-muted-foreground">
+                          {s(active ? 'active' : 'sourceAdded')}
+                        </span>
+                      )}
+                    </Button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </Section>
+  )
+}
+
 function ModelsTab({
   snapshot,
   s,
@@ -593,7 +712,7 @@ function ModelsTab({
     keySource: IntentKeySource
   ): void =>
     setEditing({ id: newId(prefix), label, protocol: 'anthropic', baseUrl, model: '', keySource })
-  const submit = async (value: IntentModelEndpointInput): Promise<void> => {
+  const submit = async (value: IntentModelEndpointInput): Promise<boolean> => {
     const exists = models.some((item) => item.id === value.id)
     const next = exists
       ? models.map((item) => (item.id === value.id ? value : toInput(item)))
@@ -601,25 +720,23 @@ function ModelsTab({
     // 第一个端点自动设为当前识别模型
     const ok = await onSave({ models: next, ...(activeModelId ? {} : { activeModelId: value.id }) })
     if (ok) setEditing(null)
+    return ok
   }
   return (
     <div className="space-y-4">
+      <DiscoverPanel
+        models={models}
+        activeModelId={activeModelId}
+        s={s}
+        api={api}
+        busy={busy}
+        onAdd={submit}
+        onActivate={(id) => void onSave({ activeModelId: id })}
+      />
       <Section
         title={s('tabModels')}
         actions={
           <>
-            {LOCAL_PRESETS.map((preset) => (
-              <Button
-                key={preset.key}
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => startNew(preset.prefix, preset.label, preset.baseUrl, 'kiroConfig')}
-              >
-                <Plus className="size-4" />
-                {s(preset.key)}
-              </Button>
-            ))}
             <Button
               size="sm"
               variant="outline"

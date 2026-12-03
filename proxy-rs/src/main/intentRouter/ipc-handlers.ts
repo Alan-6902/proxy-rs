@@ -60,4 +60,5 @@ export function registerIntentRouterIpcHandlers(
   handle(INTENT_ROUTER_CHANNEL.fetchModels, async (input) =>
     service.fetchModels(requireObject<IntentModelEndpointInput>(input))
   )
+  handle(INTENT_ROUTER_CHANNEL.discover, async () => service.discover())
 }

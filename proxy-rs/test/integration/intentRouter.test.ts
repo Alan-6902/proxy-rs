@@ -10,6 +10,7 @@ import {
   DEFAULT_INTENTS,
   INTENT_ROUTER_HOME_SEGMENTS,
   INTENT_ROUTER_TOKEN_HEADER,
+  MAGPIE_DEFAULT_ADDR,
   defaultIntentRouterConfig,
   type IntentClassification
 } from '../../src/shared/intentRouter'
@@ -20,7 +21,12 @@ import {
   loadIntentConfig,
   saveIntentConfig
 } from '../../src/main/intentRouter/config'
-import { parseClassification, buildSystemPrompt } from '../../src/main/intentRouter/classifier'
+import {
+  isBannedModel,
+  parseClassification,
+  buildSystemPrompt
+} from '../../src/main/intentRouter/classifier'
+import { readMagpieAddr } from '../../src/main/intentRouter/discovery'
 import {
   decideFromClassification,
   decideFromExplicit,
@@ -274,6 +280,22 @@ function fakeModel(): Promise<{
 }> {
   const requests: Array<Record<string, unknown>> = []
   const server = createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      requests.push({ path: req.url, key: req.headers['x-api-key'] })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: 'flash', display_name: 'Flash', owned_by: 'fake' },
+            { id: 'flash', owned_by: 'fake' },
+            { id: 'agy-cli/gemini-4-neon', owned_by: 'agy-cli' },
+            { id: 'antigravity-rs/claude', owned_by: 'antigravity-rs' },
+            { id: 'devin/gemini-4-neon', owned_by: 'devin' }
+          ]
+        })
+      )
+      return
+    }
     let body = ''
     req.on('data', (chunk) => (body += chunk))
     req.on('end', () => {
@@ -318,16 +340,33 @@ describe('服务与 hook 端到端', () => {
   let model: Awaited<ReturnType<typeof fakeModel>>
   let port: number
 
+  let offlinePort: number
+
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), 'intent-home-'))
-    const kiroConfig = join(home, 'config.json')
-    writeFileSync(kiroConfig, JSON.stringify({ apiKey: 'kiro-client-key' }))
     model = await fakeModel()
     port = await freePort()
+    offlinePort = await freePort()
+    const modelPort = Number(new URL(model.url).port)
+    const kiroConfig = join(home, 'config.json')
+    // kiro 指向假端点；qoder、aihub 指向没人监听的端口
+    writeFileSync(
+      kiroConfig,
+      JSON.stringify({
+        apiKey: 'kiro-client-key',
+        port: modelPort,
+        qoderPort: offlinePort,
+        aihubPort: offlinePort
+      })
+    )
+    const gateway = join(home, 'gateway.json')
+    writeFileSync(gateway, JSON.stringify({ addr: `127.0.0.1:${modelPort}` }))
     service = new IntentRouterService({
       configDir: join(home, 'userData'),
       homeDir: join(home, ...INTENT_ROUTER_HOME_SEGMENTS),
       kiroConfigPath: () => kiroConfig,
+      magpieGatewayPath: gateway,
+      discoverTimeoutMs: 1_500,
       hookSource: HOOK
     })
     await service.start()
@@ -393,6 +432,52 @@ describe('服务与 hook 端到端', () => {
     await service.save({ enabled: false })
     expect(service.snapshot().status.listening).toBe(false)
     await expect(post({ [INTENT_ROUTER_TOKEN_HEADER]: token() }, { prompt: 'x' })).rejects.toThrow()
+  })
+
+  it('自动发现：读 kiro-rs 端口与密钥、Magpie 不带密钥、离线只标状态、排除 agy', async () => {
+    const sources = await service.discover()
+    expect(sources.map((item) => item.kind)).toEqual(['kiro', 'qoder', 'aihub', 'magpie'])
+    const [kiro, qoder, , magpie] = sources
+    expect(kiro).toMatchObject({
+      online: true,
+      baseUrl: model.url,
+      keySource: 'kiroConfig',
+      excluded: 2,
+      models: [
+        { id: 'devin/gemini-4-neon', label: 'devin/gemini-4-neon' },
+        { id: 'flash', label: 'Flash' }
+      ]
+    })
+    expect(qoder).toMatchObject({
+      online: false,
+      baseUrl: `http://127.0.0.1:${offlinePort}`,
+      models: []
+    })
+    expect(magpie).toMatchObject({ online: true, keySource: 'none', baseUrl: model.url })
+    const listCalls = model.requests.filter((item) => item.path === '/v1/models')
+    expect(listCalls.map((item) => item.key).sort()).toEqual(['kiro-client-key', undefined])
+    // 手动拉列表同样排除 agy
+    expect(
+      await service.fetchModels({
+        id: 'x',
+        label: '',
+        protocol: 'anthropic',
+        baseUrl: model.url,
+        model: '',
+        keySource: 'none'
+      })
+    ).toEqual(['devin/gemini-4-neon', 'flash'])
+  })
+
+  it('Magpie 地址只认本机，文件缺失或被改成外部地址时退回默认', () => {
+    const file = join(home, 'gw.json')
+    expect(readMagpieAddr(file)).toBe(MAGPIE_DEFAULT_ADDR)
+    writeFileSync(file, JSON.stringify({ addr: 'evil.example:443' }))
+    expect(readMagpieAddr(file)).toBe(MAGPIE_DEFAULT_ADDR)
+    writeFileSync(file, JSON.stringify({ addr: '127.0.0.1:4000' }))
+    expect(readMagpieAddr(file)).toBe('127.0.0.1:4000')
+    expect(isBannedModel({ id: 'gemini-4-neon', ownedBy: 'agy-cli' })).toBe(true)
+    expect(isBannedModel({ id: 'magpie/agyle', ownedBy: '' })).toBe(false)
   })
 
   it('批量对比逐条记录并汇总', async () => {

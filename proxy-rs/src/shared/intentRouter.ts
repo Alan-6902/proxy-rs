@@ -11,7 +11,8 @@ export const INTENT_ROUTER_CHANNEL = {
   saveConfig: 'intent-router:save-config',
   testOnce: 'intent-router:test-once',
   benchmark: 'intent-router:benchmark',
-  fetchModels: 'intent-router:fetch-models'
+  fetchModels: 'intent-router:fetch-models',
+  discover: 'intent-router:discover'
 } as const
 
 export const INTENT_ROUTER_EVENT = {
@@ -37,6 +38,34 @@ export const INTENT_ROUTER_REFRESH_MS = 5_000
 export const INTENT_ROUTER_BENCH_MAX_REPEAT = 5
 /** 没识别成任何一类时的意图 id */
 export const INTENT_OTHER = 'other'
+/** 模型 id 或所属 provider 命中即不列出：agy / Antigravity 不能当识别模型 */
+export const INTENT_BANNED_MODEL_PATTERN = /(^|[^a-z])(agy|antigravity)([^a-z]|$)/i
+/** Magpie 网关把自己的监听地址写在这个文件的 addr 字段 */
+export const MAGPIE_GATEWAY_SEGMENTS = ['.config', 'magpie', 'gateway.json'] as const
+export const MAGPIE_DEFAULT_ADDR = '127.0.0.1:3425'
+/** 自动发现时每个来源拉模型列表的超时 */
+export const INTENT_DISCOVER_TIMEOUT_MS = 4_000
+
+/** 自动发现的来源：本机三个反代 + Magpie 网关 */
+export type IntentSourceKind = 'kiro' | 'qoder' | 'aihub' | 'magpie'
+
+export interface IntentDiscoveredModel {
+  id: string
+  label: string
+}
+
+export interface IntentDiscoveredSource {
+  kind: IntentSourceKind
+  label: string
+  protocol: IntentProtocol
+  baseUrl: string
+  keySource: IntentKeySource
+  online: boolean
+  error?: string
+  models: IntentDiscoveredModel[]
+  /** 因 agy / Antigravity 被排除的模型数 */
+  excluded: number
+}
 
 export type IntentProtocol = 'anthropic' | 'openai'
 export type IntentKeySource = 'kiroConfig' | 'manual' | 'none'
@@ -258,6 +287,7 @@ export interface IntentRouterApi {
   testOnce(modelId: string, prompt: string): Promise<IpcResult<IntentTestResult>>
   benchmark(modelIds: string[], repeat: number): Promise<IpcResult<IntentBenchResult>>
   fetchModels(input: IntentModelEndpointInput): Promise<IpcResult<string[]>>
+  discover(): Promise<IpcResult<IntentDiscoveredSource[]>>
   onBenchmarkProgress(listener: (progress: IntentBenchProgress) => void): () => void
 }
 

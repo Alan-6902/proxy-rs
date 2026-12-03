@@ -17,6 +17,7 @@ import {
   type IntentAdvice,
   type IntentBenchProgress,
   type IntentBenchResult,
+  type IntentDiscoveredSource,
   type IntentHost,
   type IntentModelEndpoint,
   type IntentModelEndpointInput,
@@ -44,6 +45,7 @@ import {
   saveIntentConfig,
   toConfigView
 } from './config'
+import { discoverSources } from './discovery'
 
 /** hook 在识别超时之外多等这么久，留给网络与进程开销 */
 export const HOOK_TIMEOUT_SLACK_MS = 1_500
@@ -61,6 +63,10 @@ export interface IntentRouterServiceOptions {
   /** hook 脚本、令牌、端口文件所在目录 */
   homeDir: string
   kiroConfigPath: () => string
+  /** Magpie 网关写地址的 gateway.json */
+  magpieGatewayPath: string
+  /** 自动发现时每个来源的超时；测试可调小 */
+  discoverTimeoutMs?: number
   /** App 内置的 hook 脚本；开发期或测试可为 null */
   hookSource: string | null
   log?: (message: string) => void
@@ -284,6 +290,15 @@ export class IntentRouterService {
     } catch (error) {
       throw new IntentRouterError(`拉取模型列表失败：${(error as Error).message}`)
     }
+  }
+
+  /** 列出本机反代与 Magpie 网关的可用模型；只读，不落盘 */
+  discover(): Promise<IntentDiscoveredSource[]> {
+    return discoverSources({
+      kiroConfigPath: this.options.kiroConfigPath(),
+      magpieGatewayPath: this.options.magpieGatewayPath,
+      ...(this.options.discoverTimeoutMs ? { timeoutMs: this.options.discoverTimeoutMs } : {})
+    })
   }
 
   private ensureToken(): void {

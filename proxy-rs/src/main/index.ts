@@ -2,7 +2,7 @@ import { app, shell, BrowserWindow, ipcMain, dialog, globalShortcut } from 'elec
 import { registerSerenaIpcHandlers } from './serena/ipc-handlers'
 import { registerIntentRouterIpcHandlers } from './intentRouter/ipc-handlers'
 import { IntentRouterService } from './intentRouter/service'
-import { INTENT_ROUTER_HOME_SEGMENTS } from '../shared/intentRouter'
+import { INTENT_ROUTER_HOME_SEGMENTS, MAGPIE_GATEWAY_SEGMENTS } from '../shared/intentRouter'
 import intentHookScript from '../../resources/intent-router/intent-hook.py?asset'
 import {
   buildKiroCredentialRefreshSingleflightKey,
@@ -3185,6 +3185,7 @@ app.whenReady().then(async () => {
     homeDir: join(app.getPath('home'), ...INTENT_ROUTER_HOME_SEGMENTS),
     kiroConfigPath: () =>
       (loadAccountDbConfig(app.getPath('userData')) ?? defaultAccountDbConfig()).kiroRs.configPath,
+    magpieGatewayPath: join(app.getPath('home'), ...MAGPIE_GATEWAY_SEGMENTS),
     hookSource: intentHookScript,
     log: (message) => console.warn(message)
   })

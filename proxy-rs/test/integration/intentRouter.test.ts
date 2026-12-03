@@ -183,6 +183,16 @@ describe('跳过与点名', () => {
       )
     ).toBe('workerPrompt')
     expect(skipReason('解释一下号池调度的实现', 8)).toBeNull()
+    for (const message of [
+      'You have 1 orchestration message. Run `orca orchestration check --run run_1 --terminal term_1`.',
+      '\nYou have 3 orchestration messages. Run `orca orchestration check`.',
+      '<task-notification>\n<task-id>bk4a0c5l2</task-id>\n<status>completed</status>',
+      '[SYSTEM NOTIFICATION - NOT USER INPUT] background task done'
+    ])
+      expect(skipReason(message, 8)).toBe('systemMessage')
+    // 用户在正文里贴了一段通知，照常识别
+    expect(skipReason('这条 <task-notification> 为什么总是重复出现？帮我查一下', 8)).toBeNull()
+    expect(skipReason('You have 2 failing tests, fix them please', 8)).toBeNull()
   })
 
   it('点名派发与点名自己做', () => {

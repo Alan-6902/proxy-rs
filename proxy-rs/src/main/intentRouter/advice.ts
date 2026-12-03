@@ -17,6 +17,17 @@ const WORKER_MARKERS = [
   'You are working inside Orca, a multi-agent IDE'
 ]
 
+/**
+ * 宿主或 Orca 自动发出的消息：编排唤醒、后台任务通知、系统通知。
+ * 只认开头，用户在正文里贴了一段通知不受影响。
+ */
+const SYSTEM_MESSAGE_PATTERNS = [
+  /^You have \d+ orchestration messages?\b/,
+  /^<task-notification>/,
+  /^\[SYSTEM NOTIFICATION/,
+  /^<system-reminder>/
+]
+
 /** 点名里的叫法 → Orca agent id */
 const AGENT_ALIASES: Array<[RegExp, IntentAgent]> = [
   [/agy|antigravity|gemini/i, 'antigravity'],
@@ -32,6 +43,7 @@ const SELF_PATTERN = /你自己(?:来)?(?:做|干|完成|处理|搞)|不要派|�
 export function skipReason(prompt: string, minChars: number): IntentSkipReason | null {
   const trimmed = prompt.trim()
   if (WORKER_MARKERS.some((marker) => trimmed.includes(marker))) return 'workerPrompt'
+  if (SYSTEM_MESSAGE_PATTERNS.some((pattern) => pattern.test(trimmed))) return 'systemMessage'
   if (trimmed.startsWith('/')) return 'slashCommand'
   if ([...trimmed].length < minChars) return 'tooShort'
   return null

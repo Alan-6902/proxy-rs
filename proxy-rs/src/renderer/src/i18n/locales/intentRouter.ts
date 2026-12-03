@@ -51,6 +51,7 @@ export const intentRouterZh = {
     tooShort: '太短跳过',
     slashCommand: '斜杠命令',
     workerPrompt: 'Orca worker',
+    systemMessage: '系统消息',
     classifyFailed: '识别失败'
   },
   decision: {
@@ -326,6 +327,7 @@ export const intentRouterEn: IntentRouterStrings = {
     tooShort: 'Too short',
     slashCommand: 'Slash command',
     workerPrompt: 'Orca worker',
+    systemMessage: 'System message',
     classifyFailed: 'Failed'
   },
   decision: {

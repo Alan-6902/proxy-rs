@@ -261,6 +261,7 @@ export type IntentSkipReason =
   | 'tooShort'
   | 'slashCommand'
   | 'workerPrompt'
+  | 'systemMessage'
   | 'classifyFailed'
 
 export interface IntentRouteResponse {

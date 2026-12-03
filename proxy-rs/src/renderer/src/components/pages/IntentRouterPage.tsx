@@ -843,6 +843,16 @@ function PoliciesTab({
                     }))}
                     onChange={(value) => update(index, { executor: value as IntentExecutor })}
                   />
+                  <label className="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(item.dispatchSmall)}
+                      onChange={(event) =>
+                        update(index, { dispatchSmall: event.target.checked || undefined })
+                      }
+                    />
+                    {s('dispatchSmall')}
+                  </label>
                 </td>
                 <td className="w-[8rem] py-2 pr-2">
                   <Select

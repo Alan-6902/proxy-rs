@@ -140,6 +140,12 @@ function newId(): string {
   return randomBytes(EVENT_ID_BYTES).toString('hex')
 }
 
+/** 比较策略是否变化用的规范化键：按键名排序，不受对象属性顺序影响 */
+function policyKey(policy: IntentPolicy | undefined): string {
+  if (!policy) return ''
+  return JSON.stringify(Object.entries(policy).sort(([a], [b]) => a.localeCompare(b)))
+}
+
 export interface IntentFeedbackRequest {
   id: string
   kind: 'answer' | 'dispatched'
@@ -506,7 +512,7 @@ export class IntentRouterService {
     const beforeById = new Map(before.map((item) => [item.id, item]))
     const afterById = new Map(this.config.intents.map((item) => [item.id, item]))
     const ids = [...new Set([...beforeById.keys(), ...afterById.keys()])].filter(
-      (id) => JSON.stringify(beforeById.get(id)) !== JSON.stringify(afterById.get(id))
+      (id) => policyKey(beforeById.get(id)) !== policyKey(afterById.get(id))
     )
     const entry: IntentLedgerEntry = {
       id: newId(),

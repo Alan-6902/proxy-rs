@@ -123,6 +123,7 @@ export const intentRouterZh = {
   colEffort: '强度',
   colNote: '条件',
   effortNone: '不指定',
+  dispatchSmall: '规模小也派',
   benchCases: '测试集',
   benchCasesHelp: '每行一条：期望意图 id | 消息。期望 other 表示不该注入建议。',
   benchCasesInvalid: '第 {line} 行格式不对',
@@ -398,6 +399,7 @@ export const intentRouterEn: IntentRouterStrings = {
   colEffort: 'Effort',
   colNote: 'Condition',
   effortNone: 'Default',
+  dispatchSmall: 'Dispatch small tasks too',
   benchCases: 'Test set',
   benchCasesHelp:
     'One per line: expected intent id | prompt. Expect "other" when nothing should be injected.',

@@ -149,6 +149,8 @@ export interface IntentPolicy {
   effort: string
   /** 写进建议里的补充条件 */
   note: string
+  /** 预计规模小也照常派发：主 agent 自己做不了的任务（如桌面界面操作）打开 */
+  dispatchSmall?: boolean
 }
 
 export interface IntentTestCase {
@@ -180,8 +182,19 @@ export interface IntentExample {
   at: number
 }
 
+/**
+ * 配置版本。老版本读入时只补一次该版本新增的默认意图与测试用例，
+ * 之后用户删掉也不会再被加回来。
+ */
+export const INTENT_ROUTER_CONFIG_VERSION = 2
+
+/** 各版本新增的默认意图 id */
+export const INTENT_ADDED_IN_VERSION: Record<number, string[]> = {
+  2: ['desktopGui']
+}
+
 export interface IntentRouterConfig extends IntentRouterSettings {
-  version: 1
+  version: number
   models: IntentModelEndpoint[]
   intents: IntentPolicy[]
   testCases: IntentTestCase[]
@@ -652,6 +665,18 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     note: '长跑或日志很长才派，几十秒能跑完的自己跑'
   },
   {
+    id: 'desktopGui',
+    label: '桌面界面操作',
+    description:
+      '操作本机 macOS 桌面应用或外部浏览器窗口：点击、输入、读取界面状态、截图核对；只有 CLI、接口或文件做不到时才算',
+    executor: 'dispatch',
+    agent: 'codex',
+    model: '',
+    effort: '',
+    dispatchSmall: true,
+    note: '主 agent 不能抢焦点，再小也交给 codex 用 cua_repl 后台操作。已有 live 的 codex worker 用 send 复用，没有才 worker-start 并加 --keep-open。spec 写清应用名与 Bundle ID、步骤、要回报的界面状态、只读还是可改；发送、提交、支付、删除、改权限等高风险动作先结构化询问拿到授权再写进 spec；禁止 osascript、System Events、cliclick、前台 open -a。'
+  },
+  {
     id: 'tidy',
     label: '轻量整理',
     description: '写摘要、提交说明、标题、交接清单',
@@ -713,6 +738,14 @@ export const DEFAULT_TEST_CASES: IntentTestCase[] = [
     expected: 'runChecks',
     prompt: '跑一下 kiro-rs-src 的 cargo test --no-default-features，把失败的用例和退出码报给我'
   },
+  {
+    expected: 'desktopGui',
+    prompt: '打开飞书桌面版，看看左侧最新一条未读消息是谁发的，截图给我'
+  },
+  {
+    expected: 'desktopGui',
+    prompt: '在 Proxy RS 窗口里点到意图路由页，看看统计卡上派 GPT 的数字是多少'
+  },
   { expected: 'tidy', prompt: '帮我把今天这几个提交整理成一段提交说明' },
   { expected: 'tidy', prompt: '把上面的讨论总结成一份交接清单' },
   { expected: INTENT_OTHER, prompt: '好的，继续' },
@@ -722,7 +755,7 @@ export const DEFAULT_TEST_CASES: IntentTestCase[] = [
 
 export function defaultIntentRouterConfig(): IntentRouterConfig {
   return {
-    version: 1,
+    version: INTENT_ROUTER_CONFIG_VERSION,
     enabled: true,
     port: INTENT_ROUTER_DEFAULT_PORT,
     activeModelId: null,

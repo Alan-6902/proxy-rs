@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   DEFAULT_INTENTS,
+  DEFAULT_TEST_CASES,
   INTENT_ROUTER_HOME_SEGMENTS,
   INTENT_ROUTER_TOKEN_HEADER,
   MAGPIE_DEFAULT_ADDR,
@@ -95,6 +96,37 @@ describe('配置校验', () => {
       mergeIntentConfig(base, { intents: [{ ...DEFAULT_INTENTS[0], id: 'other' }] })
     ).toThrow(/保留字/)
     expect(() => mergeIntentConfig(base, { port: 80 })).toThrow(IntentConfigError)
+    expect(() =>
+      mergeIntentConfig(base, {
+        intents: [{ ...DEFAULT_INTENTS[0], dispatchSmall: 'yes' as unknown as boolean }]
+      })
+    ).toThrow(/dispatchSmall/)
+  })
+
+  it('老版本配置只补一次新版本的默认意图与测试用例', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
+    const file = join(dir, 'intent-router.json')
+    const legacyIntents = DEFAULT_INTENTS.filter((item) => item.id !== 'desktopGui')
+    const legacyCases = DEFAULT_TEST_CASES.filter((item) => item.expected !== 'desktopGui')
+    writeFileSync(
+      file,
+      JSON.stringify({ version: 1, intents: legacyIntents, testCases: legacyCases, models: [] })
+    )
+    const upgraded = loadIntentConfig(dir)
+    expect(upgraded.version).toBe(2)
+    expect(upgraded.intents.map((item) => item.id)).toEqual(
+      DEFAULT_INTENTS.map((item) => item.id)
+        .filter((id) => id !== 'desktopGui')
+        .concat('desktopGui')
+    )
+    expect(upgraded.intents.find((item) => item.id === 'desktopGui')).toMatchObject({
+      agent: 'codex',
+      dispatchSmall: true
+    })
+    expect(upgraded.testCases.filter((item) => item.expected === 'desktopGui')).toHaveLength(2)
+    // 升级后用户删掉并保存，再读不会被加回来
+    saveIntentConfig(dir, { ...upgraded, intents: legacyIntents })
+    expect(loadIntentConfig(dir).intents.some((item) => item.id === 'desktopGui')).toBe(false)
   })
 
   it('删掉当前模型时清空 activeModelId；落盘后能读回且权限为 0600', () => {
@@ -262,11 +294,36 @@ describe('先问、偏好与反馈信号', () => {
     expect(sure.text).toContain('--task-title "<标题> [ir:abc1234567]"')
     expect(ask.text).toContain('start-unconfirmed')
     expect(sure.text).toContain('send --to dispatch:<dispatchId>')
+    expect(sure.text).toContain('需要 GUI 但执行者不是 codex')
     // askBelow 不大于下限即关闭先问
     expect(
       decideFromClassification({ ...config, askBelow: 0.5 }, classified({ confidence: 0.7 }), ctx)
         .decision
     ).toBe('dispatch')
+  })
+
+  it('桌面界面操作规模小也派 codex，其他意图规模小仍自己做', () => {
+    const gui = decideFromClassification(
+      config,
+      classified({ intent: 'desktopGui', scale: 'small', confidence: 0.92 }),
+      ctx
+    )
+    expect(gui).toMatchObject({ decision: 'dispatch', agent: 'codex', downgrade: null })
+    expect(gui.text).toContain('--agent codex')
+    expect(gui.text).not.toContain('--model')
+    expect(gui.text).toContain('不能抢焦点')
+    expect(gui.text).not.toContain('start-unconfirmed')
+    expect(
+      decideFromClassification(config, classified({ scale: 'small', confidence: 0.92 }), ctx)
+    ).toMatchObject({ decision: 'self', downgrade: '预计规模小，派发的冷启动开销不划算' })
+    // Codex 宿主自己就有 cua_repl，不派给自己
+    expect(
+      decideFromClassification(
+        config,
+        classified({ intent: 'desktopGui', scale: 'small', confidence: 0.92 }),
+        { ...ctx, host: 'codex' }
+      )
+    ).toMatchObject({ decision: 'self', agent: 'codex' })
   })
 
   it('学到的偏好优先于策略表，派给自己时仍降级', () => {

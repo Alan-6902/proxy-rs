@@ -329,7 +329,7 @@ export function buildEvolveSpec(options: {
     '```',
     '',
     '## 要求',
-    '1. 保留每条意图的 id；可以改 label、description、note，以及 executor（self/dispatch/ask）、agent、model、effort。effort 非空时 model 必须非空。',
+    '1. 保留每条意图的 id；可以改 label、description、note，以及 executor（self/dispatch/ask）、agent、model、effort、dispatchSmall（布尔，规模小也照常派发，主 agent 自己做不了的任务才开）。effort 非空时 model 必须非空。',
     '2. description 写清这类任务的交付物和边界，并用「不属于此类：…」排除容易混淆的说法；每条不超过 400 字。',
     '3. 不能新增 id 为 other 的意图；不要删除意图，除非证据明确表明它从未被用到且和别的重复。',
     `4. 把完整的新意图表写成 JSON 文件 ${proposalFile}，格式：{"summary":"<一句话说明改了什么、为什么>","intents":[...]}`,

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
+  INTENT_ADDED_IN_VERSION,
   INTENT_AGENTS,
   INTENT_EFFORTS,
   INTENT_EVENT_PROMPT_CHARS,
@@ -9,6 +10,7 @@ import {
   INTENT_KEY_SOURCES,
   INTENT_OTHER,
   INTENT_PROTOCOLS,
+  INTENT_ROUTER_CONFIG_VERSION,
   defaultIntentRouterConfig,
   type IntentAgent,
   type IntentExample,
@@ -104,6 +106,11 @@ function policy(raw: IntentPolicy): IntentPolicy {
     model: text(raw.model, 'intent.model', 200),
     effort: oneOf(raw.effort, INTENT_EFFORTS, 'intent.effort'),
     note: text(raw.note, 'intent.note', 400)
+  }
+  if (raw.dispatchSmall !== undefined) {
+    if (typeof raw.dispatchSmall !== 'boolean')
+      throw new IntentConfigError('intent.dispatchSmall 必须是布尔值')
+    if (raw.dispatchSmall) result.dispatchSmall = true
   }
   if (result.id === INTENT_OTHER)
     throw new IntentConfigError(`意图 id 不能用保留字 ${INTENT_OTHER}`)
@@ -223,8 +230,38 @@ export function loadIntentConfig(dir: string): IntentRouterConfig {
   // 磁盘上的端点带着密钥，按原样回填，避免被当成「清除」
   return mergeIntentConfig(
     { ...defaults, models: parsed.models ?? [] },
-    { ...parsed, models: parsed.models ?? [] }
+    { ...migrate(parsed, defaults), models: parsed.models ?? [] }
   )
+}
+
+/**
+ * 老版本配置补上之后版本新增的默认意图与对应测试用例。
+ * 只看版本号补一次：升级后保存的配置带着新版本号，用户删掉的不会再被加回来。
+ */
+function migrate(
+  parsed: IntentRouterConfigInput & { version?: unknown },
+  defaults: IntentRouterConfig
+): IntentRouterConfigInput {
+  const from = typeof parsed.version === 'number' ? parsed.version : 1
+  if (from >= INTENT_ROUTER_CONFIG_VERSION) return parsed
+  const added = Object.entries(INTENT_ADDED_IN_VERSION)
+    .filter(([version]) => Number(version) > from)
+    .flatMap(([, ids]) => ids)
+  let intents = parsed.intents
+  let testCases = parsed.testCases
+  if (Array.isArray(intents)) {
+    const have = new Set(intents.map((item) => item?.id))
+    const missing = defaults.intents.filter((item) => added.includes(item.id) && !have.has(item.id))
+    intents = [...intents, ...missing]
+  }
+  if (Array.isArray(testCases)) {
+    const have = new Set(testCases.map((item) => item?.prompt))
+    const missing = defaults.testCases.filter(
+      (item) => added.includes(item.expected) && !have.has(item.prompt)
+    )
+    testCases = [...testCases, ...missing]
+  }
+  return { ...parsed, intents, testCases }
 }
 
 export function saveIntentConfig(dir: string, config: IntentRouterConfig): void {

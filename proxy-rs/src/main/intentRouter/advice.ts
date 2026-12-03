@@ -152,7 +152,8 @@ export function decideFromClassification(
   let downgrade: string | null = null
   if (classification.confidence < config.minConfidence)
     downgrade = `置信度 ${classification.confidence.toFixed(2)} 低于 ${config.minConfidence}`
-  else if (classification.scale === 'small') downgrade = '预计规模小，派发的冷启动开销不划算'
+  else if (classification.scale === 'small' && !policy.dispatchSmall)
+    downgrade = '预计规模小，派发的冷启动开销不划算'
   else downgrade = dispatchBlocker(policy.agent, context)
   if (downgrade)
     return finalize({ ...base, ...target, decision: 'self', downgrade }, context, policy)
@@ -288,7 +289,7 @@ function finalize(
     if (reason) lines.push(reason)
     if (note) lines.push(note)
     lines.push(
-      '派发前自查：护栏（密钥、账号库、部署目录、GUI、跨工作区、需要和用户来回确认）命中任一就自己做；先 `orca orchestration worker-list --environment local --json` 确认没有同类 worker 在跑。'
+      '派发前自查：护栏（密钥、账号库、部署目录、需要 GUI 但执行者不是 codex、跨工作区、需要和用户来回确认）命中任一就自己做；先 `orca orchestration worker-list --environment local --json` 确认没有同类 worker 在跑。'
     )
     lines.push(
       `命令模板（标题末尾保留${tag || '建议编号'}，用来回收派发效果）：${dispatchCommand(advice.agent, advice.model, advice.effort, advice.id)}`

@@ -11,7 +11,8 @@ import {
   LayoutDashboard,
   Terminal,
   Bot,
-  Waypoints
+  Waypoints,
+  Route
 } from 'lucide-react'
 
 export type PageType =
@@ -20,6 +21,7 @@ export type PageType =
   | 'tasks'
   | 'diagnose'
   | 'serena'
+  | 'intentRouter'
   | 'configSync'
   | 'kiroAdmin'
   | 'qoderAdmin'
@@ -35,6 +37,7 @@ export const menuItemsConfig: { id: PageType; labelKey: string; icon: React.Elem
   { id: 'tasks', labelKey: 'nav.tasks', icon: ListChecks },
   { id: 'diagnose', labelKey: 'nav.diagnose', icon: Stethoscope },
   { id: 'serena', labelKey: 'nav.serena', icon: Network },
+  { id: 'intentRouter', labelKey: 'nav.intentRouter', icon: Route },
   { id: 'configSync', labelKey: 'nav.configSync', icon: Archive },
   { id: 'kiroAdmin', labelKey: 'nav.kiroAdmin', icon: LayoutDashboard },
   { id: 'qoderAdmin', labelKey: 'nav.qoderAdmin', icon: Bot },

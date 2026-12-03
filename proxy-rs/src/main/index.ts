@@ -1,5 +1,9 @@
 import { app, shell, BrowserWindow, ipcMain, dialog, globalShortcut } from 'electron'
 import { registerSerenaIpcHandlers } from './serena/ipc-handlers'
+import { registerIntentRouterIpcHandlers } from './intentRouter/ipc-handlers'
+import { IntentRouterService } from './intentRouter/service'
+import { INTENT_ROUTER_HOME_SEGMENTS } from '../shared/intentRouter'
+import intentHookScript from '../../resources/intent-router/intent-hook.py?asset'
 import {
   buildKiroCredentialRefreshSingleflightKey,
   KiroCredentialRefreshSingleflight,
@@ -2619,6 +2623,7 @@ async function flushBackupNow(): Promise<void> {
 }
 
 let mainWindow: BrowserWindow | null = null
+let intentRouterService: IntentRouterService | null = null
 
 // ============ 账号池 token 主动刷新（主进程调度，不依赖窗口存活）============
 //
@@ -3173,6 +3178,20 @@ app.whenReady().then(async () => {
   })
 
   registerSerenaIpcHandlers(() => mainWindow)
+
+  // ============ 意图路由：给各宿主的提交前 hook 提供执行建议 ============
+  intentRouterService = new IntentRouterService({
+    configDir: app.getPath('userData'),
+    homeDir: join(app.getPath('home'), ...INTENT_ROUTER_HOME_SEGMENTS),
+    kiroConfigPath: () =>
+      (loadAccountDbConfig(app.getPath('userData')) ?? defaultAccountDbConfig()).kiroRs.configPath,
+    hookSource: intentHookScript,
+    log: (message) => console.warn(message)
+  })
+  registerIntentRouterIpcHandlers(intentRouterService, () => mainWindow)
+  void intentRouterService.start().catch((err) => {
+    console.warn('[IntentRouter] Failed to start:', err)
+  })
 
   // ============ KSK Provider 自动拉取与本机 Admin 同步 IPC ============
   registerKskAutomationIpcHandlers({
@@ -7089,6 +7108,7 @@ app.on('will-quit', async (event) => {
   stopMainPoolTokenRefresh()
   // 停止 KSK Provider 轮询与后续调度
   kskAutomationManager.stop()
+  void intentRouterService?.stop()
   void localAdminDirectAgent.close()
   stopAccountDbWatcher()
   if (accountDbCliTimer) {

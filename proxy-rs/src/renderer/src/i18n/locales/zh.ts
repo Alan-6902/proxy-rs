@@ -3,9 +3,11 @@
  */
 
 import { serenaZh } from './serena'
+import { intentRouterZh } from './intentRouter'
 
 const zh = {
   serena: serenaZh,
+  intentRouter: intentRouterZh,
   // 通用
   common: {
     confirm: '确认',
@@ -50,6 +52,7 @@ const zh = {
     tasks: '任务管理',
     diagnose: '一键诊断',
     serena: 'Serena',
+    intentRouter: '意图路由',
     configSync: '配置同步',
     kiroAdmin: 'Kiro 反代',
     qoderAdmin: 'Qoder 反代',

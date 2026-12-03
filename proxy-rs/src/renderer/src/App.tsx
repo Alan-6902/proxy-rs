@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { SerenaPage } from './components/pages/SerenaPage'
+import { IntentRouterPage } from './components/pages/IntentRouterPage'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Terminal } from 'lucide-react'
 import { useTranslation } from './hooks/useTranslation'
@@ -299,6 +300,8 @@ function App(): React.JSX.Element {
         return <DiagnosePage />
       case 'serena':
         return <SerenaPage />
+      case 'intentRouter':
+        return <IntentRouterPage />
       case 'configSync':
         return <ConfigSyncPage />
       case 'kiroAdmin':

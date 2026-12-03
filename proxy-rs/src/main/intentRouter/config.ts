@@ -1,0 +1,212 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import {
+  INTENT_AGENTS,
+  INTENT_EFFORTS,
+  INTENT_EXECUTORS,
+  INTENT_KEY_SOURCES,
+  INTENT_OTHER,
+  INTENT_PROTOCOLS,
+  defaultIntentRouterConfig,
+  type IntentAgent,
+  type IntentModelEndpoint,
+  type IntentModelEndpointInput,
+  type IntentPolicy,
+  type IntentRouterConfig,
+  type IntentRouterConfigInput,
+  type IntentRouterConfigView,
+  type IntentTestCase
+} from '../../shared/intentRouter'
+
+export const INTENT_ROUTER_CONFIG_FILE = 'intent-router.json'
+
+const ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
+const TEXT_LIMIT = 2_000
+const LIST_LIMIT = 200
+const PORT_MIN = 1024
+const PORT_MAX = 65535
+
+export class IntentConfigError extends Error {}
+
+function text(value: unknown, field: string, limit = TEXT_LIMIT): string {
+  if (typeof value !== 'string') throw new IntentConfigError(`${field} 必须是字符串`)
+  if (value.length > limit) throw new IntentConfigError(`${field} 过长`)
+  return value.trim()
+}
+
+function oneOf<T extends string>(value: unknown, options: readonly T[], field: string): T {
+  if (typeof value === 'string' && (options as readonly string[]).includes(value)) return value as T
+  throw new IntentConfigError(`${field} 取值无效`)
+}
+
+function id(value: unknown, field: string): string {
+  const result = text(value, field, 64)
+  if (!ID_PATTERN.test(result)) throw new IntentConfigError(`${field} 只能用字母、数字、- 和 _`)
+  return result
+}
+
+function bounded(value: unknown, field: string, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max)
+    throw new IntentConfigError(`${field} 必须在 ${min} 到 ${max} 之间`)
+  return value
+}
+
+function list<T>(value: unknown, field: string): T[] {
+  if (!Array.isArray(value) || value.length > LIST_LIMIT)
+    throw new IntentConfigError(`${field} 必须是不超过 ${LIST_LIMIT} 项的列表`)
+  return value as T[]
+}
+
+function baseUrl(value: unknown): string {
+  const raw = text(value, 'baseUrl', 512).replace(/\/+$/, '')
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new IntentConfigError('baseUrl 不是有效地址')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:')
+    throw new IntentConfigError('baseUrl 只支持 http 或 https')
+  return raw
+}
+
+function endpoint(
+  raw: IntentModelEndpointInput,
+  previous?: IntentModelEndpoint
+): IntentModelEndpoint {
+  const keySource = oneOf(raw.keySource, INTENT_KEY_SOURCES, 'keySource')
+  const result: IntentModelEndpoint = {
+    id: id(raw.id, 'id'),
+    label: text(raw.label, 'label', 80),
+    protocol: oneOf(raw.protocol, INTENT_PROTOCOLS, 'protocol'),
+    baseUrl: baseUrl(raw.baseUrl),
+    model: text(raw.model, 'model', 200),
+    keySource
+  }
+  if (!result.model) throw new IntentConfigError('model 不能为空')
+  if (keySource === 'manual') {
+    const key = raw.apiKey === undefined ? previous?.apiKey : text(raw.apiKey, 'apiKey', 1_000)
+    if (key) result.apiKey = key
+  }
+  return result
+}
+
+function policy(raw: IntentPolicy): IntentPolicy {
+  const result: IntentPolicy = {
+    id: id(raw.id, 'intent.id'),
+    label: text(raw.label, 'intent.label', 80),
+    description: text(raw.description, 'intent.description', 400),
+    executor: oneOf(raw.executor, INTENT_EXECUTORS, 'intent.executor'),
+    agent: oneOf<IntentAgent>(raw.agent, INTENT_AGENTS, 'intent.agent'),
+    model: text(raw.model, 'intent.model', 200),
+    effort: oneOf(raw.effort, INTENT_EFFORTS, 'intent.effort'),
+    note: text(raw.note, 'intent.note', 400)
+  }
+  if (result.id === INTENT_OTHER)
+    throw new IntentConfigError(`意图 id 不能用保留字 ${INTENT_OTHER}`)
+  if (!result.label) throw new IntentConfigError('意图名称不能为空')
+  // Orca 要求 --effort 必须和 --model 一起给
+  if (result.effort && !result.model)
+    throw new IntentConfigError(`${result.label}：指定强度时必须指定模型`)
+  return result
+}
+
+function testCase(raw: IntentTestCase): IntentTestCase {
+  const result = {
+    expected: id(raw.expected, 'testCase.expected'),
+    prompt: text(raw.prompt, 'testCase.prompt')
+  }
+  if (!result.prompt) throw new IntentConfigError('测试提示词不能为空')
+  return result
+}
+
+function unique<T>(items: T[], key: (item: T) => string, field: string): T[] {
+  const seen = new Set<string>()
+  for (const item of items) {
+    const value = key(item)
+    if (seen.has(value)) throw new IntentConfigError(`${field} 重复：${value}`)
+    seen.add(value)
+  }
+  return items
+}
+
+/** 把一次保存合并进当前配置并整体校验；任何字段无效都整次拒绝 */
+export function mergeIntentConfig(
+  current: IntentRouterConfig,
+  input: IntentRouterConfigInput
+): IntentRouterConfig {
+  const next: IntentRouterConfig = { ...current }
+  if (input.enabled !== undefined) {
+    if (typeof input.enabled !== 'boolean') throw new IntentConfigError('enabled 必须是布尔值')
+    next.enabled = input.enabled
+  }
+  if (input.port !== undefined)
+    next.port = Math.round(bounded(input.port, 'port', PORT_MIN, PORT_MAX))
+  if (input.timeoutMs !== undefined)
+    next.timeoutMs = Math.round(bounded(input.timeoutMs, 'timeoutMs', 500, 60_000))
+  if (input.maxTokens !== undefined)
+    next.maxTokens = Math.round(bounded(input.maxTokens, 'maxTokens', 32, 4_096))
+  if (input.minConfidence !== undefined)
+    next.minConfidence = bounded(input.minConfidence, 'minConfidence', 0, 1)
+  if (input.minPromptChars !== undefined)
+    next.minPromptChars = Math.round(bounded(input.minPromptChars, 'minPromptChars', 0, 200))
+  if (input.models !== undefined) {
+    const previous = new Map(current.models.map((item) => [item.id, item]))
+    next.models = unique(
+      list<IntentModelEndpointInput>(input.models, 'models').map((item) =>
+        endpoint(item, previous.get(item?.id))
+      ),
+      (item) => item.id,
+      '模型 id'
+    )
+  }
+  if (input.intents !== undefined) {
+    next.intents = unique(
+      list<IntentPolicy>(input.intents, 'intents').map(policy),
+      (item) => item.id,
+      '意图 id'
+    )
+    if (!next.intents.length) throw new IntentConfigError('至少保留一类意图')
+  }
+  if (input.testCases !== undefined)
+    next.testCases = list<IntentTestCase>(input.testCases, 'testCases').map(testCase)
+  if (input.activeModelId !== undefined) {
+    if (input.activeModelId !== null && typeof input.activeModelId !== 'string')
+      throw new IntentConfigError('activeModelId 无效')
+    next.activeModelId = input.activeModelId
+  }
+  if (next.activeModelId && !next.models.some((item) => item.id === next.activeModelId))
+    next.activeModelId = null
+  return next
+}
+
+export function toConfigView(config: IntentRouterConfig): IntentRouterConfigView {
+  const { version: _version, models, ...rest } = config
+  return {
+    ...rest,
+    models: models.map(({ apiKey, ...item }) => ({ ...item, hasApiKey: Boolean(apiKey) }))
+  }
+}
+
+/** 读配置；文件不存在用默认值，文件坏了抛错（不静默覆盖用户的配置） */
+export function loadIntentConfig(dir: string): IntentRouterConfig {
+  const file = join(dir, INTENT_ROUTER_CONFIG_FILE)
+  const defaults = defaultIntentRouterConfig()
+  if (!existsSync(file)) return defaults
+  const parsed = JSON.parse(readFileSync(file, 'utf8')) as IntentRouterConfigInput & {
+    models?: IntentModelEndpoint[]
+  }
+  // 磁盘上的端点带着密钥，按原样回填，避免被当成「清除」
+  return mergeIntentConfig(
+    { ...defaults, models: parsed.models ?? [] },
+    { ...parsed, models: parsed.models ?? [] }
+  )
+}
+
+export function saveIntentConfig(dir: string, config: IntentRouterConfig): void {
+  const file = join(dir, INTENT_ROUTER_CONFIG_FILE)
+  mkdirSync(dirname(file), { recursive: true })
+  const temp = `${file}.tmp`
+  writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
+  renameSync(temp, file)
+}

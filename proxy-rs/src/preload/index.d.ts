@@ -1,5 +1,6 @@
 import { ElectronAPI } from '@electron-toolkit/preload'
 import type { SerenaApi } from '../shared/serena'
+import type { IntentRouterApi } from '../shared/intentRouter'
 import type { IpcResult } from '../shared/ipcResult'
 import type {
   KskAutomationStatusEvent,
@@ -137,6 +138,7 @@ type UpstreamKiroCredentialInput =
 
 export interface KiroApi {
   serena: SerenaApi
+  intentRouter: IntentRouterApi
   openExternal: (url: string) => void
   openIncognitoBrowser: (url: string) => void
   closeIncognitoBrowser: () => void

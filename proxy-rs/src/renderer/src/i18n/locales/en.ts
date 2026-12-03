@@ -3,9 +3,11 @@
  */
 
 import { serenaEn } from './serena'
+import { intentRouterEn } from './intentRouter'
 
 const en = {
   serena: serenaEn,
+  intentRouter: intentRouterEn,
   // Common
   common: {
     confirm: 'Confirm',
@@ -50,6 +52,7 @@ const en = {
     tasks: 'Tasks',
     diagnose: 'Diagnostics',
     serena: 'Serena',
+    intentRouter: 'Intent Router',
     configSync: 'Config Sync',
     kiroAdmin: 'Kiro Proxy',
     qoderAdmin: 'Qoder Proxy',

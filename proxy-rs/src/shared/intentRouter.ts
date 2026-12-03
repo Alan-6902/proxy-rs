@@ -1,0 +1,420 @@
+import type { IpcResult } from './ipcResult'
+
+/**
+ * 意图路由：各宿主（Claude Code / Codex / Cursor / Kiro CLI）在用户提交消息时经 hook 调本机服务，
+ * 服务用配置的模型识别意图，按策略表给主 agent 一条「自己做 / 经 Orca 派发 / 先问用户」的建议。
+ * 建议只是参考：点名、护栏和最终决定都在主 agent 一侧。
+ */
+
+export const INTENT_ROUTER_CHANNEL = {
+  snapshot: 'intent-router:snapshot',
+  saveConfig: 'intent-router:save-config',
+  testOnce: 'intent-router:test-once',
+  benchmark: 'intent-router:benchmark',
+  fetchModels: 'intent-router:fetch-models'
+} as const
+
+export const INTENT_ROUTER_EVENT = {
+  benchmarkProgress: 'intent-router:benchmark-progress'
+} as const
+
+export const INTENT_ROUTER_DEFAULT_PORT = 12895
+/** hook 与服务共用的目录：hook 脚本、访问令牌、端口信息都放这里 */
+export const INTENT_ROUTER_HOME_SEGMENTS = ['.local', 'share', 'proxy-rs', 'intent-router'] as const
+export const INTENT_ROUTER_HOOK_FILE = 'intent-hook.py'
+export const INTENT_ROUTER_TOKEN_FILE = 'token'
+export const INTENT_ROUTER_ENDPOINT_FILE = 'endpoint.json'
+export const INTENT_ROUTER_TOKEN_HEADER = 'x-intent-token'
+export const INTENT_ROUTER_ROUTE_PATH = '/v1/route'
+export const INTENT_ROUTER_HEALTH_PATH = '/health'
+/** 请求体上限：提示词超长时 hook 只发前面一段 */
+export const INTENT_ROUTER_BODY_LIMIT = 64 * 1024
+/** 送给识别模型的提示词最多这么多字符 */
+export const INTENT_ROUTER_PROMPT_CHARS = 4000
+export const INTENT_ROUTER_RECENT_LIMIT = 30
+export const INTENT_ROUTER_PREVIEW_CHARS = 80
+export const INTENT_ROUTER_REFRESH_MS = 5_000
+export const INTENT_ROUTER_BENCH_MAX_REPEAT = 5
+/** 没识别成任何一类时的意图 id */
+export const INTENT_OTHER = 'other'
+
+export type IntentProtocol = 'anthropic' | 'openai'
+export type IntentKeySource = 'kiroConfig' | 'manual' | 'none'
+export type IntentExecutor = 'self' | 'dispatch' | 'ask'
+export type IntentScale = 'small' | 'large'
+export type IntentDecision = 'self' | 'dispatch' | 'ask' | 'none'
+/** 发起请求的宿主；建议文本与「派给自己」的判断要用 */
+export type IntentHost = 'claude' | 'codex' | 'cursor' | 'kiro' | 'unknown'
+
+export const INTENT_HOSTS: readonly IntentHost[] = ['claude', 'codex', 'cursor', 'kiro', 'unknown']
+export const INTENT_PROTOCOLS: readonly IntentProtocol[] = ['anthropic', 'openai']
+export const INTENT_KEY_SOURCES: readonly IntentKeySource[] = ['kiroConfig', 'manual', 'none']
+export const INTENT_EXECUTORS: readonly IntentExecutor[] = ['self', 'dispatch', 'ask']
+/** Orca worker-start --agent 可选值里常用的几个 */
+export const INTENT_AGENTS = ['antigravity', 'codex', 'claude', 'cursor'] as const
+/** Orca worker-start --effort 可选值；空串表示不指定 */
+export const INTENT_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type IntentAgent = (typeof INTENT_AGENTS)[number]
+
+/** 宿主自身对应的 Orca agent id：派给自己没有意义 */
+export const HOST_AGENT: Record<IntentHost, IntentAgent | null> = {
+  claude: 'claude',
+  codex: 'codex',
+  cursor: 'cursor',
+  kiro: null,
+  unknown: null
+}
+
+export interface IntentModelEndpoint {
+  id: string
+  label: string
+  protocol: IntentProtocol
+  /** anthropic 协议填到端口为止（服务自己拼 /v1/messages）；openai 协议填到 /v1 */
+  baseUrl: string
+  model: string
+  keySource: IntentKeySource
+  /** 仅 manual 时使用；只存在主进程配置文件里，不回传渲染层 */
+  apiKey?: string
+}
+
+/** 渲染层看到的端点：密钥只给是否已填 */
+export type IntentModelEndpointView = Omit<IntentModelEndpoint, 'apiKey'> & { hasApiKey: boolean }
+
+/** 渲染层保存端点时：apiKey 不传表示保留原值，传空串表示清除 */
+export type IntentModelEndpointInput = Omit<IntentModelEndpoint, 'apiKey'> & { apiKey?: string }
+
+export interface IntentPolicy {
+  id: string
+  label: string
+  /** 给识别模型看的说明，也是页面上的说明 */
+  description: string
+  executor: IntentExecutor
+  agent: IntentAgent
+  model: string
+  effort: string
+  /** 写进建议里的补充条件 */
+  note: string
+}
+
+export interface IntentTestCase {
+  expected: string
+  prompt: string
+}
+
+export interface IntentRouterSettings {
+  enabled: boolean
+  port: number
+  activeModelId: string | null
+  /** 单次识别超时；hook 会在此基础上多等一点 */
+  timeoutMs: number
+  maxTokens: number
+  /** 置信度低于此值时不建议派发 */
+  minConfidence: number
+  /** 短于此字数的消息不识别（多是续答、确认） */
+  minPromptChars: number
+}
+
+export interface IntentRouterConfig extends IntentRouterSettings {
+  version: 1
+  models: IntentModelEndpoint[]
+  intents: IntentPolicy[]
+  testCases: IntentTestCase[]
+}
+
+export interface IntentRouterConfigView extends IntentRouterSettings {
+  models: IntentModelEndpointView[]
+  intents: IntentPolicy[]
+  testCases: IntentTestCase[]
+}
+
+export interface IntentRouterConfigInput extends Partial<IntentRouterSettings> {
+  models?: IntentModelEndpointInput[]
+  intents?: IntentPolicy[]
+  testCases?: IntentTestCase[]
+}
+
+export interface IntentClassification {
+  intent: string
+  confidence: number
+  scale: IntentScale
+  reason: string
+}
+
+export interface IntentAdvice {
+  decision: IntentDecision
+  intent: string
+  intentLabel: string
+  confidence: number | null
+  scale: IntentScale | null
+  reason: string
+  /** 点名命中时为 true：没有调模型 */
+  explicit: boolean
+  agent: IntentAgent | null
+  model: string
+  effort: string
+  /** 降级说明，例如「不在 Orca」「置信度不足」 */
+  downgrade: string | null
+  latencyMs: number | null
+  modelLabel: string | null
+  /** 注入给主 agent 的文本；decision 为 none 时为空串 */
+  text: string
+}
+
+export interface IntentRouteRequest {
+  prompt: string
+  host: IntentHost
+  inOrca: boolean
+  cwd?: string
+}
+
+export type IntentSkipReason =
+  | 'disabled'
+  | 'noModel'
+  | 'tooShort'
+  | 'slashCommand'
+  | 'workerPrompt'
+  | 'classifyFailed'
+
+export interface IntentRouteResponse {
+  skip: IntentSkipReason | null
+  advice: IntentAdvice | null
+  error?: string
+}
+
+export interface IntentRecentItem {
+  at: number
+  host: IntentHost
+  preview: string
+  skip: IntentSkipReason | null
+  decision: IntentDecision | null
+  intent: string | null
+  latencyMs: number | null
+  error?: string
+}
+
+export interface IntentRouterStatus {
+  listening: boolean
+  port: number
+  error: string | null
+  hookPath: string
+  hookInstalled: boolean
+  homeDir: string
+}
+
+export interface IntentRouterSnapshot {
+  config: IntentRouterConfigView
+  status: IntentRouterStatus
+  recent: IntentRecentItem[]
+}
+
+export interface IntentTestResult {
+  classification: IntentClassification | null
+  latencyMs: number
+  rawText: string
+  error?: string
+  advice: IntentAdvice | null
+}
+
+export interface IntentBenchCase {
+  index: number
+  expected: string
+  got: string | null
+  ok: boolean
+  latencyMs: number | null
+  error?: string
+}
+
+export interface IntentBenchModelResult {
+  modelId: string
+  label: string
+  total: number
+  correct: number
+  errors: number
+  accuracy: number
+  avgMs: number | null
+  p50Ms: number | null
+  p95Ms: number | null
+  minMs: number | null
+  maxMs: number | null
+  cases: IntentBenchCase[]
+}
+
+export interface IntentBenchResult {
+  startedAt: number
+  finishedAt: number
+  repeat: number
+  models: IntentBenchModelResult[]
+}
+
+export interface IntentBenchProgress {
+  done: number
+  total: number
+  modelId: string
+}
+
+export interface IntentRouterApi {
+  snapshot(): Promise<IpcResult<IntentRouterSnapshot>>
+  saveConfig(input: IntentRouterConfigInput): Promise<IpcResult<IntentRouterSnapshot>>
+  testOnce(modelId: string, prompt: string): Promise<IpcResult<IntentTestResult>>
+  benchmark(modelIds: string[], repeat: number): Promise<IpcResult<IntentBenchResult>>
+  fetchModels(input: IntentModelEndpointInput): Promise<IpcResult<string[]>>
+  onBenchmarkProgress(listener: (progress: IntentBenchProgress) => void): () => void
+}
+
+const DISPATCH_HIGH = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' } as const
+const DISPATCH_LIGHT = {
+  agent: 'antigravity',
+  model: 'gemini-4-hydrogen',
+  effort: 'medium'
+} as const
+
+/** 默认策略表：沿用 2026-12-03 规划图图 3 的默认选择 */
+export const DEFAULT_INTENTS: IntentPolicy[] = [
+  {
+    id: 'diagnose',
+    label: '根因诊断',
+    description: '未知故障、偶发失败、性能异常，原因不明需要连续试探',
+    executor: 'self',
+    ...DISPATCH_HIGH,
+    note: '上下文不能断，自己连续排查'
+  },
+  {
+    id: 'impact',
+    label: '跨模块影响分析',
+    description: '只读盘点调用链、上下游、谁在用、改动波及范围',
+    executor: 'dispatch',
+    ...DISPATCH_HIGH,
+    note: 'agy 出清单和证据，主 agent 用 Serena 抽查后再下结论'
+  },
+  {
+    id: 'architecture',
+    label: '架构方案与兼容迁移',
+    description: '比较技术方案、定迁移顺序与回滚办法',
+    executor: 'self',
+    ...DISPATCH_HIGH,
+    note: '方案要和用户讨论拍板'
+  },
+  {
+    id: 'review',
+    label: '深度评审',
+    description: '评审代码的并发、事务、权限、跨模块契约问题',
+    executor: 'dispatch',
+    ...DISPATCH_HIGH,
+    note: 'agy 独立评审当第二意见，主 agent 复核高危项再汇总'
+  },
+  {
+    id: 'explain',
+    label: '解释实现',
+    description: '只读读码，解释类、模块、功能是怎么实现的',
+    executor: 'dispatch',
+    ...DISPATCH_LIGHT,
+    note: '读码量大、结果容易核对'
+  },
+  {
+    id: 'implement',
+    label: '明确范围的实现',
+    description: '按明确的验收标准修改或新增功能',
+    executor: 'dispatch',
+    ...DISPATCH_HIGH,
+    note: '须有验收标准；预计改 3 个以上文件才派'
+  },
+  {
+    id: 'unittest',
+    label: '编写单元测试',
+    description: '新增或修复测试，业务代码不动',
+    executor: 'dispatch',
+    ...DISPATCH_HIGH,
+    note: '以测试跑通为验收证据'
+  },
+  {
+    id: 'runChecks',
+    label: '执行测试、构建或静态检查',
+    description: '按步骤跑指定的测试、构建或 lint，汇报通过项与退出码',
+    executor: 'dispatch',
+    ...DISPATCH_LIGHT,
+    note: '长跑或日志很长才派，几十秒能跑完的自己跑'
+  },
+  {
+    id: 'tidy',
+    label: '轻量整理',
+    description: '写摘要、提交说明、标题、交接清单',
+    executor: 'self',
+    ...DISPATCH_LIGHT,
+    note: '太小，冷启动一个 agy 会话不值'
+  }
+]
+
+/** 默认批量测试集：每类两三条，外加闲聊与操作指令 */
+export const DEFAULT_TEST_CASES: IntentTestCase[] = [
+  { expected: 'diagnose', prompt: '反代偶尔返回 502，日志里看不出规律，帮我查一下到底什么原因' },
+  { expected: 'diagnose', prompt: '最近账号列表页打开特别慢，以前不这样，帮我找找卡在哪' },
+  {
+    expected: 'impact',
+    prompt:
+      '我想改 AccountDbRow 的 credentialId 字段类型，先帮我看看都有哪些地方在用、会波及哪些模块'
+  },
+  {
+    expected: 'impact',
+    prompt: '梳理一下 localAdminClient 的上下游，谁在调它，它又依赖了哪些接口'
+  },
+  {
+    expected: 'architecture',
+    prompt: '账号库想从 SQLite 换成支持多机同步的方案，帮我比较几种做法，顺便想好迁移和回滚'
+  },
+  {
+    expected: 'architecture',
+    prompt: 'kiro-rs 的凭据刷新要不要拆成独立进程？给我几个方案对比一下利弊'
+  },
+  {
+    expected: 'review',
+    prompt: '帮我深度评审一下 accountStoreCoordinator 的并发写入逻辑，看有没有竞态和事务问题'
+  },
+  { expected: 'review', prompt: '评审这次 Admin API 的权限校验改动，重点看跨模块契约有没有被破坏' },
+  { expected: 'explain', prompt: '解释一下 kiro-rs 的号池调度是怎么实现的，从请求进来到选中账号' },
+  { expected: 'explain', prompt: 'Serena 页面的服务状态是怎么采集出来的？给我讲讲这块代码' },
+  {
+    expected: 'implement',
+    prompt: '按这个验收标准实现：设置页加一个开关控制托盘图标显示，关掉后托盘消失，重启保持'
+  },
+  {
+    expected: 'implement',
+    prompt: '给 Qoder 反代加上按账号限速，每个账号每分钟最多 20 次，超了排队，要有单元测试'
+  },
+  {
+    expected: 'unittest',
+    prompt: '给 readKiroRsConnection 补单元测试，覆盖缺 adminApiKey 和端口缺省两种情况'
+  },
+  {
+    expected: 'unittest',
+    prompt: 'kiroRsProcess.test.ts 有两个用例挂了，帮我把测试修好，业务代码别动'
+  },
+  {
+    expected: 'runChecks',
+    prompt: '把 proxy-rs 的 typecheck、lint 和单元测试全跑一遍，告诉我哪些没过'
+  },
+  {
+    expected: 'runChecks',
+    prompt: '跑一下 kiro-rs-src 的 cargo test --no-default-features，把失败的用例和退出码报给我'
+  },
+  { expected: 'tidy', prompt: '帮我把今天这几个提交整理成一段提交说明' },
+  { expected: 'tidy', prompt: '把上面的讨论总结成一份交接清单' },
+  { expected: INTENT_OTHER, prompt: '好的，继续' },
+  { expected: INTENT_OTHER, prompt: '现在几点了' },
+  { expected: INTENT_OTHER, prompt: '帮我把 Magpie 的默认模型切到 Opus' }
+]
+
+export function defaultIntentRouterConfig(): IntentRouterConfig {
+  return {
+    version: 1,
+    enabled: true,
+    port: INTENT_ROUTER_DEFAULT_PORT,
+    activeModelId: null,
+    timeoutMs: 6_000,
+    maxTokens: 300,
+    minConfidence: 0.6,
+    minPromptChars: 8,
+    models: [],
+    intents: DEFAULT_INTENTS.map((item) => ({ ...item })),
+    testCases: DEFAULT_TEST_CASES.map((item) => ({ ...item }))
+  }
+}

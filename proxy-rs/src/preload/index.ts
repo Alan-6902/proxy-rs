@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { SERENA_CHANNEL, type SerenaApi } from '../shared/serena'
+import {
+  INTENT_ROUTER_CHANNEL,
+  INTENT_ROUTER_EVENT,
+  type IntentBenchProgress,
+  type IntentRouterApi
+} from '../shared/intentRouter'
 import { electronAPI } from '@electron-toolkit/preload'
 import { IPC, IPC_EVENT } from '../shared/ipcChannels'
 import { KSK_AUTOMATION_CHANNEL } from '../shared/kskAutomation'
@@ -52,6 +58,21 @@ const api: KiroApi = {
     execute: (id) => ipcRenderer.invoke(SERENA_CHANNEL.execute, id),
     setExempt: (id, exempt) => ipcRenderer.invoke(SERENA_CHANNEL.setExempt, id, exempt)
   } satisfies SerenaApi,
+  intentRouter: {
+    snapshot: () => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.snapshot),
+    saveConfig: (input) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.saveConfig, input),
+    testOnce: (modelId, prompt) =>
+      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.testOnce, modelId, prompt),
+    benchmark: (modelIds, repeat) =>
+      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.benchmark, modelIds, repeat),
+    fetchModels: (input) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.fetchModels, input),
+    onBenchmarkProgress: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, progress: IntentBenchProgress): void =>
+        listener(progress)
+      ipcRenderer.on(INTENT_ROUTER_EVENT.benchmarkProgress, handler)
+      return () => ipcRenderer.removeListener(INTENT_ROUTER_EVENT.benchmarkProgress, handler)
+    }
+  } satisfies IntentRouterApi,
   // 打开外部链接
   openExternal: (url: string): void => {
     ipcRenderer.send(IPC_EVENT.openExternal, url)
@@ -882,8 +903,7 @@ const api: KiroApi = {
     to: string,
     overrideSmtp?: CommonSmtpConfig
   ): Promise<IpcResult<{ success: boolean; source?: string }>> =>
-    ipcRenderer.invoke(COMMON_SMTP_CHANNEL.sendTestEmail, to, overrideSmtp),
-
+    ipcRenderer.invoke(COMMON_SMTP_CHANNEL.sendTestEmail, to, overrideSmtp)
 }
 
 // Use `contextBridge` APIs to expose Electron APIs to

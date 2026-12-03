@@ -11,7 +11,6 @@ import {
   INTENT_OTHER,
   INTENT_EVENT_PROMPT_CHARS,
   INTENT_EVENT_RETENTION_DAYS,
-  INTENT_EXECUTORS,
   INTENT_ROUTER_BENCH_MAX_REPEAT,
   INTENT_ROUTER_BODY_LIMIT,
   INTENT_ROUTER_ENDPOINT_FILE,
@@ -539,12 +538,7 @@ export class IntentRouterService {
     } catch (error) {
       throw new IntentRouterError((error as Error).message)
     }
-    const where =
-      checked.executor === 'dispatch'
-        ? `派给 ${checked.agent}${checked.model ? `（${[checked.model, checked.effort].filter(Boolean).join(' ')}）` : ''}`
-        : checked.executor === 'self'
-          ? '自己做'
-          : '先问'
+    const where = `${checked.agent}${checked.model ? `（${[checked.model, checked.effort].filter(Boolean).join(' ')}）` : ''}`
     this.changeIntents(
       'executor',
       `「${suggestion.intentLabel}」改为${where}：${suggestion.detail}`,
@@ -1028,8 +1022,6 @@ export function parseProposalRequest(value: unknown): IntentProposalRequest {
 export function parseTarget(value: IntentTarget): IntentTarget {
   const raw = value as Partial<IntentTarget> | null
   if (!raw) throw new IntentRouterError('目标无效')
-  if (!(INTENT_EXECUTORS as readonly string[]).includes(raw.executor as string))
-    throw new IntentRouterError('执行方式无效')
   if (!(INTENT_AGENTS as readonly string[]).includes(raw.agent as string))
     throw new IntentRouterError('执行者无效')
   if (!(INTENT_EFFORTS as readonly string[]).includes(raw.effort as string))
@@ -1037,7 +1029,6 @@ export function parseTarget(value: IntentTarget): IntentTarget {
   const model = typeof raw.model === 'string' ? raw.model.trim().slice(0, 200) : ''
   if (raw.effort && !model) throw new IntentRouterError('指定强度时必须指定模型')
   return {
-    executor: raw.executor as IntentTarget['executor'],
     agent: raw.agent as IntentAgent,
     model,
     effort: raw.effort as string

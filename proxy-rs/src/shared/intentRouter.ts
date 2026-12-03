@@ -95,7 +95,6 @@ export interface IntentDiscoveredSource {
 
 export type IntentProtocol = 'anthropic' | 'openai'
 export type IntentKeySource = 'kiroConfig' | 'manual' | 'none'
-export type IntentExecutor = 'self' | 'dispatch' | 'ask'
 export type IntentScale = 'small' | 'large'
 export type IntentDecision = 'self' | 'dispatch' | 'ask' | 'none'
 /** 发起请求的宿主；建议文本与「派给自己」的判断要用 */
@@ -104,12 +103,22 @@ export type IntentHost = 'claude' | 'codex' | 'cursor' | 'kiro' | 'unknown'
 export const INTENT_HOSTS: readonly IntentHost[] = ['claude', 'codex', 'cursor', 'kiro', 'unknown']
 export const INTENT_PROTOCOLS: readonly IntentProtocol[] = ['anthropic', 'openai']
 export const INTENT_KEY_SOURCES: readonly IntentKeySource[] = ['kiroConfig', 'manual', 'none']
-export const INTENT_EXECUTORS: readonly IntentExecutor[] = ['self', 'dispatch', 'ask']
 /** Orca worker-start --agent 可选值里常用的几个 */
 export const INTENT_AGENTS = ['antigravity', 'codex', 'claude', 'cursor'] as const
 /** Orca worker-start --effort 可选值；空串表示不指定 */
 export const INTENT_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 export type IntentAgent = (typeof INTENT_AGENTS)[number]
+
+/**
+ * 策略表模型下拉的预置清单（Orca 不提供模型列表，--model 收各家原生 id）。
+ * 清单外的模型在页面上选「自定义」手填；空串表示用 agent 自己的默认模型。
+ */
+export const INTENT_AGENT_MODELS: Record<IntentAgent, readonly string[]> = {
+  antigravity: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'],
+  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra'],
+  claude: ['claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5'],
+  cursor: []
+}
 
 /** 宿主自身对应的 Orca agent id：派给自己没有意义 */
 export const HOST_AGENT: Record<IntentHost, IntentAgent | null> = {
@@ -143,7 +152,7 @@ export interface IntentPolicy {
   label: string
   /** 给识别模型看的说明，也是页面上的说明 */
   description: string
-  executor: IntentExecutor
+  /** 执行者：等于当前会话的宿主就在当前会话做，否则经 Orca 派给它 */
   agent: IntentAgent
   model: string
   effort: string
@@ -186,7 +195,7 @@ export interface IntentExample {
  * 配置版本。老版本读入时只补一次该版本新增的默认意图与测试用例，
  * 之后用户删掉也不会再被加回来。
  */
-export const INTENT_ROUTER_CONFIG_VERSION = 3
+export const INTENT_ROUTER_CONFIG_VERSION = 4
 
 /** 各版本新增的默认意图 id */
 export const INTENT_ADDED_IN_VERSION: Record<number, string[]> = {
@@ -435,7 +444,6 @@ export interface IntentStats {
 
 /** 执行者目标：直接写进策略表的那一部分 */
 export interface IntentTarget {
-  executor: IntentExecutor
   agent: IntentAgent
   model: string
   effort: string
@@ -625,8 +633,9 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     label: '根因诊断',
     description:
       '定位未知故障、偶发失败或性能异常。跑测或看日志是线索，交付是根因、证据和修复方向。',
-    executor: 'self',
-    ...DISPATCH_HIGH,
+    agent: 'claude',
+    model: '',
+    effort: '',
     note: '上下文不能断，自己连续排查'
   },
   {
@@ -634,7 +643,6 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     label: '跨模块影响分析',
     description:
       '只读盘点跨模块调用链、上下游依赖、消费者与测试，交付影响清单和证据，范围止于说明哪些地方受影响。',
-    executor: 'dispatch',
     ...DISPATCH_HIGH,
     note: 'agy 出清单和证据，主 agent 用 Serena 抽查后再下结论'
   },
@@ -643,8 +651,9 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     label: '架构方案与兼容迁移',
     description:
       '比较方案、选定策略、制定迁移顺序和回滚步骤，或实际实施跨模块重构、接口契约变更。交付是方案或实现。',
-    executor: 'self',
-    ...DISPATCH_HIGH,
+    agent: 'claude',
+    model: '',
+    effort: '',
     note: '方案要和用户讨论拍板'
   },
   {
@@ -652,7 +661,6 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     label: '深度评审',
     description:
       '审查并发、事务、权限或跨模块契约的正确性，判断能否合入并指出具体缺陷。短 diff 也可属于深度评审。',
-    executor: 'dispatch',
     ...DISPATCH_HIGH,
     note: 'agy 独立评审当第二意见，主 agent 复核高危项再汇总'
   },
@@ -660,7 +668,6 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     id: 'explain',
     label: '解释实现',
     description: '只读阅读代码并解释单个类、模块或功能如何工作。交付是实现说明和行为边界。',
-    executor: 'dispatch',
     ...DISPATCH_LIGHT,
     note: '读码量大、结果容易核对'
   },
@@ -669,7 +676,6 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     label: '明确范围的实现',
     description:
       '根据明确验收标准修改或新增功能，可以顺带补测。交付包括业务实现改动，范围不涉及跨模块迁移或未知根因。',
-    executor: 'dispatch',
     ...DISPATCH_HIGH,
     note: '须有验收标准；预计改 3 个以上文件才派'
   },
@@ -677,7 +683,6 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     id: 'unittest',
     label: '编写单元测试',
     description: '主要交付新增、修复或完善测试代码和断言，业务实现保持原样。',
-    executor: 'dispatch',
     ...DISPATCH_HIGH,
     note: '以测试跑通为验收证据'
   },
@@ -686,7 +691,6 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     label: '执行测试、构建或静态检查',
     description:
       '用户本人要求只按指定步骤执行测试、构建、接口联调或静态检查，或按给定日志汇报通过项、失败项和退出码。不属于此类：系统自动发出的编排唤醒消息（如 You have N orchestration message / orca orchestration check）和后台任务进度通知（如 <task-notification> / Monitor event）。',
-    executor: 'dispatch',
     ...DISPATCH_LIGHT,
     note: '长跑或日志很长才派，几十秒能跑完的自己跑'
   },
@@ -695,7 +699,6 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     label: '桌面界面操作',
     description:
       '操作本机 macOS 桌面应用或外部浏览器窗口：点击、输入、读取界面状态、截图核对；只有 CLI、接口或文件做不到时才算',
-    executor: 'dispatch',
     agent: 'codex',
     model: '',
     effort: '',
@@ -707,8 +710,9 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
     label: '轻量整理',
     description:
       '用户本人要求仅根据给定事实写简短摘要、提交说明、标题或交接清单，范围限定于已有信息。不属于此类：系统自动发出的消息（后台任务完成通知、用户离开时自动生成的会话回顾、环境变更提示），以及对上文结论的追问或确认（如“已经修复了对吧”“所以是 X 导致的是吧”）。',
-    executor: 'self',
-    ...DISPATCH_LIGHT,
+    agent: 'claude',
+    model: '',
+    effort: '',
     note: '太小，冷启动一个 agy 会话不值'
   }
 ]

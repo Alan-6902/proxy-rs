@@ -6,8 +6,6 @@ import {
   DEFAULT_INTENTS,
   DEFAULT_TEST_CASES,
   INTENT_AGENTS,
-  INTENT_EFFORTS,
-  INTENT_EXECUTORS,
   INTENT_KEY_SOURCES,
   INTENT_OTHER,
   INTENT_PROTOCOLS,
@@ -19,7 +17,6 @@ import {
   type IntentBenchResult,
   type IntentDiscoveredModel,
   type IntentDiscoveredSource,
-  type IntentExecutor,
   type IntentKeySource,
   type IntentModelEndpointInput,
   type IntentModelEndpointView,
@@ -35,7 +32,7 @@ import {
 import { EvolveTab } from './intentRouter/IntentRouterEvolve'
 import { RecentPanel, StatsPanel } from './intentRouter/IntentRouterStats'
 import { ms, recentVersion, type Translate } from './intentRouter/format'
-import { Section } from './intentRouter/parts'
+import { ModelPicker, Section } from './intentRouter/parts'
 
 type Tab = 'service' | 'models' | 'policies' | 'bench' | 'evolve'
 
@@ -808,13 +805,11 @@ function PoliciesTab({
         <table className="w-full min-w-[60rem] text-left text-xs">
           <thead className="text-muted-foreground">
             <tr>
-              {['colIntent', 'colExecutor', 'colAgent', 'colModel', 'colEffort', 'colNote'].map(
-                (key) => (
-                  <th key={key} className="py-1 pr-2 font-medium">
-                    {s(key)}
-                  </th>
-                )
-              )}
+              {['colIntent', 'colAgent', 'colModel', 'colNote'].map((key) => (
+                <th key={key} className="py-1 pr-2 font-medium">
+                  {s(key)}
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
@@ -836,12 +831,11 @@ function PoliciesTab({
                 </td>
                 <td className="w-[9rem] py-2 pr-2">
                   <Select
-                    value={item.executor}
-                    options={INTENT_EXECUTORS.map((value) => ({
-                      value,
-                      label: s(`executor.${value}`)
-                    }))}
-                    onChange={(value) => update(index, { executor: value as IntentExecutor })}
+                    value={item.agent}
+                    options={INTENT_AGENTS.map((value) => ({ value, label: value }))}
+                    onChange={(value) =>
+                      update(index, { agent: value as IntentAgent, model: '', effort: '' })
+                    }
                   />
                   <label className="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
                     <input
@@ -854,28 +848,15 @@ function PoliciesTab({
                     {s('dispatchSmall')}
                   </label>
                 </td>
-                <td className="w-[8rem] py-2 pr-2">
-                  <Select
-                    value={item.agent}
-                    options={INTENT_AGENTS.map((value) => ({ value, label: value }))}
-                    onChange={(value) => update(index, { agent: value as IntentAgent })}
-                  />
-                </td>
-                <td className="w-[10rem] py-2 pr-2">
-                  <Input
-                    className="h-8 text-xs"
-                    value={item.model}
-                    onChange={(event) => update(index, { model: event.target.value })}
-                  />
-                </td>
-                <td className="w-[7rem] py-2 pr-2">
-                  <Select
-                    value={item.effort}
-                    options={INTENT_EFFORTS.map((value) => ({
-                      value,
-                      label: value || s('effortNone')
-                    }))}
-                    onChange={(value) => update(index, { effort: value })}
+                <td className="w-[12rem] py-2 pr-2">
+                  <ModelPicker
+                    key={`${item.id}:${item.agent}`}
+                    agent={item.agent}
+                    model={item.model}
+                    effort={item.effort}
+                    s={s}
+                    compact
+                    onChange={(patch) => update(index, patch)}
                   />
                 </td>
                 <td className="py-2">

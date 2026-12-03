@@ -60,11 +60,6 @@ export const intentRouterZh = {
     ask: '先问用户',
     none: '不注入'
   },
-  executor: {
-    self: '自己做',
-    dispatch: '经 Orca 派发',
-    ask: '先问用户'
-  },
   sourcesTitle: '可用来源',
   sourcesHelp:
     '自动探测本服务的三个反代（端口与密钥取自 kiro-rs 配置）和 Magpie 网关。点模型直接添加为识别端点，已添加的点一下设为当前。agy / Antigravity 模型已排除。',
@@ -116,12 +111,13 @@ export const intentRouterZh = {
     large: '大'
   },
   policiesHelp:
-    '每类意图的建议执行方式。识别模型只看「名称」和「说明」；「条件」会写进给主 agent 的建议里。',
+    '每类意图交给哪个执行者：执行者就是当前会话的宿主就在当前会话做，否则经 Orca 派给它（置信度低、规模小、不在 Orca 时仍在当前会话做）。识别模型只看「名称」和「说明」；「条件」会写进给主 agent 的建议里。',
   colIntent: '意图',
-  colExecutor: '执行方式',
   colAgent: '执行者',
-  colModel: '模型',
-  colEffort: '强度',
+  colModel: '模型 · 强度',
+  modelDefault: '默认（不指定）',
+  modelCustom: '自定义…',
+  modelCustomPlaceholder: '输入模型 id',
   colNote: '条件',
   effortNone: '不指定',
   dispatchSmall: '规模小也派',
@@ -220,7 +216,6 @@ export const intentRouterZh = {
     rewrite: '改写描述'
   },
   samples: '相关样本',
-  executorLabel: '执行方式',
   agentLabel: '执行者',
   modelLabel: '模型',
   effortLabel: '强度',
@@ -336,11 +331,6 @@ export const intentRouterEn: IntentRouterStrings = {
     ask: 'Ask user',
     none: 'Nothing'
   },
-  executor: {
-    self: 'Do it yourself',
-    dispatch: 'Dispatch via Orca',
-    ask: 'Ask the user'
-  },
   sourcesTitle: 'Available sources',
   sourcesHelp:
     "Probes this app's three proxies (ports and key from the kiro-rs config) and the Magpie gateway. Click a model to add it as an endpoint; click an added one to make it active. agy / Antigravity models are excluded.",
@@ -393,12 +383,13 @@ export const intentRouterEn: IntentRouterStrings = {
     large: 'Large'
   },
   policiesHelp:
-    'How each intent should be handled. The classifier sees only name and description; the condition goes into the advice.',
+    'Which agent each intent goes to: the current session handles it when the agent is its own host, otherwise it is dispatched via Orca (low confidence, small scale or no Orca keep it in the session). The classifier sees only name and description; the condition goes into the advice.',
   colIntent: 'Intent',
-  colExecutor: 'Handling',
   colAgent: 'Agent',
-  colModel: 'Model',
-  colEffort: 'Effort',
+  colModel: 'Model · effort',
+  modelDefault: 'Default (not set)',
+  modelCustom: 'Custom…',
+  modelCustomPlaceholder: 'Model id',
   colNote: 'Condition',
   effortNone: 'Default',
   dispatchSmall: 'Dispatch small tasks too',
@@ -501,7 +492,6 @@ export const intentRouterEn: IntentRouterStrings = {
     rewrite: 'Rewrite'
   },
   samples: 'Samples',
-  executorLabel: 'Mode',
   agentLabel: 'Agent',
   modelLabel: 'Model',
   effortLabel: 'Effort',

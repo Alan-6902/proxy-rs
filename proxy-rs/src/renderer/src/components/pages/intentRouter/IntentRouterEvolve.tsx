@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Bot, Check, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react'
-import { Badge, Button, Input, Select } from '../../ui'
+import { Badge, Button, Select } from '../../ui'
 import {
   INTENT_AGENTS,
-  INTENT_EFFORTS,
-  INTENT_EXECUTORS,
   type IntentAgent,
   type IntentEvolveSnapshot,
   type IntentPolicy,
@@ -14,7 +12,7 @@ import {
   type IntentTarget
 } from '../../../../../shared/intentRouter'
 import { dateTime, type Translate } from './format'
-import { Section } from './parts'
+import { ModelPicker, Section } from './parts'
 
 interface WorkerDraft {
   agent: IntentAgent
@@ -34,35 +32,28 @@ function TargetEditor({
 }): React.JSX.Element {
   const set = (patch: Partial<IntentTarget>): void => onChange({ ...value, ...patch })
   return (
-    <div className="grid gap-2 sm:grid-cols-4">
-      <label className="space-y-1 text-xs">
-        <span className="text-muted-foreground">{s('executorLabel')}</span>
-        <Select
-          value={value.executor}
-          options={INTENT_EXECUTORS.map((item) => ({ value: item, label: s(`executor.${item}`) }))}
-          onChange={(executor) => set({ executor: executor as IntentTarget['executor'] })}
-        />
-      </label>
+    <div className="grid gap-2 sm:grid-cols-2">
       <label className="space-y-1 text-xs">
         <span className="text-muted-foreground">{s('agentLabel')}</span>
         <Select
           value={value.agent}
           options={INTENT_AGENTS.map((item) => ({ value: item, label: item }))}
-          onChange={(agent) => set({ agent: agent as IntentAgent })}
+          onChange={(agent) => set({ agent: agent as IntentAgent, model: '', effort: '' })}
         />
       </label>
-      <label className="space-y-1 text-xs">
-        <span className="text-muted-foreground">{s('modelLabel')}</span>
-        <Input value={value.model} onChange={(event) => set({ model: event.target.value })} />
-      </label>
-      <label className="space-y-1 text-xs">
-        <span className="text-muted-foreground">{s('effortLabel')}</span>
-        <Select
-          value={value.effort}
-          options={INTENT_EFFORTS.map((item) => ({ value: item, label: item || s('effortNone') }))}
-          onChange={(effort) => set({ effort })}
+      <div className="space-y-1 text-xs">
+        <span className="text-muted-foreground">
+          {s('modelLabel')} · {s('effortLabel')}
+        </span>
+        <ModelPicker
+          key={value.agent}
+          agent={value.agent}
+          model={value.model}
+          effort={value.effort}
+          s={s}
+          onChange={set}
         />
-      </label>
+      </div>
     </div>
   )
 }
@@ -132,7 +123,6 @@ function ProposalDiff({
   const fields: Array<keyof IntentPolicy> = [
     'label',
     'description',
-    'executor',
     'agent',
     'model',
     'effort',
@@ -290,30 +280,28 @@ export function EvolveTab({
                 value={worker.agent}
                 options={INTENT_AGENTS.map((item) => ({ value: item, label: item }))}
                 onChange={(agent) =>
-                  setWorker((current) => ({ ...current, agent: agent as IntentAgent }))
+                  setWorker((current) => ({
+                    ...current,
+                    agent: agent as IntentAgent,
+                    model: '',
+                    effort: ''
+                  }))
                 }
               />
             </label>
-            <label className="space-y-1 text-xs">
-              <span className="text-muted-foreground">{s('modelLabel')}</span>
-              <Input
-                value={worker.model}
-                onChange={(event) =>
-                  setWorker((current) => ({ ...current, model: event.target.value }))
-                }
+            <div className="space-y-1 text-xs lg:col-span-2">
+              <span className="text-muted-foreground">
+                {s('modelLabel')} · {s('effortLabel')}
+              </span>
+              <ModelPicker
+                key={worker.agent}
+                agent={worker.agent}
+                model={worker.model}
+                effort={worker.effort}
+                s={s}
+                onChange={(patch) => setWorker((current) => ({ ...current, ...patch }))}
               />
-            </label>
-            <label className="space-y-1 text-xs">
-              <span className="text-muted-foreground">{s('effortLabel')}</span>
-              <Select
-                value={worker.effort}
-                options={INTENT_EFFORTS.map((item) => ({
-                  value: item,
-                  label: item || s('effortNone')
-                }))}
-                onChange={(effort) => setWorker((current) => ({ ...current, effort }))}
-              />
-            </label>
+            </div>
             <div className="sm:col-span-2 lg:col-span-5">
               <Button
                 size="sm"

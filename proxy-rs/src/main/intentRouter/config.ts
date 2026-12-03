@@ -7,7 +7,6 @@ import {
   INTENT_EFFORTS,
   INTENT_EVENT_PROMPT_CHARS,
   INTENT_EXAMPLE_LIMIT,
-  INTENT_EXECUTORS,
   INTENT_KEY_SOURCES,
   INTENT_OTHER,
   INTENT_PROTOCOLS,
@@ -102,7 +101,6 @@ function policy(raw: IntentPolicy): IntentPolicy {
     id: id(raw.id, 'intent.id'),
     label: text(raw.label, 'intent.label', 80),
     description: text(raw.description, 'intent.description', 400),
-    executor: oneOf(raw.executor, INTENT_EXECUTORS, 'intent.executor'),
     agent: oneOf<IntentAgent>(raw.agent, INTENT_AGENTS, 'intent.agent'),
     model: text(raw.model, 'intent.model', 200),
     effort: oneOf(raw.effort, INTENT_EFFORTS, 'intent.effort'),
@@ -256,6 +254,14 @@ function migrate(
   let intents = parsed.intents
   let testCases = parsed.testCases
   if (Array.isArray(intents)) {
+    // 版本 4 去掉了「执行方式」：原来「自己做」的策略在 Claude Code 里就是 Claude 自己，
+    // 换算成执行者 claude、不指定模型；派发和先问保留原执行者
+    if (from < 4)
+      intents = intents.map((item) => {
+        const legacy = item as IntentPolicy & { executor?: string }
+        if (legacy?.executor !== 'self') return item
+        return { ...item, agent: 'claude', model: '', effort: '' }
+      })
     intents = intents.map((item) => {
       const fresh = item?.id ? defaultsById.get(item.id) : undefined
       const stale = replaced.some((table) => table[item?.id] === item?.description)

@@ -10,11 +10,13 @@ import {
   DEFAULT_INTENTS,
   DEFAULT_TEST_CASES,
   INTENT_DESCRIPTIONS_REPLACED_IN_VERSION,
+  INTENT_ROUTER_CONFIG_VERSION,
   INTENT_ROUTER_HOME_SEGMENTS,
   INTENT_ROUTER_TOKEN_HEADER,
   MAGPIE_DEFAULT_ADDR,
   defaultIntentRouterConfig,
   type IntentClassification,
+  type IntentFeedbackEvent,
   type IntentRouteEvent
 } from '../../src/shared/intentRouter'
 import {
@@ -41,6 +43,7 @@ import {
   skipReason
 } from '../../src/main/intentRouter/advice'
 import { percentile, summarize } from '../../src/main/intentRouter/benchmark'
+import { computeSuggestions } from '../../src/main/intentRouter/evolve'
 import { IntentRouterService, parseRouteRequest } from '../../src/main/intentRouter/service'
 import type { OrcaClient, OrcaTaggedTask } from '../../src/main/intentRouter/orca'
 
@@ -126,6 +129,36 @@ describe('配置校验', () => {
     expect(byId.get('tidy')).toContain('不属于此类')
   })
 
+  it('版本 3 配置里「自己做」的意图迁成 claude 执行，其余去掉执行方式', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
+    const intents = DEFAULT_INTENTS.map((item) =>
+      item.id === 'diagnose'
+        ? {
+            ...item,
+            agent: 'antigravity',
+            model: 'gemini-4-neon',
+            effort: 'high',
+            executor: 'self'
+          }
+        : { ...item, executor: 'dispatch' }
+    )
+    writeFileSync(
+      join(dir, 'intent-router.json'),
+      JSON.stringify({ version: 3, intents, testCases: DEFAULT_TEST_CASES, models: [] })
+    )
+    const loaded = loadIntentConfig(dir)
+    expect(loaded.version).toBe(INTENT_ROUTER_CONFIG_VERSION)
+    expect(loaded.intents.find((item) => item.id === 'diagnose')).toMatchObject({
+      agent: 'claude',
+      model: '',
+      effort: ''
+    })
+    for (const item of loaded.intents) expect(item).not.toHaveProperty('executor')
+    expect(loaded.intents.find((item) => item.id === 'explain')?.agent).toBe(
+      DEFAULT_INTENTS.find((item) => item.id === 'explain')?.agent
+    )
+  })
+
   it('老版本配置只补一次新版本的默认意图与测试用例', () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
     const file = join(dir, 'intent-router.json')
@@ -136,7 +169,7 @@ describe('配置校验', () => {
       JSON.stringify({ version: 1, intents: legacyIntents, testCases: legacyCases, models: [] })
     )
     const upgraded = loadIntentConfig(dir)
-    expect(upgraded.version).toBe(3)
+    expect(upgraded.version).toBe(INTENT_ROUTER_CONFIG_VERSION)
     expect(upgraded.intents.map((item) => item.id)).toEqual(
       DEFAULT_INTENTS.map((item) => item.id)
         .filter((id) => id !== 'desktopGui')
@@ -273,19 +306,29 @@ describe('决策与降级', () => {
         ...inOrca,
         host: 'codex'
       })
-    ).toMatchObject({ decision: 'self', downgrade: expect.stringContaining('当前宿主') })
+    ).toMatchObject({ decision: 'self', agent: 'codex', downgrade: null })
   })
 
-  it('策略为自己做、先问用户、其他时分别处理', () => {
+  it('执行者是当前宿主时在当前会话做，换个宿主就派发', () => {
+    // diagnose 的执行者是 claude：Claude Code 里直接做，不算降级
     expect(
-      decideFromClassification(config, classified({ intent: 'diagnose' }), inOrca).decision
-    ).toBe('self')
-    const askIntents = DEFAULT_INTENTS.map((item) =>
-      item.id === 'explain' ? { ...item, executor: 'ask' as const } : item
-    )
-    const ask = decideFromClassification({ ...config, intents: askIntents }, classified({}), inOrca)
-    expect(ask.decision).toBe('ask')
-    expect(ask.text).toContain('结构化询问')
+      decideFromClassification(config, classified({ intent: 'diagnose' }), inOrca)
+    ).toMatchObject({ decision: 'self', agent: 'claude', downgrade: null })
+    // 同一类意图在 Codex 会话里派给 claude
+    expect(
+      decideFromClassification(config, classified({ intent: 'diagnose' }), {
+        ...inOrca,
+        host: 'codex'
+      })
+    ).toMatchObject({ decision: 'dispatch', agent: 'claude' })
+    // 不在 Orca 时仍降级为当前会话做
+    expect(
+      decideFromClassification(config, classified({ intent: 'diagnose' }), {
+        ...inOrca,
+        host: 'codex',
+        inOrca: false
+      })
+    ).toMatchObject({ decision: 'self', downgrade: expect.stringContaining('不在 Orca') })
     const other = decideFromClassification(config, classified({ intent: 'other' }), inOrca)
     expect(other).toMatchObject({ decision: 'none', text: '' })
   })
@@ -829,9 +872,8 @@ describe('服务与 hook 端到端', () => {
       expect(learned.advice).toMatchObject({ decision: 'dispatch', learned: true })
       const evolve = service.evolve()
       const suggestion = evolve.suggestions.find((item) => item.id === 'executor:explain:codex')
-      expect(suggestion?.target).toMatchObject({ executor: 'dispatch', agent: 'codex' })
+      expect(suggestion?.target).toMatchObject({ agent: 'codex' })
       const applied = service.applySuggestion('executor:explain:codex', {
-        executor: 'dispatch',
         agent: 'codex',
         model: 'gpt-6.2-sol',
         effort: 'high'
@@ -958,6 +1000,43 @@ describe('服务与 hook 端到端', () => {
       const items = service.snapshot().recent
       expect(items.find((item) => item.id === id)?.feedback).toContain('answer')
       expect(items.find((item) => item.id === second)?.feedback).toEqual(['answer', 'dispatched'])
+    })
+  })
+})
+
+describe('进化建议的执行者换算', () => {
+  const event = (id: string, host: 'codex' | 'claude'): IntentRouteEvent => ({
+    type: 'route',
+    id,
+    at: 1,
+    host,
+    session: 's',
+    inOrca: true,
+    prompt: `解释 ${id}`,
+    skip: null,
+    decision: 'ask',
+    intent: 'explain',
+    confidence: 0.7,
+    scale: 'large',
+    agent: 'antigravity',
+    model: '',
+    effort: '',
+    downgrade: null,
+    explicit: false,
+    learned: false,
+    latencyMs: 1,
+    modelLabel: null
+  })
+  const answer = (id: string): IntentFeedbackEvent[] => [
+    { type: 'feedback', id, at: 2, kind: 'answer', source: 'command', choice: 'self' }
+  ]
+
+  it('「自己做」按那次会话的宿主换算成 agent', () => {
+    const routes = ['a', 'b', 'c'].map((id) => event(id, 'codex'))
+    const suggestions = computeSuggestions(routes, answer, DEFAULT_INTENTS)
+    expect(suggestions.find((item) => item.kind === 'executor')).toMatchObject({
+      id: 'executor:explain:codex',
+      target: { agent: 'codex', model: '', effort: '' }
     })
   })
 })

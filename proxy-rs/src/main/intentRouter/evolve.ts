@@ -1,12 +1,15 @@
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  HOST_AGENT,
   INTENT_ROUTER_PREVIEW_CHARS,
+  type IntentAgent,
   type IntentChoice,
   type IntentEffect,
   type IntentEffectWindow,
   type IntentEvolveRun,
   type IntentFeedbackEvent,
+  type IntentHost,
   type IntentLedgerEntry,
   type IntentPolicy,
   type IntentProposal,
@@ -72,10 +75,19 @@ function preview(prompt: string): string {
     : flat
 }
 
-function currentChoice(policy: IntentPolicy): IntentChoice | 'ask' {
-  if (policy.executor === 'self') return 'self'
-  if (policy.executor === 'ask') return 'ask'
-  return policy.agent
+/** 用户的选择换算成具体 agent：「自己做」就是那次会话的宿主；宿主不是 Orca agent 时无法换算 */
+function agentOfChoice(choice: IntentChoice, host: IntentHost): IntentAgent | null {
+  return choice === 'self' ? HOST_AGENT[host] : choice
+}
+
+/** 一组事件里最常见的宿主 agent */
+function commonHostAgent(events: IntentRouteEvent[]): IntentAgent | null {
+  const counts = new Map<IntentAgent, number>()
+  for (const event of events) {
+    const agent = HOST_AGENT[event.host]
+    if (agent) counts.set(agent, (counts.get(agent) ?? 0) + 1)
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
 }
 
 function labelOf(event: IntentFeedbackEvent[]): string | null {
@@ -86,8 +98,8 @@ function labelOf(event: IntentFeedbackEvent[]): string | null {
 
 /**
  * 从近期事件里算出进化建议：
- * - executor：用户在某类意图上一致地选了别的执行者；
- * - executor（改为先问）：某类意图派发成功率太低；
+ * - executor：用户在某类意图上一致地选了别的执行者（「自己做」按那次会话的宿主换算）；
+ * - executor（改为主 agent）：某类意图派发成功率太低，建议交回最常用的宿主自己做；
  * - rewrite：建议之后频繁被重试/纠正，或标注与识别不一致，意图描述需要改写。
  */
 export function computeSuggestions(
@@ -117,43 +129,36 @@ export function computeSuggestions(
     const policy = byId.get(intent)
     if (!policy) continue
     // 用户的选择
-    const votes = new Map<IntentChoice, { count: number; models: string[]; samples: string[] }>()
+    const votes = new Map<IntentAgent, { count: number; models: string[]; samples: string[] }>()
     let picked = 0
     for (const event of events) {
       const choice = userChoiceOf(feedbackOf(event.id))
       if (!choice) continue
+      const agent = agentOfChoice(choice.choice, event.host)
+      if (!agent) continue
       picked++
-      const entry = votes.get(choice.choice) ?? { count: 0, models: [], samples: [] }
+      const entry = votes.get(agent) ?? { count: 0, models: [], samples: [] }
       entry.count++
       if (choice.model) entry.models.push(choice.model)
       if (entry.samples.length < SAMPLE_LIMIT) entry.samples.push(preview(event.prompt))
-      votes.set(choice.choice, entry)
+      votes.set(agent, entry)
     }
     const top = [...votes.entries()].sort((a, b) => b[1].count - a[1].count)[0]
     if (
       top &&
       picked >= EXECUTOR_MIN_SAMPLES &&
       top[1].count / picked >= EXECUTOR_MIN_RATIO &&
-      top[0] !== currentChoice(policy)
+      top[0] !== policy.agent
     ) {
-      const [choice, entry] = top
-      const sameAgent = choice !== 'self' && choice === policy.agent
-      const target: IntentTarget =
-        choice === 'self'
-          ? { executor: 'self', agent: policy.agent, model: policy.model, effort: policy.effort }
-          : {
-              executor: 'dispatch',
-              agent: choice,
-              model: entry.models.at(-1) ?? (sameAgent ? policy.model : ''),
-              effort: sameAgent ? policy.effort : ''
-            }
+      const [agent, entry] = top
+      const target: IntentTarget = { agent, model: entry.models.at(-1) ?? '', effort: '' }
       suggestions.push({
-        id: `executor:${intent}:${choice}`,
+        id: `executor:${intent}:${agent}`,
         kind: 'executor',
         intent,
         intentLabel: policy.label,
-        title: `「${policy.label}」改为${choice === 'self' ? '自己做' : `派给 ${choice}`}`,
-        detail: `${picked} 次选择里 ${entry.count} 次选了${choice === 'self' ? '自己做' : ` ${choice}`}`,
+        title: `「${policy.label}」改为 ${agent}`,
+        detail: `${picked} 次选择里 ${entry.count} 次选了 ${agent}`,
         samples: entry.samples,
         target
       })
@@ -163,20 +168,22 @@ export function computeSuggestions(
       .map((event) => dispatchStatusOf(feedbackOf(event.id)))
       .filter((status): status is NonNullable<typeof status> => status !== null)
     const ok = results.filter((status) => status === 'succeeded').length
+    const home = commonHostAgent(events)
     if (
-      policy.executor === 'dispatch' &&
+      home &&
+      home !== policy.agent &&
       results.length >= DISPATCH_MIN_RESULTS &&
       ok / results.length < DISPATCH_MIN_SUCCESS
     ) {
       suggestions.push({
-        id: `executor:${intent}:ask`,
+        id: `executor:${intent}:${home}`,
         kind: 'executor',
         intent,
         intentLabel: policy.label,
-        title: `「${policy.label}」派发成功率低，改为先问`,
+        title: `「${policy.label}」派发成功率低，改为主 agent ${home} 自己做`,
         detail: `${results.length} 次派发只成功 ${ok} 次`,
         samples: events.slice(-SAMPLE_LIMIT).map((event) => preview(event.prompt)),
-        target: { executor: 'ask', agent: policy.agent, model: policy.model, effort: policy.effort }
+        target: { agent: home, model: '', effort: '' }
       })
     }
     // 重试与纠正
@@ -218,7 +225,6 @@ export function applyTarget(
     item.id === intent
       ? {
           ...item,
-          executor: target.executor,
           agent: target.agent,
           model: target.model,
           effort: target.effort
@@ -329,7 +335,7 @@ export function buildEvolveSpec(options: {
     '```',
     '',
     '## 要求',
-    '1. 保留每条意图的 id；可以改 label、description、note，以及 executor（self/dispatch/ask）、agent、model、effort、dispatchSmall（布尔，规模小也照常派发，主 agent 自己做不了的任务才开）。effort 非空时 model 必须非空。',
+    '1. 保留每条意图的 id；可以改 label、description、note，以及 agent（等于当前会话宿主就在当前会话做，否则经 Orca 派发）、model、effort、dispatchSmall（布尔，规模小也照常派发，主 agent 自己做不了的任务才开）。effort 非空时 model 必须非空。',
     '2. description 写清这类任务的交付物和边界，并用「不属于此类：…」排除容易混淆的说法；每条不超过 400 字。',
     '3. 不能新增 id 为 other 的意图；不要删除意图，除非证据明确表明它从未被用到且和别的重复。',
     `4. 把完整的新意图表写成 JSON 文件 ${proposalFile}，格式：{"summary":"<一句话说明改了什么、为什么>","intents":[...]}`,

@@ -144,6 +144,12 @@ export function decideFromClassification(
       model: learned.model || preset.model,
       effort: learned.model && learned.model !== preset.model ? '' : preset.effort
     }
+    if (HOST_AGENT[context.host] === learned.choice)
+      return finalize(
+        { ...base, ...target, decision: 'self', learned: true, reason: why },
+        context,
+        policy
+      )
     const blocker = dispatchBlocker(learned.choice, context)
     return finalize(
       blocker
@@ -153,14 +159,10 @@ export function decideFromClassification(
       policy
     )
   }
-  if (policy.executor === 'self') return finalize({ ...base, decision: 'self' }, context, policy)
-  if (policy.executor === 'ask')
-    return finalize(
-      { ...base, decision: 'ask', agent: policy.agent, model: policy.model, effort: policy.effort },
-      context,
-      policy
-    )
   const target = { agent: policy.agent, model: policy.model, effort: policy.effort }
+  // 执行者就是当前会话的宿主：直接在当前会话做，不算降级
+  if (HOST_AGENT[context.host] === policy.agent)
+    return finalize({ ...base, ...target, decision: 'self' }, context, policy)
   let downgrade: string | null = null
   if (classification.confidence < config.minConfidence)
     downgrade = `置信度 ${classification.confidence.toFixed(2)} 低于 ${config.minConfidence}`

@@ -52,7 +52,6 @@ const en = {
     serena: 'Serena',
     configSync: 'Config Sync',
     kiroAdmin: 'Kiro Proxy',
-    antigravityAdmin: 'Antigravity Proxy',
     qoderAdmin: 'Qoder Proxy',
     aihubAdmin: 'AIHub Proxy',
     kiroLogs: 'Proxy Logs',

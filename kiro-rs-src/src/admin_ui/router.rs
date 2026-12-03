@@ -21,7 +21,7 @@ pub fn create_admin_ui_router() -> Router {
         .route("/{*file}", get(static_handler))
 }
 
-/// 独立进程（Antigravity / Qoder）的 Admin UI 路由：管理根跳到各自页面，
+/// 独立进程（Qoder / AIHub）的 Admin UI 路由：管理根跳到各自页面，
 /// 静态资源路径仍沿用 /admin/assets，与主服务共用同一份前端产物。
 pub fn create_admin_ui_router_redirecting_to(target: &'static str) -> Router {
     Router::new()

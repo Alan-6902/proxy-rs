@@ -9,7 +9,6 @@ import {
   Archive,
   ListChecks,
   LayoutDashboard,
-  Sparkles,
   Terminal,
   Bot,
   Waypoints
@@ -23,7 +22,6 @@ export type PageType =
   | 'serena'
   | 'configSync'
   | 'kiroAdmin'
-  | 'antigravityAdmin'
   | 'qoderAdmin'
   | 'aihubAdmin'
   | 'kiroLogs'
@@ -39,7 +37,6 @@ export const menuItemsConfig: { id: PageType; labelKey: string; icon: React.Elem
   { id: 'serena', labelKey: 'nav.serena', icon: Network },
   { id: 'configSync', labelKey: 'nav.configSync', icon: Archive },
   { id: 'kiroAdmin', labelKey: 'nav.kiroAdmin', icon: LayoutDashboard },
-  { id: 'antigravityAdmin', labelKey: 'nav.antigravityAdmin', icon: Sparkles },
   { id: 'qoderAdmin', labelKey: 'nav.qoderAdmin', icon: Bot },
   { id: 'aihubAdmin', labelKey: 'nav.aihubAdmin', icon: Waypoints },
   { id: 'kiroLogs', labelKey: 'nav.kiroLogs', icon: Terminal },

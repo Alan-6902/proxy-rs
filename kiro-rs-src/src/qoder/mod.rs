@@ -138,7 +138,7 @@ mod tests {
             .json(&serde_json::json!({"model":"auto","max_tokens":10,"messages":[{"role":"user","content":"hi"}]})).send().await.unwrap();
         assert_eq!(msg.status(), 503);
         assert_eq!(msg.json::<serde_json::Value>().await.unwrap()["type"], "error");
-        for route in ["/api/admin/credentials", "/api/admin/antigravity/accounts", "/ag/v1/models"] {
+        for route in ["/api/admin/credentials"] {
             assert_eq!(client.get(format!("{url}{route}")).send().await.unwrap().status(), 404);
         }
         let redirect = client.get(format!("{url}/admin")).send().await.unwrap();

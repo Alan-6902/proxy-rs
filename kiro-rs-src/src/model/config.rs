@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 /// 取 2 而非 1：单次 429 往往是上游瞬时限流，退避重试即可恢复，
 /// 立即切端点会把瞬时抖动放大成全端点扫描。
 pub const DEFAULT_ENDPOINT_FALLBACK_AFTER_FAILURES: usize = 2;
-pub const DEFAULT_ANTIGRAVITY_PORT: u16 = 12889;
 pub const DEFAULT_QODER_PORT: u16 = 12890;
 pub const DEFAULT_AIHUB_PORT: u16 = 12891;
 
@@ -33,10 +32,6 @@ pub struct Config {
     #[serde(default = "default_port")]
     pub port: u16,
 
-    /// Antigravity 独立监听端口，不能与 Kiro 相同
-    #[serde(default = "default_antigravity_port")]
-    pub antigravity_port: u16,
-
     /// Qoder 独立监听端口
     #[serde(default = "default_qoder_port")]
     pub qoder_port: u16,
@@ -44,17 +39,6 @@ pub struct Config {
     /// AIHub 独立监听端口
     #[serde(default = "default_aihub_port")]
     pub aihub_port: u16,
-
-    /// Antigravity 桌面端的 OAuth Client ID（installed-app 类型）。
-    /// 不内置在源码里，antigravity-rs 启动时必须提供
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub antigravity_oauth_client_id: Option<String>,
-
-    /// Antigravity 桌面端的 OAuth Client Secret，与 `antigravity_oauth_client_id` 配对
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub antigravity_oauth_client_secret: Option<String>,
 
     #[serde(default = "default_region")]
     pub region: String,
@@ -179,10 +163,6 @@ fn default_port() -> u16 {
     8080
 }
 
-fn default_antigravity_port() -> u16 {
-    DEFAULT_ANTIGRAVITY_PORT
-}
-
 fn default_qoder_port() -> u16 {
     DEFAULT_QODER_PORT
 }
@@ -237,11 +217,8 @@ impl Default for Config {
         Self {
             host: default_host(),
             port: default_port(),
-            antigravity_port: default_antigravity_port(),
             qoder_port: default_qoder_port(),
             aihub_port: default_aihub_port(),
-            antigravity_oauth_client_id: None,
-            antigravity_oauth_client_secret: None,
             region: default_region(),
             auth_region: None,
             api_region: None,
@@ -271,23 +248,15 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn validate_listener_ports(&self, antigravity_enabled: bool) -> anyhow::Result<()> {
+    pub fn validate_listener_ports(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.port != 0, "Kiro 监听端口不能为 0");
-        if antigravity_enabled {
-            anyhow::ensure!(self.antigravity_port != 0, "Antigravity 监听端口不能为 0");
-            anyhow::ensure!(
-                self.port != self.antigravity_port,
-                "Antigravity 与 Kiro 必须使用不同的监听端口"
-            );
-        }
         Ok(())
     }
 
-    /// qoder-rs 启动前调用：Qoder 端口不能为 0，也不能与 Kiro / Antigravity 端口相同
+    /// qoder-rs 启动前调用：Qoder 端口不能为 0，也不能与 Kiro 端口相同
     pub fn validate_qoder_port(&self, port: u16) -> anyhow::Result<()> {
         anyhow::ensure!(port != 0, "Qoder 监听端口不能为 0");
         anyhow::ensure!(port != self.port, "Qoder 与 Kiro 必须使用不同的监听端口");
-        anyhow::ensure!(port != self.antigravity_port, "Qoder 与 Antigravity 必须使用不同的监听端口");
         Ok(())
     }
 
@@ -295,7 +264,6 @@ impl Config {
     pub fn validate_aihub_port(&self, port: u16) -> anyhow::Result<()> {
         anyhow::ensure!(port != 0, "AIHub 监听端口不能为 0");
         anyhow::ensure!(port != self.port, "AIHub 与 Kiro 必须使用不同的监听端口");
-        anyhow::ensure!(port != self.antigravity_port, "AIHub 与 Antigravity 必须使用不同的监听端口");
         anyhow::ensure!(port != self.qoder_port, "AIHub 与 Qoder 必须使用不同的监听端口");
         Ok(())
     }
@@ -359,33 +327,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn antigravity_port_defaults_and_round_trips() {
+    fn service_ports_default_and_round_trip() {
         let config: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.antigravity_port, DEFAULT_ANTIGRAVITY_PORT);
         assert_eq!(Config::default().port, 8080);
-        let configured: Config = serde_json::from_str(r#"{"port":12888,"antigravityPort":12901}"#).unwrap();
-        assert_eq!(configured.antigravity_port, 12901);
-        assert_eq!(serde_json::to_value(configured).unwrap()["antigravityPort"], 12901);
         assert_eq!(config.qoder_port, DEFAULT_QODER_PORT);
         let qoder: Config = serde_json::from_str(r#"{"qoderPort":12999}"#).unwrap();
         assert_eq!(serde_json::to_value(qoder).unwrap()["qoderPort"], 12999);
     }
 
+    /// 旧配置里遗留的 Antigravity 键照常能加载，保存时不再写回
     #[test]
-    fn antigravity_rejects_shared_and_ephemeral_ports() {
-        let mut config = Config::default();
-        config.port = config.antigravity_port;
-        assert!(config.validate_listener_ports(true).is_err());
-        assert!(config.validate_listener_ports(false).is_ok());
+    fn legacy_antigravity_keys_are_ignored() {
+        let legacy: Config = serde_json::from_str(
+            r#"{"port":12888,"antigravityPort":12889,"antigravityOauthClientId":"x","antigravityOauthClientSecret":"y"}"#,
+        ).unwrap();
+        assert_eq!(legacy.port, 12888);
+        let saved = serde_json::to_value(legacy).unwrap();
+        assert!(saved.get("antigravityPort").is_none());
+        assert!(saved.get("antigravityOauthClientId").is_none());
+    }
+
+    #[test]
+    fn service_ports_reject_shared_and_ephemeral_ports() {
+        let mut config = Config { port: 0, ..Default::default() };
+        assert!(config.validate_listener_ports().is_err());
         config.port = 12888;
-        config.antigravity_port = 0;
-        assert!(config.validate_listener_ports(true).is_err());
-        config.antigravity_port = DEFAULT_ANTIGRAVITY_PORT;
-        assert!(config.validate_listener_ports(true).is_ok());
+        assert!(config.validate_listener_ports().is_ok());
         assert!(config.validate_qoder_port(DEFAULT_QODER_PORT).is_ok());
         assert!(config.validate_qoder_port(0).is_err());
         assert!(config.validate_qoder_port(config.port).is_err());
-        assert!(config.validate_qoder_port(config.antigravity_port).is_err());
         assert!(config.validate_aihub_port(DEFAULT_AIHUB_PORT).is_ok());
         assert!(config.validate_aihub_port(config.qoder_port).is_err());
         assert!(config.validate_aihub_port(0).is_err());

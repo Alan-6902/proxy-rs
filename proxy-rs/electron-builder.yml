@@ -46,8 +46,6 @@ mac:
   extraResources:
     - from: 'build/kiro-rs/kiro-rs'
       to: 'kiro-rs'
-    - from: 'build/kiro-rs/antigravity-rs'
-      to: 'antigravity-rs'
     - from: 'build/kiro-rs/qoder-rs'
       to: 'qoder-rs'
     - from: 'build/kiro-rs/aihub-rs'

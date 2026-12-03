@@ -9,7 +9,6 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { AdminManagedAccountEntry } from '../../shared/adminManaged'
-import { DEFAULT_ANTIGRAVITY_PORT } from '../../shared/antigravity'
 import { DEFAULT_QODER_PORT } from '../../shared/qoder'
 import { DEFAULT_AIHUB_PORT } from '../../shared/aihub'
 import { reloadAdminManagedIds, setAdminManagedSource } from '../adminManaged/gate'
@@ -38,14 +37,6 @@ export interface AccountDbConfig {
     /** 覆盖端口；不填用配置文件里的 port */
     port?: number
     /** false 时不由 proxy 拉起（开发期手动运行 kiro-rs） */
-    manage?: boolean
-  }
-  /** Antigravity 独立进程；未配置时沿用原配置路径和原数据库位置。 */
-  antigravityRs?: {
-    configPath?: string
-    binary?: string
-    dbPath?: string
-    port?: number
     manage?: boolean
   }
   /** Qoder 独立进程；未配置时沿用 kiro-rs 配置文件，账号库放在 Kiro 账号库同目录 */
@@ -84,7 +75,6 @@ export function loadAccountDbConfig(userDataDir: string): AccountDbConfig | null
     enabled: parsed.enabled === true,
     dbPath: parsed.dbPath || defaults.dbPath,
     kiroRs: { ...defaults.kiroRs, ...(parsed.kiroRs ?? {}) },
-    antigravityRs: parsed.antigravityRs,
     qoderRs: parsed.qoderRs,
     aihubRs: parsed.aihubRs
   }
@@ -104,14 +94,12 @@ export function readKiroRsConnection(
 ): {
   adminApiKey: string
   port: number
-  antigravityPort: number
   qoderPort: number
   aihubPort: number
 } {
   const config = JSON.parse(readFileSync(configPath, 'utf8')) as {
     adminApiKey?: string
     port?: number
-    antigravityPort?: number
     qoderPort?: number
     aihubPort?: number
   }
@@ -120,7 +108,6 @@ export function readKiroRsConnection(
   return {
     adminApiKey,
     port: portOverride ?? config.port ?? DEFAULT_KIRO_RS_PORT,
-    antigravityPort: config.antigravityPort ?? DEFAULT_ANTIGRAVITY_PORT,
     qoderPort: config.qoderPort ?? DEFAULT_QODER_PORT,
     aihubPort: config.aihubPort ?? DEFAULT_AIHUB_PORT
   }
@@ -146,9 +133,6 @@ interface Runtime {
   process: KiroRsProcess | null
   kiroRsState: KiroRsState
   kiroRsDetail?: string
-  antigravityProcess: KiroRsProcess | null
-  antigravityState: KiroRsState
-  antigravityDetail?: string
   qoderProcess: KiroRsProcess | null
   qoderState: KiroRsState
   qoderDetail?: string
@@ -191,8 +175,6 @@ export function activateAccountDb(input: {
     port: connection.port,
     process: null,
     kiroRsState: 'stopped',
-    antigravityProcess: null,
-    antigravityState: 'stopped',
     qoderProcess: null,
     qoderState: 'stopped',
     aihubProcess: null,
@@ -361,63 +343,6 @@ export async function ensureFreshAccountDbCredential(input: {
 
 export async function stopManagedKiroRs(): Promise<void> {
   await runtime?.process?.stop()
-}
-
-export function antigravityAdminTarget(): KiroRsAdminTarget | null {
-  if (!runtime) return null
-  if (runtime.antigravityProcess) return runtime.antigravityProcess.target()
-  if ((runtime.config.antigravityRs?.manage ?? runtime.config.kiroRs.manage) !== false) return null
-  const config = runtime.config
-  const connection = readKiroRsConnection(
-    config.antigravityRs?.configPath ?? config.kiroRs.configPath
-  )
-  return {
-    baseUrl: `http://${KIRO_RS_HOST}:${config.antigravityRs?.port ?? connection.antigravityPort}/api/admin`,
-    adminApiKey: connection.adminApiKey,
-    timeoutMs: ADMIN_TIMEOUT_MS
-  }
-}
-
-export async function startManagedAntigravity(input: {
-  binary: string
-  onLog?: (line: string, stream: 'stdout' | 'stderr') => void
-  onStateChange?: (state: KiroRsState, detail?: string) => void
-}): Promise<void> {
-  if (!runtime) return
-  const current = runtime
-  const config = current.config
-  if ((config.antigravityRs?.manage ?? config.kiroRs.manage) === false) return
-  const setState = (state: KiroRsState, detail?: string): void => {
-    current.antigravityState = state
-    current.antigravityDetail = detail
-    input.onStateChange?.(state, detail)
-  }
-  try {
-    if (!existsSync(input.binary))
-      throw new Error(`找不到 antigravity-rs 可执行文件：${input.binary}`)
-    const configPath = config.antigravityRs?.configPath ?? config.kiroRs.configPath
-    const connection = readKiroRsConnection(configPath)
-    current.antigravityProcess = new KiroRsProcess({
-      service: 'antigravity-rs',
-      binary: input.binary,
-      configPath,
-      dbPath: config.antigravityRs?.dbPath ?? join(dirname(config.dbPath), 'antigravity.sqlite3'),
-      host: KIRO_RS_HOST,
-      port: config.antigravityRs?.port ?? connection.antigravityPort,
-      adminApiKey: connection.adminApiKey,
-      onLog: input.onLog,
-      onStateChange: setState
-    })
-    await current.antigravityProcess.start()
-  } catch (error) {
-    if (!current.antigravityProcess)
-      setState('failed', error instanceof Error ? error.message : String(error))
-    throw error
-  }
-}
-
-export async function stopManagedAntigravity(): Promise<void> {
-  await runtime?.antigravityProcess?.stop()
 }
 
 function qoderManaged(config: AccountDbConfig): boolean {
@@ -608,8 +533,6 @@ export interface AccountDbStatus {
   databaseId?: string
   kiroRsState?: KiroRsState
   kiroRsDetail?: string
-  antigravityState?: KiroRsState
-  antigravityDetail?: string
   qoderState?: KiroRsState
   qoderDetail?: string
   aihubState?: KiroRsState
@@ -625,11 +548,6 @@ export function accountDbStatus(): AccountDbStatus {
     databaseId: runtime.db.databaseId(),
     kiroRsState: runtime.config.kiroRs.manage === false ? 'running' : runtime.kiroRsState,
     kiroRsDetail: runtime.kiroRsDetail,
-    antigravityState:
-      (runtime.config.antigravityRs?.manage ?? runtime.config.kiroRs.manage) === false
-        ? 'running'
-        : runtime.antigravityState,
-    antigravityDetail: runtime.antigravityDetail,
     qoderState: qoderManaged(runtime.config) ? runtime.qoderState : 'running',
     qoderDetail: runtime.qoderDetail,
     aihubState: aihubManaged(runtime.config) ? runtime.aihubState : 'running',

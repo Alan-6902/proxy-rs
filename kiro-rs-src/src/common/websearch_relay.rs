@@ -2,7 +2,7 @@
 //!
 //! Claude Code 的 WebSearch 不是主对话的一部分：它单独发一个 `/v1/messages`，`tools` 里有且只有
 //! 服务端工具 `web_search`，由 API 侧执行搜索并按 Claude 协议回 `server_tool_use` +
-//! `web_search_tool_result`。Antigravity / Qoder 的上游都不执行服务端工具，模型只能凭记忆作答；
+//! `web_search_tool_result`。Qoder 的上游不执行服务端工具，模型只能凭记忆作答；
 //! 而 kiro-rs 已经用 Kiro MCP 的 `web_search` 把这条链路做完了（见 `anthropic/websearch.rs`），
 //! 搜索不消耗模型额度。这里识别同样的子请求形状，原样转发给 kiro-rs，再把 SSE 原样流回客户端；
 //! kiro-rs 不在跑或出错时返回 None，调用方退回原来的处理（剥掉服务端工具）。
@@ -98,7 +98,7 @@ fn truncate(s: &str, max: usize) -> &str {
     }
 }
 
-/// `fake_kiro` 供 antigravity / qoder 的路由测试复用
+/// `fake_kiro` 供 qoder 的路由测试复用
 #[cfg(test)]
 pub mod tests {
     use super::*;

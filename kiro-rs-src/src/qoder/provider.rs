@@ -25,7 +25,7 @@ use crate::http_client::{ProxyConfig, build_credential_client, build_credential_
 use crate::kiro::account_store::now_ms;
 
 const COUNTS_FLUSH_SECS: u64 = 30;
-/// 最近使用时间的落盘间隔（与 Antigravity 同口径）
+/// 最近使用时间的落盘间隔
 const LAST_USED_FLUSH_SECS: u64 = 60;
 /// 目录拉取失败后，这段时间内不再重试，直接用旧目录或报错
 const CATALOG_RETRY_BACKOFF_SECS: u64 = 60;

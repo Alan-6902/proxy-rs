@@ -37,31 +37,6 @@ pub struct Args {
     pub exit_on_stdin_eof: bool,
 }
 
-/// Anthropic <-> Antigravity API 反代（不加载 Kiro 凭据池）
-#[derive(Parser, Debug)]
-#[command(name = "antigravity-rs", version, about, long_about = None)]
-pub struct AntigravityArgs {
-    /// 配置文件路径（复用 apiKey、adminApiKey、代理及 antigravityPort 配置）
-    #[arg(short, long)]
-    pub config: Option<String>,
-
-    /// Antigravity 账号库路径（SQLite，不存在时新建）
-    #[arg(long)]
-    pub antigravity_db: std::path::PathBuf,
-
-    /// 覆盖配置文件中的监听地址
-    #[arg(long)]
-    pub host: Option<String>,
-
-    /// 覆盖配置文件中的 antigravityPort
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    /// stdin 关闭即退出，由 App 托管时使用
-    #[arg(long)]
-    pub exit_on_stdin_eof: bool,
-}
-
 /// Anthropic / OpenAI <-> Qoder 国际版反代（不加载 Kiro 凭据池）
 #[derive(Parser, Debug)]
 #[command(name = "qoder-rs", version, about, long_about = None)]
@@ -118,9 +93,6 @@ mod tests {
 
     #[test]
     fn separate_programs_reject_other_service_arguments() {
-        assert!(Args::try_parse_from(["kiro-rs", "--antigravity-db", "ag.sqlite3"]).is_err());
-        assert!(Args::try_parse_from(["kiro-rs", "--antigravity-port", "12889"]).is_err());
-        assert!(AntigravityArgs::try_parse_from(["antigravity-rs"]).is_err());
         assert!(QoderArgs::try_parse_from(["qoder-rs"]).is_err());
         assert!(Args::try_parse_from(["kiro-rs", "--qoder-db", "q.sqlite3"]).is_err());
         let q = QoderArgs::try_parse_from(["qoder-rs", "--qoder-db", "q.sqlite3", "--port", "12890"]).unwrap();
@@ -129,15 +101,5 @@ mod tests {
         assert!(Args::try_parse_from(["kiro-rs", "--aihub-db", "a.sqlite3"]).is_err());
         let a = AihubArgs::try_parse_from(["aihub-rs", "--aihub-db", "a.sqlite3", "--port", "12891"]).unwrap();
         assert_eq!((a.aihub_db.to_str(), a.port), (Some("a.sqlite3"), Some(12891)));
-        assert!(AntigravityArgs::try_parse_from([
-            "antigravity-rs", "--antigravity-db", "ag.sqlite3", "--account-db", "accounts.sqlite3",
-        ]).is_err());
-        let args = AntigravityArgs::try_parse_from([
-            "antigravity-rs", "-c", "config.json", "--antigravity-db", "ag.sqlite3",
-            "--host", "127.0.0.1", "--port", "12901", "--exit-on-stdin-eof",
-        ]).unwrap();
-        assert_eq!(args.config.as_deref(), Some("config.json"));
-        assert_eq!(args.port, Some(12901));
-        assert!(args.exit_on_stdin_eof);
     }
 }

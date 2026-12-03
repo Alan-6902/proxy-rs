@@ -1,4 +1,4 @@
-//! 三个账号库（Kiro / Qoder / Antigravity）共用的 SQLite 连接参数。
+//! 三个账号库（Kiro / Qoder / AIHub）共用的 SQLite 连接参数。
 //!
 //! 三个库都可能被 proxy-rs 与本进程同时读写，所以统一用 WAL + 全同步 + fullfsync，
 //! 并给 BUSY 一个应用层等待窗口；各库在此基础上再按需开 `foreign_keys` 等。

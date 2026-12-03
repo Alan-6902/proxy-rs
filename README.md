@@ -5,7 +5,7 @@
 | 目录 | 是什么 | 技术栈 | 文档 |
 |---|---|---|---|
 | [`proxy-rs/`](proxy-rs/) | 桌面端：账号管理、KSK 任务、反代管理页 | Electron + React + TypeScript | [README](proxy-rs/README.md) · [账号库切换与点测](proxy-rs/docs/账号库切换与点测.md) |
-| [`kiro-rs-src/`](kiro-rs-src/) | 反代：凭据池、Admin API、Admin 页面（含 Antigravity / Qoder 两个独立进程） | Rust (axum) + React | [README](kiro-rs-src/README.md) · [构建与部署](kiro-rs-src/docs/构建与部署.md) |
+| [`kiro-rs-src/`](kiro-rs-src/) | 反代：凭据池、Admin API、Admin 页面（含 Qoder / AIHub 两个独立进程） | Rust (axum) + React | [README](kiro-rs-src/README.md) · [构建与部署](kiro-rs-src/docs/构建与部署.md) |
 
 `proxy-rs` 通过 `src/main/accountDb/adminApi.ts` 等模块调 `kiro-rs-src` 的 `/api/admin/*`；
 **改 Admin 接口字段时两边要一起改**，TS 侧用 zod 按 Rust 的 `admin/types.rs` 做运行时校验。

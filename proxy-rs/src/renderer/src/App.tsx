@@ -303,8 +303,6 @@ function App(): React.JSX.Element {
         return <ConfigSyncPage />
       case 'kiroAdmin':
         return <KiroAdminPage key="kiro" />
-      case 'antigravityAdmin':
-        return <KiroAdminPage key="antigravity" provider="antigravity" />
       case 'qoderAdmin':
         return <KiroAdminPage key="qoder" provider="qoder" />
       case 'aihubAdmin':

@@ -1223,7 +1223,6 @@ import {
   registerUsageApiTypeIpcHandlers,
   restoreUsageApiType
 } from './usageApiType'
-import { ANTIGRAVITY_ADMIN_PARTITION, ANTIGRAVITY_ADMIN_PATH } from '../shared/antigravity'
 import { QODER_ADMIN_PARTITION, QODER_ADMIN_PATH } from '../shared/qoder'
 import { AIHUB_ADMIN_PARTITION, AIHUB_ADMIN_PATH } from '../shared/aihub'
 import { wrapStoreWithBridge, type RawStore } from './accountDb/bridge'
@@ -1247,15 +1246,12 @@ import {
   ensureFreshAccountDbCredential,
   isAccountDbMode,
   loadAccountDbConfig,
-  antigravityAdminTarget,
   qoderAdminTarget,
   startManagedQoder,
   stopManagedQoder,
   aihubAdminTarget,
   startManagedAihub,
   stopManagedAihub,
-  startManagedAntigravity,
-  stopManagedAntigravity,
   startAccountDbBackups,
   startAccountDbWatcher,
   startManagedKiroRs,
@@ -2971,7 +2967,6 @@ function createWindow(): void {
   })
   installAdminWebviewGuards(mainWindow.webContents, {
     resolve: resolveKiroAdminView,
-    resolveAntigravity: resolveAntigravityAdminView,
     resolveQoder: resolveQoderAdminView,
     resolveAihub: resolveAihubAdminView
   })
@@ -3635,28 +3630,21 @@ app.whenReady().then(async () => {
   ipcMain.handle(IPC.kiroAdminView, (_event, provider?: unknown) => {
     const status = accountDbStatus()
     const pick =
-      provider === 'antigravity'
+      provider === 'qoder'
         ? {
-            view: resolveAntigravityAdminView(),
-            partition: ANTIGRAVITY_ADMIN_PARTITION,
-            state: status.antigravityState,
-            detail: status.antigravityDetail
+            view: resolveQoderAdminView(),
+            partition: QODER_ADMIN_PARTITION,
+            state: status.qoderState,
+            detail: status.qoderDetail
           }
-        : provider === 'qoder'
+        : provider === 'aihub'
           ? {
-              view: resolveQoderAdminView(),
-              partition: QODER_ADMIN_PARTITION,
-              state: status.qoderState,
-              detail: status.qoderDetail
+              view: resolveAihubAdminView(),
+              partition: AIHUB_ADMIN_PARTITION,
+              state: status.aihubState,
+              detail: status.aihubDetail
             }
-          : provider === 'aihub'
-            ? {
-                view: resolveAihubAdminView(),
-                partition: AIHUB_ADMIN_PARTITION,
-                state: status.aihubState,
-                detail: status.aihubDetail
-              }
-            : {
+          : {
               view: resolveKiroAdminView(),
               partition: KIRO_ADMIN_PARTITION,
               state: status.kiroRsState,
@@ -7018,10 +7006,6 @@ function independentAdminView(
   return { adminUiUrl: url.href, adminApiKey: target.adminApiKey }
 }
 
-function resolveAntigravityAdminView(): { adminUiUrl: string; adminApiKey: string } | null {
-  return independentAdminView(antigravityAdminTarget(), ANTIGRAVITY_ADMIN_PATH)
-}
-
 function resolveQoderAdminView(): { adminUiUrl: string; adminApiKey: string } | null {
   return independentAdminView(qoderAdminTarget(), QODER_ADMIN_PATH)
 }
@@ -7043,20 +7027,6 @@ async function startAccountDbServices(): Promise<void> {
   }, KIRO_CLI_RENEWAL_INTERVAL_MS)
   const config = loadAccountDbConfig(app.getPath('userData'))
   if (!config) return
-  const antigravityStart = startManagedAntigravity({
-    binary:
-      config.antigravityRs?.binary ??
-      (app.isPackaged
-        ? join(process.resourcesPath, 'antigravity-rs')
-        : join(app.getAppPath(), '..', 'kiro-rs-src', 'target', 'release', 'antigravity-rs')),
-    onLog: (line, stream) => logKiroRsLine(line, stream, 'antigravity-rs'),
-    onStateChange: (state, detail) => {
-      console.log(`[antigravity-rs] 状态：${state}${detail ? `（${detail}）` : ''}`)
-      sendRendererEvent(IPC_EVENT.accountDbStatus, accountDbStatus())
-    }
-  }).catch((error) => {
-    console.error('[antigravity-rs] 启动失败：', error instanceof Error ? error.message : error)
-  })
   const qoderStart = startManagedQoder({
     binary:
       config.qoderRs?.binary ??
@@ -7100,7 +7070,7 @@ async function startAccountDbServices(): Promise<void> {
   } catch (error) {
     console.error('[kiro-rs] 启动失败：', error instanceof Error ? error.message : error)
   }
-  await Promise.all([antigravityStart, qoderStart, aihubStart])
+  await Promise.all([qoderStart, aihubStart])
 }
 
 // 应用退出前注销 URI 协议处理器并保存数据
@@ -7140,7 +7110,6 @@ app.on('will-quit', async (event) => {
   // 分别停止各反代进程，等待它们写完统计
   const stopProxies = Promise.all([
     stopManagedKiroRs(),
-    stopManagedAntigravity(),
     stopManagedQoder(),
     stopManagedAihub()
   ]).catch((error) => console.error('[Exit] 停止反代进程失败：', error))

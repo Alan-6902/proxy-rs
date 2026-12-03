@@ -15,17 +15,6 @@ import {
   getModelCatalog,
   refreshModelCatalog,
   setEnabledModels,
-  getAgAccounts,
-  getAgModelCatalog,
-  refreshAgAccount,
-  setAgAccountDisabled,
-  setAgAccountModuleDisabled,
-  setAgAccountModelDisabled,
-  setAgAccountMetadata,
-  setAgAccountDisplayName,
-  setAgAccountOrder,
-  resetAgAccountFailures,
-  deleteAgAccount,
   getQoderAccounts,
   addQoderAccount,
   refreshQoderAccount,
@@ -34,7 +23,7 @@ import {
   setQoderAccountLimit,
   resetQoderAccountLimit,
 } from '@/api/credentials'
-import type { AddCredentialRequest, AgModule, SetAgAccountMetadataRequest } from '@/types/api'
+import type { AddCredentialRequest } from '@/types/api'
 
 // 查询凭据列表。all=true 时连未入池的账号一起列出（仅共享账号库模式有区别）
 export function useCredentials(all = false) {
@@ -195,110 +184,8 @@ export function useSetLoadBalancingMode() {
   })
 }
 
-// === Antigravity 账号池 ===
-
 /** 账号列表自动重取间隔 */
-const AG_ACCOUNTS_REFETCH_MS = 60_000
-export const AG_MODEL_CATALOG_KEY = ['ag-model-catalog'] as const
-
-export function useAgAccounts(enabled: boolean) {
-  return useQuery({
-    queryKey: ['ag-accounts'],
-    queryFn: getAgAccounts,
-    enabled,
-    retry: false,
-    // 后端定时拉额度，前端跟着定时重取列表才能看到
-    refetchInterval: AG_ACCOUNTS_REFETCH_MS,
-  })
-}
-
-export function useAgModelCatalog(enabled = true) {
-  return useQuery({
-    queryKey: AG_MODEL_CATALOG_KEY,
-    queryFn: getAgModelCatalog,
-    enabled,
-    retry: false,
-    refetchOnWindowFocus: false,
-  })
-}
-
-export function useRefreshAgAccount() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: refreshAgAccount,
-    onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: ['ag-accounts'] })
-      void queryClient.invalidateQueries({ queryKey: AG_MODEL_CATALOG_KEY })
-    },
-  })
-}
-
-export function useSetAgAccountDisplayName() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: ({ id, displayName }: { id: number; displayName: string | null }) => setAgAccountDisplayName(id, displayName),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['ag-accounts'] }),
-  })
-}
-
-export function useSetAgAccountOrder() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: setAgAccountOrder,
-    onSuccess: (data) => queryClient.setQueryData(['ag-accounts'], data),
-    onError: () => queryClient.invalidateQueries({ queryKey: ['ag-accounts'] }),
-  })
-}
-
-export function useSetAgAccountMetadata() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: ({ id, ...metadata }: SetAgAccountMetadataRequest & { id: number }) => setAgAccountMetadata(id, metadata),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['ag-accounts'] }),
-  })
-}
-
-export function useSetAgAccountDisabled() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: ({ id, disabled }: { id: number; disabled: boolean }) => setAgAccountDisabled(id, disabled),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['ag-accounts'] }),
-  })
-}
-
-export function useSetAgAccountModuleDisabled() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: ({ id, module, disabled }: { id: number; module: AgModule; disabled: boolean }) =>
-      setAgAccountModuleDisabled(id, module, disabled),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['ag-accounts'] }),
-  })
-}
-
-export function useSetAgAccountModelDisabled() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: ({ id, models, disabled }: { id: number; models: string | string[]; disabled: boolean }) =>
-      setAgAccountModelDisabled(id, models, disabled),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['ag-accounts'] }),
-  })
-}
-
-export function useResetAgAccountFailures() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: resetAgAccountFailures,
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['ag-accounts'] }),
-  })
-}
-
-export function useDeleteAgAccount() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: deleteAgAccount,
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['ag-accounts'] }),
-  })
-}
+const ACCOUNTS_REFETCH_MS = 60_000
 
 // === Qoder 账号池 ===
 
@@ -310,7 +197,7 @@ export function useQoderAccounts(enabled: boolean) {
     queryFn: getQoderAccounts,
     enabled,
     retry: false,
-    refetchInterval: AG_ACCOUNTS_REFETCH_MS,
+    refetchInterval: ACCOUNTS_REFETCH_MS,
   })
 }
 

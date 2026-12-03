@@ -12,19 +12,19 @@ import {
   parseKiroRsLine
 } from '../../src/main/accountDb/kiroRsView'
 import { proxyLogStore } from '../../src/main/proxy/logger'
-import { ANTIGRAVITY_ADMIN_PARTITION } from '../../src/shared/antigravity'
 import { QODER_ADMIN_PARTITION } from '../../src/shared/qoder'
+import { AIHUB_ADMIN_PARTITION } from '../../src/shared/aihub'
 
 const ADMIN_URL = 'http://127.0.0.1:12888/admin'
 
 describe('parseKiroRsLine', () => {
-  it('AG 日志分类独立，Kiro 保留原分类', () => {
+  it('独立服务日志分类独立，Kiro 保留原分类', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
       const line = '[2026-09-10T09:36:01Z] [INFO] 已启动'
-      logKiroRsLine(line, 'stdout', 'antigravity-rs')
+      logKiroRsLine(line, 'stdout', 'qoder-rs')
       logKiroRsLine(line, 'stdout')
-      expect(log.mock.calls).toEqual([['[antigravity-rs] 已启动'], ['[kiro-rs] 已启动']])
+      expect(log.mock.calls).toEqual([['[qoder-rs] 已启动'], ['[kiro-rs] 已启动']])
     } finally {
       log.mockRestore()
     }
@@ -218,12 +218,12 @@ describe('installAdminWebviewGuards', () => {
     expect(attach(ADMIN_URL, QODER_ADMIN_PARTITION)).toBe(true)
   })
 
-  it('uses a separate Antigravity port and partition, including delayed guest navigation', () => {
+  it('uses a separate AIHub port and partition, including delayed guest navigation', () => {
     const host = new EventEmitter()
-    const agUrl = 'http://127.0.0.1:12889/admin/antigravity'
+    const aihubUrl = 'http://127.0.0.1:12891/admin/aihub'
     installAdminWebviewGuards(host as never, {
       resolve,
-      resolveAntigravity: () => ({ adminUiUrl: agUrl, adminApiKey: 'test-ag-key' })
+      resolveAihub: () => ({ adminUiUrl: aihubUrl, adminApiKey: 'test-aihub-key' })
     })
     const attach = (src: string, partition: string): boolean => {
       let blocked = false
@@ -239,15 +239,15 @@ describe('installAdminWebviewGuards', () => {
       )
       return blocked
     }
-    expect(attach(agUrl, ANTIGRAVITY_ADMIN_PARTITION)).toBe(false)
-    expect(attach(agUrl, KIRO_ADMIN_PARTITION)).toBe(true)
-    expect(attach(ADMIN_URL, ANTIGRAVITY_ADMIN_PARTITION)).toBe(true)
+    expect(attach(aihubUrl, AIHUB_ADMIN_PARTITION)).toBe(false)
+    expect(attach(aihubUrl, KIRO_ADMIN_PARTITION)).toBe(true)
+    expect(attach(ADMIN_URL, AIHUB_ADMIN_PARTITION)).toBe(true)
     const guest = fakeGuest('about:blank')
     host.emit('did-attach-webview', {}, guest)
-    guest.getURL = () => agUrl
+    guest.getURL = () => aihubUrl
     guest.emit('dom-ready')
     expect(guest.executed).toHaveLength(1)
-    expect(guest.executed[0]).toContain('test-ag-key')
+    expect(guest.executed[0]).toContain('test-aihub-key')
     expect(guest.executed[0]).not.toContain('test-admin-key')
     let blocked = false
     guest.emit(

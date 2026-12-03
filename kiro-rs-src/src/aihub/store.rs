@@ -1,4 +1,4 @@
-//! AIHub Key 库：独立 SQLite 文件（aihub.sqlite3），与 Kiro / Antigravity / Qoder 互不相干
+//! AIHub Key 库：独立 SQLite 文件（aihub.sqlite3），与 Kiro / Qoder 互不相干
 //!
 //! Key 明文只在 [`KeyVault`]（生产为 macOS 钥匙串）里，库里只存 Key 的 SHA-256 与末 4 位。
 //! 保留请求运行状态和最近一次从 AIHub 控制台拉取的官方消耗。

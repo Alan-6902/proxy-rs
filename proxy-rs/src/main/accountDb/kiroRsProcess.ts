@@ -13,7 +13,7 @@ import { realpathSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { fetchStoreInfo, type AdminFetch, type KiroRsAdminTarget } from './adminApi'
 
-export type KiroRsService = 'kiro-rs' | 'antigravity-rs' | 'qoder-rs' | 'aihub-rs'
+export type KiroRsService = 'kiro-rs' | 'qoder-rs' | 'aihub-rs'
 
 /** 启动时读取系统钥匙串的服务：日志标记前缀（与 Rust 端一致）与报错用的显示名 */
 interface KeychainStartup {
@@ -25,7 +25,6 @@ interface KeychainStartup {
 const INDEPENDENT_SERVICES: Partial<
   Record<KiroRsService, { identity: string; dbFlag: string; keychain?: KeychainStartup }>
 > = {
-  'antigravity-rs': { identity: 'antigravity', dbFlag: '--antigravity-db' },
   'qoder-rs': {
     identity: 'qoder',
     dbFlag: '--qoder-db',
@@ -48,7 +47,7 @@ export interface KiroRsProcessOptions {
   port: number
   adminApiKey: string
   expectedDatabaseId?: string
-  /** 默认 Kiro；Antigravity / Qoder / AIHub 使用独立二进制、数据库参数与健康检查。 */
+  /** 默认 Kiro；Qoder / AIHub 使用独立二进制、数据库参数与健康检查。 */
   service?: KiroRsService
   /** 健康检查总时长 */
   startTimeoutMs?: number

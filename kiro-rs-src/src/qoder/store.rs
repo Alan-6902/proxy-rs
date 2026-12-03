@@ -1,4 +1,4 @@
-//! Qoder 账号库：独立 SQLite 文件（qoder.sqlite3），与 Kiro / Antigravity 互不相干
+//! Qoder 账号库：独立 SQLite 文件（qoder.sqlite3），与 Kiro 互不相干
 //!
 //! 连接参数沿用账号库约定（WAL、FULL 同步、busy_timeout）。请求路径只读内存快照；
 //! 成功 / 失败计数先在内存累加，由 [`QoderStore::flush_counts`] 批量落盘。

@@ -10,14 +10,6 @@ import type {
   AddCredentialResponse,
   StoreInfoResponse,
   ModelCatalogResponse,
-  AgAccount,
-  AgAccountsResponse,
-  SetAgAccountMetadataRequest,
-  AgModule,
-  AgModelCatalogResponse,
-  AgModelScanResponse,
-  AgOAuthStart,
-  AgOAuthStatus,
   QoderAccount,
   QoderAccountsResponse,
   QoderModelCatalogResponse,
@@ -165,88 +157,6 @@ export async function getLoadBalancingMode(): Promise<{ mode: 'priority' | 'bala
 // 设置负载均衡模式
 export async function setLoadBalancingMode(mode: 'priority' | 'balanced'): Promise<{ mode: 'priority' | 'balanced' }> {
   const { data } = await api.put<{ mode: 'priority' | 'balanced' }>('/config/load-balancing', { mode })
-  return data
-}
-
-// === Antigravity 账号池 ===
-
-export async function getAgAccounts(): Promise<AgAccountsResponse> {
-  const { data } = await api.get<AgAccountsResponse>('/antigravity/accounts')
-  return data
-}
-
-
-export async function getAgModelCatalog(): Promise<AgModelCatalogResponse> {
-  const { data } = await api.get<AgModelCatalogResponse>('/antigravity/models')
-  return data
-}
-
-// 逐个刷新启用账号的模型列表；只在用户手动点「扫描账号」时调用
-export async function scanAgModels(): Promise<AgModelScanResponse> {
-  const { data } = await api.post<AgModelScanResponse>('/antigravity/models/scan')
-  return data
-}
-
-export async function setAgEnabledModels(enabledModelIds: string[]): Promise<AgModelCatalogResponse> {
-  const { data } = await api.put<AgModelCatalogResponse>('/antigravity/models', { enabledModelIds })
-  return data
-}
-
-// 开始 Google 登录：后端在本机回环地址监听回调，返回需要在浏览器打开的授权地址
-export async function startAgOAuth(): Promise<AgOAuthStart> {
-  const { data } = await api.post<AgOAuthStart>('/antigravity/oauth/start')
-  return data
-}
-
-export async function getAgOAuthStatus(sessionId: string): Promise<AgOAuthStatus> {
-  const { data } = await api.get<AgOAuthStatus>(`/antigravity/oauth/${sessionId}`)
-  return data
-}
-
-// 刷新 token、projectId 与额度
-export async function refreshAgAccount(id: number): Promise<AgAccount> {
-  const { data } = await api.post<AgAccount>(`/antigravity/accounts/${id}/refresh`)
-  return data
-}
-
-export async function setAgAccountDisplayName(id: number, displayName: string | null): Promise<SuccessResponse> {
-  const { data } = await api.put<SuccessResponse>(`/antigravity/accounts/${id}/name`, { displayName })
-  return data
-}
-
-export async function setAgAccountOrder(accountIds: number[]): Promise<AgAccountsResponse> {
-  const { data } = await api.put<AgAccountsResponse>('/antigravity/accounts/order', { accountIds })
-  return data
-}
-
-export async function setAgAccountMetadata(id: number, metadata: SetAgAccountMetadataRequest): Promise<SuccessResponse> {
-  const { data } = await api.put<SuccessResponse>(`/antigravity/accounts/${id}/metadata`, metadata)
-  return data
-}
-
-export async function setAgAccountDisabled(id: number, disabled: boolean): Promise<SuccessResponse> {
-  const { data } = await api.post<SuccessResponse>(`/antigravity/accounts/${id}/disabled`, { disabled })
-  return data
-}
-
-export async function setAgAccountModuleDisabled(id: number, module: AgModule, disabled: boolean): Promise<SuccessResponse> {
-  const { data } = await api.post<SuccessResponse>(`/antigravity/accounts/${id}/modules`, { module, disabled })
-  return data
-}
-
-export async function setAgAccountModelDisabled(id: number, modelOrModels: string | string[], disabled: boolean): Promise<SuccessResponse> {
-  const payload = Array.isArray(modelOrModels) ? { models: modelOrModels, disabled } : { model: modelOrModels, disabled }
-  const { data } = await api.post<SuccessResponse>(`/antigravity/accounts/${id}/models`, payload)
-  return data
-}
-
-export async function resetAgAccountFailures(id: number): Promise<SuccessResponse> {
-  const { data } = await api.post<SuccessResponse>(`/antigravity/accounts/${id}/reset`)
-  return data
-}
-
-export async function deleteAgAccount(id: number): Promise<SuccessResponse> {
-  const { data } = await api.delete<SuccessResponse>(`/antigravity/accounts/${id}`)
   return data
 }
 

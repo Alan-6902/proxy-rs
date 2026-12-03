@@ -35,7 +35,7 @@ async fn main() {
     if let Some(port) = args.port {
         config.port = port;
     }
-    config.validate_listener_ports(false).unwrap_or_else(|e| {
+    config.validate_listener_ports().unwrap_or_else(|e| {
         tracing::error!("Kiro 监听端口配置无效: {}", e);
         std::process::exit(1);
     });

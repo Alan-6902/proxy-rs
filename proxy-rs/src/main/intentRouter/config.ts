@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import {
   INTENT_ADDED_IN_VERSION,
   INTENT_AGENTS,
+  INTENT_DESCRIPTIONS_REPLACED_IN_VERSION,
   INTENT_EFFORTS,
   INTENT_EVENT_PROMPT_CHARS,
   INTENT_EXAMPLE_LIMIT,
@@ -235,8 +236,8 @@ export function loadIntentConfig(dir: string): IntentRouterConfig {
 }
 
 /**
- * 老版本配置补上之后版本新增的默认意图与对应测试用例。
- * 只看版本号补一次：升级后保存的配置带着新版本号，用户删掉的不会再被加回来。
+ * 老版本配置补上之后版本新增的默认意图与对应测试用例，并把用户没改过的旧默认描述换成新默认描述。
+ * 只看版本号做一次：升级后保存的配置带着新版本号，用户删掉或改掉的不会再被动。
  */
 function migrate(
   parsed: IntentRouterConfigInput & { version?: unknown },
@@ -244,12 +245,22 @@ function migrate(
 ): IntentRouterConfigInput {
   const from = typeof parsed.version === 'number' ? parsed.version : 1
   if (from >= INTENT_ROUTER_CONFIG_VERSION) return parsed
-  const added = Object.entries(INTENT_ADDED_IN_VERSION)
-    .filter(([version]) => Number(version) > from)
-    .flatMap(([, ids]) => ids)
+  const later = <T>(table: Record<number, T>): T[] =>
+    Object.entries(table)
+      .filter(([version]) => Number(version) > from)
+      .sort(([a], [b]) => Number(a) - Number(b))
+      .map(([, value]) => value)
+  const added = later(INTENT_ADDED_IN_VERSION).flat()
+  const replaced = later(INTENT_DESCRIPTIONS_REPLACED_IN_VERSION)
+  const defaultsById = new Map(defaults.intents.map((item) => [item.id, item]))
   let intents = parsed.intents
   let testCases = parsed.testCases
   if (Array.isArray(intents)) {
+    intents = intents.map((item) => {
+      const fresh = item?.id ? defaultsById.get(item.id) : undefined
+      const stale = replaced.some((table) => table[item?.id] === item?.description)
+      return fresh && stale ? { ...item, description: fresh.description } : item
+    })
     const have = new Set(intents.map((item) => item?.id))
     const missing = defaults.intents.filter((item) => added.includes(item.id) && !have.has(item.id))
     intents = [...intents, ...missing]

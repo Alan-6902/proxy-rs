@@ -186,11 +186,30 @@ export interface IntentExample {
  * 配置版本。老版本读入时只补一次该版本新增的默认意图与测试用例，
  * 之后用户删掉也不会再被加回来。
  */
-export const INTENT_ROUTER_CONFIG_VERSION = 2
+export const INTENT_ROUTER_CONFIG_VERSION = 3
 
 /** 各版本新增的默认意图 id */
 export const INTENT_ADDED_IN_VERSION: Record<number, string[]> = {
   2: ['desktopGui']
+}
+
+/**
+ * 各版本改写过的默认描述：键是意图 id，值是改写前的旧默认描述。
+ * 只有配置里的描述仍等于旧默认值（用户没改过）才换成新默认值。
+ * 版本 3：换成 Magpie 路由组 X 整理过的描述（写明交付物、边界与「不属于此类」）。
+ */
+export const INTENT_DESCRIPTIONS_REPLACED_IN_VERSION: Record<number, Record<string, string>> = {
+  3: {
+    diagnose: '未知故障、偶发失败、性能异常，原因不明需要连续试探',
+    impact: '只读盘点调用链、上下游、谁在用、改动波及范围',
+    architecture: '比较技术方案、定迁移顺序与回滚办法',
+    review: '评审代码的并发、事务、权限、跨模块契约问题',
+    explain: '只读读码，解释类、模块、功能是怎么实现的',
+    implement: '按明确的验收标准修改或新增功能',
+    unittest: '新增或修复测试，业务代码不动',
+    runChecks: '按步骤跑指定的测试、构建或 lint，汇报通过项与退出码',
+    tidy: '写摘要、提交说明、标题、交接清单'
+  }
 }
 
 export interface IntentRouterConfig extends IntentRouterSettings {
@@ -604,7 +623,8 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'diagnose',
     label: '根因诊断',
-    description: '未知故障、偶发失败、性能异常，原因不明需要连续试探',
+    description:
+      '定位未知故障、偶发失败或性能异常。跑测或看日志是线索，交付是根因、证据和修复方向。',
     executor: 'self',
     ...DISPATCH_HIGH,
     note: '上下文不能断，自己连续排查'
@@ -612,7 +632,8 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'impact',
     label: '跨模块影响分析',
-    description: '只读盘点调用链、上下游、谁在用、改动波及范围',
+    description:
+      '只读盘点跨模块调用链、上下游依赖、消费者与测试，交付影响清单和证据，范围止于说明哪些地方受影响。',
     executor: 'dispatch',
     ...DISPATCH_HIGH,
     note: 'agy 出清单和证据，主 agent 用 Serena 抽查后再下结论'
@@ -620,7 +641,8 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'architecture',
     label: '架构方案与兼容迁移',
-    description: '比较技术方案、定迁移顺序与回滚办法',
+    description:
+      '比较方案、选定策略、制定迁移顺序和回滚步骤，或实际实施跨模块重构、接口契约变更。交付是方案或实现。',
     executor: 'self',
     ...DISPATCH_HIGH,
     note: '方案要和用户讨论拍板'
@@ -628,7 +650,8 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'review',
     label: '深度评审',
-    description: '评审代码的并发、事务、权限、跨模块契约问题',
+    description:
+      '审查并发、事务、权限或跨模块契约的正确性，判断能否合入并指出具体缺陷。短 diff 也可属于深度评审。',
     executor: 'dispatch',
     ...DISPATCH_HIGH,
     note: 'agy 独立评审当第二意见，主 agent 复核高危项再汇总'
@@ -636,7 +659,7 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'explain',
     label: '解释实现',
-    description: '只读读码，解释类、模块、功能是怎么实现的',
+    description: '只读阅读代码并解释单个类、模块或功能如何工作。交付是实现说明和行为边界。',
     executor: 'dispatch',
     ...DISPATCH_LIGHT,
     note: '读码量大、结果容易核对'
@@ -644,7 +667,8 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'implement',
     label: '明确范围的实现',
-    description: '按明确的验收标准修改或新增功能',
+    description:
+      '根据明确验收标准修改或新增功能，可以顺带补测。交付包括业务实现改动，范围不涉及跨模块迁移或未知根因。',
     executor: 'dispatch',
     ...DISPATCH_HIGH,
     note: '须有验收标准；预计改 3 个以上文件才派'
@@ -652,7 +676,7 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'unittest',
     label: '编写单元测试',
-    description: '新增或修复测试，业务代码不动',
+    description: '主要交付新增、修复或完善测试代码和断言，业务实现保持原样。',
     executor: 'dispatch',
     ...DISPATCH_HIGH,
     note: '以测试跑通为验收证据'
@@ -660,7 +684,8 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'runChecks',
     label: '执行测试、构建或静态检查',
-    description: '按步骤跑指定的测试、构建或 lint，汇报通过项与退出码',
+    description:
+      '用户本人要求只按指定步骤执行测试、构建、接口联调或静态检查，或按给定日志汇报通过项、失败项和退出码。不属于此类：系统自动发出的编排唤醒消息（如 You have N orchestration message / orca orchestration check）和后台任务进度通知（如 <task-notification> / Monitor event）。',
     executor: 'dispatch',
     ...DISPATCH_LIGHT,
     note: '长跑或日志很长才派，几十秒能跑完的自己跑'
@@ -680,7 +705,8 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
     id: 'tidy',
     label: '轻量整理',
-    description: '写摘要、提交说明、标题、交接清单',
+    description:
+      '用户本人要求仅根据给定事实写简短摘要、提交说明、标题或交接清单，范围限定于已有信息。不属于此类：系统自动发出的消息（后台任务完成通知、用户离开时自动生成的会话回顾、环境变更提示），以及对上文结论的追问或确认（如“已经修复了对吧”“所以是 X 导致的是吧”）。',
     executor: 'self',
     ...DISPATCH_LIGHT,
     note: '太小，冷启动一个 agy 会话不值'

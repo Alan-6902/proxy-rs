@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   DEFAULT_INTENTS,
   DEFAULT_TEST_CASES,
+  INTENT_DESCRIPTIONS_REPLACED_IN_VERSION,
   INTENT_ROUTER_HOME_SEGMENTS,
   INTENT_ROUTER_TOKEN_HEADER,
   MAGPIE_DEFAULT_ADDR,
@@ -103,6 +104,28 @@ describe('配置校验', () => {
     ).toThrow(/dispatchSmall/)
   })
 
+  it('版本 2 配置把没改过的旧默认描述换成新描述，改过的保留', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
+    const old = INTENT_DESCRIPTIONS_REPLACED_IN_VERSION[3]
+    const intents = DEFAULT_INTENTS.map((item) =>
+      item.id === 'review'
+        ? { ...item, description: '我自己写的评审说明' }
+        : old[item.id]
+          ? { ...item, description: old[item.id] }
+          : item
+    )
+    writeFileSync(
+      join(dir, 'intent-router.json'),
+      JSON.stringify({ version: 2, intents, testCases: DEFAULT_TEST_CASES, models: [] })
+    )
+    const loaded = loadIntentConfig(dir)
+    const byId = new Map(loaded.intents.map((item) => [item.id, item.description]))
+    expect(byId.get('review')).toBe('我自己写的评审说明')
+    for (const item of DEFAULT_INTENTS)
+      if (item.id !== 'review') expect(byId.get(item.id)).toBe(item.description)
+    expect(byId.get('tidy')).toContain('不属于此类')
+  })
+
   it('老版本配置只补一次新版本的默认意图与测试用例', () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
     const file = join(dir, 'intent-router.json')
@@ -113,7 +136,7 @@ describe('配置校验', () => {
       JSON.stringify({ version: 1, intents: legacyIntents, testCases: legacyCases, models: [] })
     )
     const upgraded = loadIntentConfig(dir)
-    expect(upgraded.version).toBe(2)
+    expect(upgraded.version).toBe(3)
     expect(upgraded.intents.map((item) => item.id)).toEqual(
       DEFAULT_INTENTS.map((item) => item.id)
         .filter((id) => id !== 'desktopGui')

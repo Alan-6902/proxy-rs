@@ -11,6 +11,7 @@ import {
   DEFAULT_TEST_CASES,
   INTENT_DESCRIPTIONS_REPLACED_IN_VERSION,
   INTENT_EVOLVE_INTERVAL_MS,
+  INTENT_ROUTER_BODY_LIMIT,
   INTENT_ROUTER_CONFIG_VERSION,
   INTENT_ROUTER_HOME_SEGMENTS,
   INTENT_ROUTER_TOKEN_HEADER,
@@ -796,6 +797,15 @@ describe('服务与 hook 端到端', () => {
     expect(body.advice).toMatchObject({ decision: 'dispatch', intent: 'explain' })
     expect(model.requests[0]).toMatchObject({ path: '/v1/messages', key: 'kiro-client-key' })
     expect(service.snapshot().recent[0]).toMatchObject({ host: 'claude', decision: 'dispatch' })
+  })
+
+  it('请求体超过上限返回 413，而不是直接断开连接', async () => {
+    const response = await post(
+      { [INTENT_ROUTER_TOKEN_HEADER]: token() },
+      { prompt: 'x'.repeat(INTENT_ROUTER_BODY_LIMIT + 1024), host: 'claude', inOrca: true }
+    )
+    expect(response.status).toBe(413)
+    expect(model.requests).toHaveLength(0)
   })
 
   it('关闭服务后不再监听', async () => {

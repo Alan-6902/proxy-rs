@@ -1118,10 +1118,12 @@ function readBody(req: IncomingMessage): Promise<string> {
     const chunks: Buffer[] = []
     let size = 0
     req.on('data', (chunk: Buffer) => {
+      // 超限后只读不存：req.destroy() 会连带关掉响应用的 socket，413 就发不出去了
+      if (size > INTENT_ROUTER_BODY_LIMIT) return
       size += chunk.length
       if (size > INTENT_ROUTER_BODY_LIMIT) {
+        chunks.length = 0
         reject(new Error('tooLarge'))
-        req.destroy()
         return
       }
       chunks.push(chunk)

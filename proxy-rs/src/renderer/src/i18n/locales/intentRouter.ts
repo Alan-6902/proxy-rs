@@ -111,7 +111,8 @@ export const intentRouterZh = {
     large: '大'
   },
   policiesHelp:
-    '每类意图交给哪个执行者：执行者就是当前会话的宿主就在当前会话做，否则经 Orca 派给它（置信度低、规模小、不在 Orca 时仍在当前会话做）。识别模型只看「名称」和「说明」；「条件」会写进给主 agent 的建议里。',
+    '每类意图交给哪个执行者：执行者就是当前会话的宿主就在当前会话做，否则经 Orca 派给它（置信度低、规模小、不在 Orca 时仍在当前会话做）。识别模型只看「名称」和「说明」；「条件」会写进给主 agent 的建议里。拖动左侧把手调整顺序：识别时按这个顺序列给模型，点名派发时沿用最靠前的同执行者、配了模型的那条。',
+  dragToReorder: '拖动调整顺序',
   colIntent: '意图',
   colAgent: '执行者',
   colModel: '模型 · 强度',
@@ -390,7 +391,8 @@ export const intentRouterEn: IntentRouterStrings = {
     large: 'Large'
   },
   policiesHelp:
-    'Which agent each intent goes to: the current session handles it when the agent is its own host, otherwise it is dispatched via Orca (low confidence, small scale or no Orca keep it in the session). The classifier sees only name and description; the condition goes into the advice.',
+    'Which agent each intent goes to: the current session handles it when the agent is its own host, otherwise it is dispatched via Orca (low confidence, small scale or no Orca keep it in the session). The classifier sees only name and description; the condition goes into the advice. Drag the handle to reorder: the classifier sees intents in this order, and an explicit dispatch uses the model of the first intent with that agent.',
+  dragToReorder: 'Drag to reorder',
   colIntent: 'Intent',
   colAgent: 'Agent',
   colModel: 'Model · effort',

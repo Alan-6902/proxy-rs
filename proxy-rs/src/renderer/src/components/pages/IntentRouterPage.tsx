@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Copy, Play, Plus, RefreshCw, Route, Save, Trash2 } from 'lucide-react'
+import { Reorder, useDragControls } from 'framer-motion'
+import { Copy, GripVertical, Play, Plus, RefreshCw, Route, Save, Trash2 } from 'lucide-react'
 import { Badge, Button, Input, PageHeader, SegmentedTabs, Select, Switch } from '../ui'
 import { useTranslation } from '../../hooks/useTranslation'
 import {
@@ -771,6 +772,93 @@ function ModelsTab({
   )
 }
 
+/** 一条策略一张卡片；只有左侧把手能拖，避免拖动时误选输入框里的文字 */
+function PolicyCard({
+  item,
+  index,
+  s,
+  onChange
+}: {
+  item: IntentPolicy
+  index: number
+  s: Translate
+  onChange: (patch: Partial<IntentPolicy>) => void
+}): React.JSX.Element {
+  const controls = useDragControls()
+  return (
+    <Reorder.Item
+      value={item}
+      dragListener={false}
+      dragControls={controls}
+      className="relative flex gap-3 rounded-2xl border border-border/70 bg-muted/10 p-3 shadow-sm"
+      whileDrag={{ scale: 1.01, boxShadow: '0 12px 32px rgba(0,0,0,0.35)', zIndex: 20 }}
+    >
+      <div className="flex w-6 shrink-0 flex-col items-center gap-1 pt-2">
+        <span className="text-[11px] font-semibold tabular-nums text-muted-foreground">
+          {index + 1}
+        </span>
+        <button
+          type="button"
+          aria-label={s('dragToReorder')}
+          title={s('dragToReorder')}
+          className="cursor-grab touch-none rounded-md p-0.5 text-muted-foreground hover:bg-muted/40 hover:text-foreground active:cursor-grabbing"
+          onPointerDown={(event) => controls.start(event)}
+        >
+          <GripVertical className="size-4" />
+        </button>
+      </div>
+      <div className={`${POLICY_GRID} grid min-w-0 flex-1 gap-3`}>
+        <div className="min-w-0 space-y-2">
+          <div className="flex items-center gap-2">
+            <Input
+              className="h-9 text-sm font-medium"
+              value={item.label}
+              onChange={(event) => onChange({ label: event.target.value })}
+            />
+            <code className="w-24 shrink-0 truncate rounded-md bg-muted/40 px-1.5 py-0.5 text-center text-[10px] text-muted-foreground">
+              {item.id}
+            </code>
+          </div>
+          <textarea
+            className={`${textareaClass} ${AUTO_HEIGHT} min-h-[2.75rem] font-sans text-xs`}
+            value={item.description}
+            onChange={(event) => onChange({ description: event.target.value })}
+          />
+        </div>
+        <div className="grid grid-cols-2 content-start items-center gap-2">
+          <Select
+            value={item.agent}
+            options={INTENT_AGENTS.map((value) => ({ value, label: value }))}
+            onChange={(value) => onChange({ agent: value as IntentAgent, model: '', effort: '' })}
+          />
+          <ModelPicker
+            key={item.agent}
+            agent={item.agent}
+            model={item.model}
+            effort={item.effort}
+            s={s}
+            className="contents"
+            onChange={onChange}
+          />
+          <label className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={Boolean(item.dispatchSmall)}
+              onChange={(event) => onChange({ dispatchSmall: event.target.checked || undefined })}
+            />
+            {s('dispatchSmall')}
+          </label>
+        </div>
+        <textarea
+          className={`${textareaClass} ${AUTO_HEIGHT} min-h-[2.75rem] font-sans text-xs`}
+          value={item.note}
+          onChange={(event) => onChange({ note: event.target.value })}
+        />
+      </div>
+    </Reorder.Item>
+  )
+}
+
 function PoliciesTab({
   snapshot,
   s,
@@ -784,8 +872,9 @@ function PoliciesTab({
 }): React.JSX.Element {
   const [draft, setDraft] = useState<IntentPolicy[]>(snapshot.config.intents)
   useEffect(() => setDraft(snapshot.config.intents), [snapshot.config.intents])
-  const update = (index: number, patch: Partial<IntentPolicy>): void =>
-    setDraft((current) => current.map((item, i) => (i === index ? { ...item, ...patch } : item)))
+  // 按 id 改：拖动排序后下标会变
+  const update = (id: string, patch: Partial<IntentPolicy>): void =>
+    setDraft((current) => current.map((item) => (item.id === id ? { ...item, ...patch } : item)))
   return (
     <Section
       title={s('tabPolicies')}
@@ -808,71 +897,26 @@ function PoliciesTab({
         </>
       }
     >
-      <div className="divide-y divide-border/60">
-        <div
-          className={`${POLICY_GRID} hidden pb-2 text-xs font-medium text-muted-foreground lg:grid`}
-        >
-          <span>{s('colIntent')}</span>
-          <span>
-            {s('colAgent')} · {s('colModel')}
-          </span>
-          <span>{s('colNote')}</span>
-        </div>
-        {draft.map((item, index) => (
-          <div key={item.id} className={`${POLICY_GRID} grid gap-3 py-4`}>
-            <div className="min-w-0 space-y-2">
-              <div className="flex items-center gap-2">
-                <Input
-                  className="h-9 text-sm font-medium"
-                  value={item.label}
-                  onChange={(event) => update(index, { label: event.target.value })}
-                />
-                <code className="w-24 shrink-0 truncate rounded-md bg-muted/40 px-1.5 py-0.5 text-center text-[10px] text-muted-foreground">
-                  {item.id}
-                </code>
-              </div>
-              <textarea
-                className={`${textareaClass} ${AUTO_HEIGHT} min-h-[2.75rem] font-sans text-xs`}
-                value={item.description}
-                onChange={(event) => update(index, { description: event.target.value })}
-              />
-            </div>
-            <div className="grid grid-cols-2 content-start items-center gap-2">
-              <Select
-                value={item.agent}
-                options={INTENT_AGENTS.map((value) => ({ value, label: value }))}
-                onChange={(value) =>
-                  update(index, { agent: value as IntentAgent, model: '', effort: '' })
-                }
-              />
-              <ModelPicker
-                key={`${item.id}:${item.agent}`}
-                agent={item.agent}
-                model={item.model}
-                effort={item.effort}
-                s={s}
-                className="contents"
-                onChange={(patch) => update(index, patch)}
-              />
-              <label className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
-                <input
-                  type="checkbox"
-                  checked={Boolean(item.dispatchSmall)}
-                  onChange={(event) =>
-                    update(index, { dispatchSmall: event.target.checked || undefined })
-                  }
-                />
-                {s('dispatchSmall')}
-              </label>
-            </div>
-            <textarea
-              className={`${textareaClass} ${AUTO_HEIGHT} min-h-[2.75rem] font-sans text-xs`}
-              value={item.note}
-              onChange={(event) => update(index, { note: event.target.value })}
-            />
-          </div>
-        ))}
+      <div
+        className={`${POLICY_GRID} hidden pb-2 pl-12 pr-3 text-xs font-medium text-muted-foreground lg:grid`}
+      >
+        <span>{s('colIntent')}</span>
+        <span>
+          {s('colAgent')} · {s('colModel')}
+        </span>
+        <span>{s('colNote')}</span>
       </div>
+      <Reorder.Group axis="y" values={draft} onReorder={setDraft} className="space-y-3">
+        {draft.map((item, index) => (
+          <PolicyCard
+            key={item.id}
+            item={item}
+            index={index}
+            s={s}
+            onChange={(patch) => update(item.id, patch)}
+          />
+        ))}
+      </Reorder.Group>
     </Section>
   )
 }

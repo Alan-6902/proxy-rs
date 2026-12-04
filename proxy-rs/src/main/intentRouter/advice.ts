@@ -40,12 +40,14 @@ const AGENT_ALIASES: Array<[RegExp, IntentAgent]> = [
 const DISPATCH_PATTERN =
   /(?:交给|派给|派发给|转给|丢给|让)\s*(agy|antigravity|gemini|codex|claude|cursor)/i
 const SELF_PATTERN = /你自己(?:来)?(?:做|干|完成|处理|搞)|不要派|别派|不用派/
+// 斜杠命令：首个词是 /名字，名字里不再有 /；以 /Users/... 这类绝对路径开头的消息不算
+const SLASH_COMMAND_PATTERN = /^\/[^/\s]+(?:\s|$)/
 
 export function skipReason(prompt: string, minChars: number): IntentSkipReason | null {
   const trimmed = prompt.trim()
   if (WORKER_MARKERS.some((marker) => trimmed.includes(marker))) return 'workerPrompt'
   if (SYSTEM_MESSAGE_PATTERNS.some((pattern) => pattern.test(trimmed))) return 'systemMessage'
-  if (trimmed.startsWith('/')) return 'slashCommand'
+  if (SLASH_COMMAND_PATTERN.test(trimmed)) return 'slashCommand'
   if ([...trimmed].length < minChars) return 'tooShort'
   return null
 }
@@ -312,7 +314,9 @@ function finalize(
       `命令模板（标题末尾保留${tag || '建议编号'}，用来回收派发效果）：${dispatchCommand(advice.agent, advice.model, advice.effort, advice.id)}`
     )
     if (advice.agent === 'antigravity') lines.push(AGY_START_UNCONFIRMED_HINT)
-    lines.push('派发后结束本轮等 Orca 唤醒；回传后核对交付物，并在 agy 日志里核对实际模型。')
+    lines.push(
+      `派发后结束本轮等 Orca 唤醒；回传后核对交付物，并${advice.agent === 'antigravity' ? '在 agy 日志里' : ''}核对实际模型。`
+    )
   }
   lines.push('（这是 Proxy RS 意图识别的参考建议；用户点名和护栏优先，最终由你判断。）')
   return { ...advice, text: lines.join('\n') }

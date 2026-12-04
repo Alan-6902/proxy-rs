@@ -321,6 +321,10 @@ describe('识别结果解析', () => {
 describe('跳过与点名', () => {
   it('跳过斜杠命令、过短消息和 Orca worker 前导语', () => {
     expect(skipReason('/compact', 8)).toBe('slashCommand')
+    expect(skipReason('/sync-rs kiro 看看上游', 8)).toBe('slashCommand')
+    expect(skipReason('/claude-hud:setup', 8)).toBe('slashCommand')
+    // 绝对路径开头的正常消息不是斜杠命令
+    expect(skipReason('/Users/ma/Downloads/test-project 这个目录里做个小功能', 8)).toBeNull()
     expect(skipReason('好的', 8)).toBe('tooShort')
     expect(
       skipReason(
@@ -435,6 +439,14 @@ describe('决策与降级', () => {
       model: 'gemini-4-neon',
       effort: 'high'
     })
+    expect(advice.text).toContain('在 agy 日志里核对实际模型')
+  })
+
+  it('派给非 antigravity 的执行者不提 agy 日志', () => {
+    const advice = decideFromExplicit(config, { decision: 'dispatch', agent: 'codex' }, inOrca)
+    expect(advice.decision).toBe('dispatch')
+    expect(advice.text).toContain('核对实际模型')
+    expect(advice.text).not.toContain('agy')
   })
 
   it('命令模板只在有模型时带强度，含特殊字符的模型名加引号', () => {

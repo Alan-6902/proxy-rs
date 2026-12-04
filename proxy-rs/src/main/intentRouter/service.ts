@@ -6,6 +6,7 @@ import {
   INTENT_AGENTS,
   INTENT_CHOICES,
   INTENT_EFFORTS,
+  INTENT_EVOLVE_INTERVAL_MS,
   INTENT_FOLLOWUP_WINDOW_MS,
   INTENT_HOSTS,
   INTENT_OTHER,
@@ -103,6 +104,10 @@ const ORCA_FIRST_SYNC_MS = 15_000
 const ORCA_TRACK_DAYS = 7
 /** 进化 worker 的证据条数上限 */
 const EVOLVE_EVIDENCE_LIMIT = 60
+/** 多久检查一次自进化定时复盘是否到期 */
+const EVOLVE_CHECK_MS = 10 * 60_000
+/** 进行中的进化 run 未超过此时长时，跳过本轮定时复盘 */
+const EVOLVE_ACTIVE_RUN_MAX_MS = DAY_MS
 const PROPOSAL_SUMMARY_CHARS = 300
 const SESSION_CHARS = 200
 
@@ -181,6 +186,9 @@ export class IntentRouterService {
   private syncTimer: NodeJS.Timeout | null = null
   private firstSync: NodeJS.Timeout | null = null
   private syncing = false
+  private evolveTimer: NodeJS.Timeout | null = null
+  private checkingScheduledEvolve = false
+  private lastScheduledFailAt: number | null = null
 
   constructor(private readonly options: IntentRouterServiceOptions) {
     this.now = options.now ?? Date.now
@@ -222,13 +230,17 @@ export class IntentRouterService {
       this.firstSync.unref?.()
       this.syncTimer.unref?.()
     }
+    this.evolveTimer = setInterval(() => void this.checkScheduledEvolve(), EVOLVE_CHECK_MS)
+    this.evolveTimer.unref?.()
   }
 
   async stop(): Promise<void> {
     if (this.firstSync) clearTimeout(this.firstSync)
     if (this.syncTimer) clearInterval(this.syncTimer)
+    if (this.evolveTimer) clearInterval(this.evolveTimer)
     this.firstSync = null
     this.syncTimer = null
+    this.evolveTimer = null
     await this.closeServer()
   }
 
@@ -251,6 +263,15 @@ export class IntentRouterService {
 
   async save(input: IntentRouterConfigInput): Promise<IntentRouterSnapshot> {
     this.commit(input)
+    if (
+      input.evolveSchedule !== undefined ||
+      input.evolveWorktree !== undefined ||
+      input.evolveAgent !== undefined ||
+      input.evolveModel !== undefined ||
+      input.evolveEffort !== undefined
+    ) {
+      this.lastScheduledFailAt = null
+    }
     this.writeEndpoint()
     await this.applyServerState()
     return this.snapshot()
@@ -503,7 +524,71 @@ export class IntentRouterService {
       effects: computeEffects(this.evolveState.ledger, routes, feedbackOf, this.now()),
       runs: [...this.evolveState.runs].reverse(),
       examples: [...this.config.examples].reverse(),
-      orcaAvailable: Boolean(this.orca?.available())
+      orcaAvailable: Boolean(this.orca?.available()),
+      nextScheduledReviewAt: this.nextScheduledReviewAt()
+    }
+  }
+
+  /** 计算下一次定时复盘时间戳；未开启、未配工作区或 Orca 不可用时返回 null */
+  private nextScheduledReviewAt(): number | null {
+    const intervalMs = INTENT_EVOLVE_INTERVAL_MS[this.config.evolveSchedule]
+    const worktree = this.config.evolveWorktree.trim()
+    if (intervalMs === null || !worktree || !isAbsolute(worktree) || !this.orca?.available())
+      return null
+    const now = this.now()
+    const lastRunAt = this.evolveState.runs.at(-1)?.at ?? null
+    const anchor =
+      lastRunAt !== null && this.lastScheduledFailAt !== null
+        ? Math.max(lastRunAt, this.lastScheduledFailAt)
+        : (lastRunAt ?? this.lastScheduledFailAt)
+    if (anchor === null) return now
+    return Math.max(now, anchor + intervalMs)
+  }
+
+  /** 检查自进化定时复盘是否到期，到期且满足条件时派发一次全面复盘 */
+  async checkScheduledEvolve(): Promise<boolean> {
+    if (this.checkingScheduledEvolve) return false
+    const intervalMs = INTENT_EVOLVE_INTERVAL_MS[this.config.evolveSchedule]
+    if (intervalMs === null) return false
+    const worktree = this.config.evolveWorktree.trim()
+    if (!worktree || !isAbsolute(worktree) || !this.orca?.available()) return false
+    const now = this.now()
+    const lastRun = this.evolveState.runs.at(-1) ?? null
+    const anchor =
+      lastRun !== null && this.lastScheduledFailAt !== null
+        ? Math.max(lastRun.at, this.lastScheduledFailAt)
+        : (lastRun?.at ?? this.lastScheduledFailAt)
+    if (anchor !== null && now - anchor < intervalMs) return false
+    if (
+      lastRun &&
+      (lastRun.status === 'started' || lastRun.status === 'running') &&
+      now - lastRun.at <= EVOLVE_ACTIVE_RUN_MAX_MS
+    ) {
+      this.log(`定时复盘跳过：上一次进化任务 ${lastRun.id} 仍在进行中`)
+      return false
+    }
+    const routes = lastRun ? this.events.routesSince(lastRun.at + 1) : this.history()
+    if (!routes.some((event) => !event.skip && !event.explicit)) {
+      this.log('定时复盘跳过：自上一次复盘以来没有新的识别记录')
+      return false
+    }
+    this.checkingScheduledEvolve = true
+    try {
+      await this.startEvolveWorker({
+        suggestionId: null,
+        agent: this.config.evolveAgent,
+        model: this.config.evolveModel,
+        effort: this.config.evolveEffort,
+        worktree
+      })
+      this.log(`定时复盘已派发：${this.config.evolveAgent} (${worktree})`)
+      return true
+    } catch (error) {
+      this.lastScheduledFailAt = now
+      this.log(`定时复盘派发失败，等待下个周期：${(error as Error).message}`)
+      return false
+    } finally {
+      this.checkingScheduledEvolve = false
     }
   }
 
@@ -610,7 +695,20 @@ export class IntentRouterService {
     }
     this.evolveState.runs.push(run)
     this.saveEvolve()
-    if (this.config.evolveWorktree !== worktree) this.commit({ evolveWorktree: worktree })
+    this.lastScheduledFailAt = null
+    if (
+      this.config.evolveWorktree !== worktree ||
+      this.config.evolveAgent !== run.agent ||
+      this.config.evolveModel !== model ||
+      this.config.evolveEffort !== input.effort
+    ) {
+      this.commit({
+        evolveWorktree: worktree,
+        evolveAgent: run.agent,
+        evolveModel: model,
+        evolveEffort: input.effort
+      })
+    }
     return this.evolve()
   }
 

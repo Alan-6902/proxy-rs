@@ -10,12 +10,14 @@ import {
   DEFAULT_INTENTS,
   DEFAULT_TEST_CASES,
   INTENT_DESCRIPTIONS_REPLACED_IN_VERSION,
+  INTENT_EVOLVE_INTERVAL_MS,
   INTENT_ROUTER_CONFIG_VERSION,
   INTENT_ROUTER_HOME_SEGMENTS,
   INTENT_ROUTER_TOKEN_HEADER,
   MAGPIE_DEFAULT_ADDR,
   defaultIntentRouterConfig,
   type IntentClassification,
+  type IntentEvolveSchedule,
   type IntentFeedbackEvent,
   type IntentRouteEvent
 } from '../../src/shared/intentRouter'
@@ -114,6 +116,48 @@ describe('配置校验', () => {
         intents: [{ ...DEFAULT_INTENTS[0], dispatchSmall: 'yes' as unknown as boolean }]
       })
     ).toThrow(/dispatchSmall/)
+    expect(() =>
+      mergeIntentConfig(base, {
+        evolveSchedule: 'hourly' as unknown as IntentEvolveSchedule
+      })
+    ).toThrow(/evolveSchedule/)
+    expect(() =>
+      mergeIntentConfig(base, {
+        evolveEffort: 'high',
+        evolveModel: ''
+      })
+    ).toThrow(/必须指定模型/)
+  })
+
+  it('老配置缺少自进化定时复盘与 worker 字段时按默认值补齐', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
+    writeFileSync(
+      join(dir, 'intent-router.json'),
+      JSON.stringify({
+        version: INTENT_ROUTER_CONFIG_VERSION,
+        enabled: true,
+        port: 12895,
+        activeModelId: null,
+        timeoutMs: 6000,
+        maxTokens: 300,
+        minConfidence: 0.6,
+        askBelow: 0.85,
+        minPromptChars: 8,
+        evolveWorktree: '/tmp/legacy-wt',
+        models: [],
+        intents: DEFAULT_INTENTS,
+        testCases: DEFAULT_TEST_CASES,
+        examples: []
+      })
+    )
+    const loaded = loadIntentConfig(dir)
+    expect(loaded).toMatchObject({
+      evolveWorktree: '/tmp/legacy-wt',
+      evolveSchedule: 'off',
+      evolveAgent: 'claude',
+      evolveModel: '',
+      evolveEffort: ''
+    })
   })
 
   it('版本 2 配置把没改过的旧默认描述换成新描述，改过的保留', () => {
@@ -1140,5 +1184,157 @@ describe('执行者模型清单', () => {
     expect(runs).toBe(2)
     await catalog.list(true)
     expect(runs).toBe(3)
+  })
+})
+
+describe('自进化定时复盘调度', () => {
+  let home: string
+  let model: Awaited<ReturnType<typeof fakeModel>>
+  let orca: FakeOrca
+  let service: IntentRouterService
+  let now: number
+  let logs: string[]
+  let failStartError: Error | null
+
+  beforeEach(async () => {
+    home = mkdtempSync(join(tmpdir(), 'intent-schedule-'))
+    model = await fakeModel()
+    now = Date.UTC(2026, 5, 1, 0, 0, 0)
+    logs = []
+    failStartError = null
+    orca = new FakeOrca()
+    const baseStartWorker = orca.startWorker.bind(orca)
+    orca.startWorker = async (options) => {
+      if (failStartError) throw failStartError
+      return baseStartWorker(options)
+    }
+    const port = await freePort()
+    const kiroConfig = join(home, 'config.json')
+    writeFileSync(kiroConfig, JSON.stringify({ apiKey: 'k', port: 1 }))
+    service = new IntentRouterService({
+      configDir: join(home, 'userData'),
+      homeDir: join(home, ...INTENT_ROUTER_HOME_SEGMENTS),
+      kiroConfigPath: () => kiroConfig,
+      magpieGatewayPath: join(home, 'gateway.json'),
+      hookSource: null,
+      orca,
+      now: () => now,
+      log: (message) => logs.push(message)
+    })
+    await service.start()
+    await service.save({
+      port,
+      models: [
+        {
+          id: 'fake',
+          label: 'Fake',
+          protocol: 'anthropic',
+          baseUrl: model.url,
+          model: 'flash',
+          keySource: 'kiroConfig'
+        }
+      ],
+      activeModelId: 'fake',
+      evolveWorktree: '/tmp/worktree-a',
+      evolveAgent: 'codex',
+      evolveModel: 'gpt-6.2-sol',
+      evolveEffort: 'high'
+    })
+  })
+
+  afterEach(async () => {
+    await service.stop()
+    await new Promise((done) => model.server.close(done))
+  })
+
+  const routeOnce = async (prompt: string): Promise<void> => {
+    await service.route({ prompt, host: 'claude', inOrca: true, session: 'sched-s' })
+  }
+
+  it('周期关闭时不派发且下次复盘时间为 null', async () => {
+    await routeOnce('解释一下号池调度的实现')
+    expect(service.evolve().nextScheduledReviewAt).toBeNull()
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    expect(orca.started).toHaveLength(0)
+  })
+
+  it('没有新的非跳过非点名识别记录时跳过并记日志', async () => {
+    await service.save({ evolveSchedule: '6h' })
+    expect(service.evolve().nextScheduledReviewAt).toBe(now)
+    // 太短跳过和点名记录都不算新识别记录
+    await routeOnce('好')
+    await routeOnce('这个交给 agy 去看一下')
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    expect(orca.started).toHaveLength(0)
+    expect(logs.some((line) => line.includes('没有新的识别记录'))).toBe(true)
+  })
+
+  it('到期派发一次；未到期不派；上次 run 仍在进行跳过；完成后有新记录再次派发', async () => {
+    const interval6h = INTENT_EVOLVE_INTERVAL_MS['6h']!
+    await service.save({ evolveSchedule: '6h' })
+    await routeOnce('解释一下号池调度的实现')
+    now += 1_000
+
+    // 首次到期派发
+    expect(await service.checkScheduledEvolve()).toBe(true)
+    expect(orca.started).toHaveLength(1)
+    expect(orca.started[0]).toMatchObject({
+      worktree: '/tmp/worktree-a',
+      agent: 'codex',
+      model: 'gpt-6.2-sol',
+      effort: 'high'
+    })
+    const firstRun = service.evolve().runs[0]
+    expect(service.evolve().nextScheduledReviewAt).toBe(firstRun.at + interval6h)
+
+    // 未到期不派（即使有新识别记录）
+    now += interval6h / 2
+    await routeOnce('评审并发写入逻辑是否有竞态')
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    expect(orca.started).toHaveLength(1)
+
+    // 到期但上次 run 仍处于 started 且未超 24 小时：跳过并记日志
+    now = firstRun.at + interval6h + 1
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    expect(orca.started).toHaveLength(1)
+    expect(logs.some((line) => line.includes('仍在进行中'))).toBe(true)
+
+    // 同步 Orca 标记上次 run 已完成后，因有新记录且已到期，再次检查立即派发
+    orca.tasks = [
+      { taskId: 'task_evolve1', title: 'x', status: 'completed', tag: firstRun.id, evolve: true }
+    ]
+    await service.syncOrca()
+    expect(await service.checkScheduledEvolve()).toBe(true)
+    expect(orca.started).toHaveLength(2)
+
+    // 上次 run 超过 24 小时仍处于 started 时，不再阻塞新一次定时复盘
+    const secondRun = service.evolve().runs[0]
+    now = secondRun.at + 24 * 3_600_000 + 1
+    await routeOnce('解释一下自进化模块怎么工作')
+    expect(await service.checkScheduledEvolve()).toBe(true)
+    expect(orca.started).toHaveLength(3)
+  })
+
+  it('派发失败只写日志，不重试，等下一个周期', async () => {
+    const interval6h = INTENT_EVOLVE_INTERVAL_MS['6h']!
+    await service.save({ evolveSchedule: '6h' })
+    await routeOnce('解释一下号池调度的实现')
+    failStartError = new Error('Orca 临时不可用')
+
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    expect(orca.started).toHaveLength(0)
+    expect(logs.some((line) => line.includes('定时复盘派发失败'))).toBe(true)
+    expect(service.evolve().nextScheduledReviewAt).toBe(now + interval6h)
+
+    // 下一个检查周期（10 分钟后）即使恢复也不重试
+    failStartError = null
+    now += 10 * 60_000
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    expect(orca.started).toHaveLength(0)
+
+    // 等满一个完整周期后再次尝试并成功派发
+    now += interval6h
+    expect(await service.checkScheduledEvolve()).toBe(true)
+    expect(orca.started).toHaveLength(1)
   })
 })

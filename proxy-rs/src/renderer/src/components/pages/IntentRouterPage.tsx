@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Reorder, useDragControls } from 'framer-motion'
 import { Copy, GripVertical, Play, Plus, RefreshCw, Route, Save, Trash2 } from 'lucide-react'
 import { Badge, Button, Input, PageHeader, SegmentedTabs, Select, Switch } from '../ui'
 import { useTranslation } from '../../hooks/useTranslation'
+import type { IpcResult } from '../../../../shared/ipcResult'
 import {
   DEFAULT_INTENTS,
   DEFAULT_TEST_CASES,
@@ -54,6 +55,14 @@ const textareaClass =
 const POLICY_GRID = 'lg:grid-cols-[minmax(0,1.5fr)_minmax(22rem,26rem)_minmax(0,1fr)] lg:gap-4'
 /** 文本框随内容撑高，不出内部滚动条 */
 const AUTO_HEIGHT = 'resize-none [field-sizing:content]'
+/** 策略表停止编辑后自动保存的防抖间隔（毫秒） */
+const POLICIES_AUTOSAVE_DEBOUNCE_MS = 800
+
+type PoliciesSaveState =
+  | { status: 'idle' }
+  | { status: 'saving' }
+  | { status: 'saved' }
+  | { status: 'error'; message: string }
 
 function newId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}`
@@ -862,16 +871,111 @@ function PolicyCard({
 function PoliciesTab({
   snapshot,
   s,
-  busy,
   onSave
 }: {
   snapshot: IntentRouterSnapshot
   s: Translate
-  busy: boolean
-  onSave: (input: IntentRouterConfigInput) => Promise<boolean>
+  onSave: (input: IntentRouterConfigInput) => Promise<IpcResult<IntentRouterSnapshot>>
 }): React.JSX.Element {
   const [draft, setDraft] = useState<IntentPolicy[]>(snapshot.config.intents)
-  useEffect(() => setDraft(snapshot.config.intents), [snapshot.config.intents])
+  const [saveState, setSaveState] = useState<PoliciesSaveState>({ status: 'idle' })
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const onSaveRef = useRef(onSave)
+  onSaveRef.current = onSave
+
+  const initialKey = JSON.stringify(snapshot.config.intents)
+  const lastServerKeyRef = useRef(initialKey)
+  const lastSubmittedKeyRef = useRef(initialKey)
+  const inFlightRef = useRef(false)
+  const queuedDraftRef = useRef<IntentPolicy[] | null>(null)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+
+  // 放在防抖 effect 之前：切换页签卸载时把尚未发出的防抖改动顺手落盘
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (timerRef.current) {
+        clearTimeout(timerRef.current)
+        timerRef.current = null
+        const latest = draftRef.current
+        const latestKey = JSON.stringify(latest)
+        if (
+          !inFlightRef.current &&
+          latestKey !== lastSubmittedKeyRef.current &&
+          latestKey !== lastServerKeyRef.current
+        ) {
+          void onSaveRef.current({ intents: latest })
+        }
+      }
+    }
+  }, [])
+
+  // 只在服务端值与最近一次已保存/同步的服务端值不同时回写，避免保存回写打断正在输入的内容
+  useEffect(() => {
+    const incomingKey = JSON.stringify(snapshot.config.intents)
+    if (incomingKey === lastServerKeyRef.current) return
+    lastServerKeyRef.current = incomingKey
+    lastSubmittedKeyRef.current = incomingKey
+    setDraft(snapshot.config.intents)
+    setSaveState({ status: 'idle' })
+  }, [snapshot.config.intents])
+
+  const persist = useCallback(async (payload: IntentPolicy[]): Promise<void> => {
+    const sentKey = JSON.stringify(payload)
+    if (sentKey === lastSubmittedKeyRef.current || sentKey === lastServerKeyRef.current) {
+      if (mountedRef.current)
+        setSaveState((prev) => (prev.status === 'error' ? { status: 'saved' } : prev))
+      return
+    }
+    if (inFlightRef.current) {
+      queuedDraftRef.current = payload
+      return
+    }
+    inFlightRef.current = true
+    if (mountedRef.current) setSaveState({ status: 'saving' })
+    try {
+      const result = await onSaveRef.current({ intents: payload })
+      if (!result.success) {
+        if (mountedRef.current) setSaveState({ status: 'error', message: result.error })
+        return
+      }
+      lastSubmittedKeyRef.current = sentKey
+      lastServerKeyRef.current = JSON.stringify(result.data.config.intents)
+      if (mountedRef.current) setSaveState({ status: 'saved' })
+    } finally {
+      inFlightRef.current = false
+      const queued = queuedDraftRef.current
+      queuedDraftRef.current = null
+      if (queued) void persist(queued)
+    }
+  }, [])
+
+  useEffect(() => {
+    const currentKey = JSON.stringify(draft)
+    if (currentKey === lastSubmittedKeyRef.current || currentKey === lastServerKeyRef.current) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current)
+        timerRef.current = null
+      }
+      setSaveState((prev) => (prev.status === 'error' ? { status: 'saved' } : prev))
+      return
+    }
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null
+      void persist(draft)
+    }, POLICIES_AUTOSAVE_DEBOUNCE_MS)
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current)
+        timerRef.current = null
+      }
+    }
+  }, [draft, persist])
+
   // 按 id 改：拖动排序后下标会变
   const update = (id: string, patch: Partial<IntentPolicy>): void =>
     setDraft((current) => current.map((item) => (item.id === id ? { ...item, ...patch } : item)))
@@ -885,15 +989,23 @@ function PoliciesTab({
           <Button
             size="sm"
             variant="outline"
-            disabled={busy}
             onClick={() => setDraft(DEFAULT_INTENTS.map((item) => ({ ...item })))}
           >
             {s('restoreDefaults')}
           </Button>
-          <Button size="sm" disabled={busy} onClick={() => void onSave({ intents: draft })}>
-            <Save className="size-4" />
-            {s('save')}
-          </Button>
+          {saveState.status === 'saving' && (
+            <span className="self-center text-xs text-muted-foreground">{s('saving')}</span>
+          )}
+          {saveState.status === 'saved' && (
+            <span className="self-center text-xs text-emerald-600 dark:text-emerald-400">
+              {s('saved')}
+            </span>
+          )}
+          {saveState.status === 'error' && (
+            <span className="self-center text-xs text-destructive">
+              {s('saveFailed', { error: saveState.message })}
+            </span>
+          )}
         </>
       }
     >
@@ -1165,26 +1277,44 @@ export function IntentRouterPage({
     return () => clearInterval(timer)
   }, [api, refresh])
 
-  const save = useCallback(
-    async (input: IntentRouterConfigInput): Promise<boolean> => {
-      setBusy(true)
-      setError(null)
-      setNotice(null)
+  const saveConfig = useCallback(
+    async (
+      input: IntentRouterConfigInput,
+      options?: { quiet?: boolean }
+    ): Promise<IpcResult<IntentRouterSnapshot>> => {
+      if (!options?.quiet) {
+        setBusy(true)
+        setError(null)
+        setNotice(null)
+      }
       try {
         const result = await api.saveConfig(input)
         if (!result.success) {
-          setError(result.error)
-          return false
+          if (!options?.quiet) setError(result.error)
+          return result
         }
         setSnapshot(result.data)
-        setNotice(s('saved'))
-        setTimeout(() => setNotice(null), 1500)
-        return true
+        if (!options?.quiet) {
+          setNotice(s('saved'))
+          setTimeout(() => setNotice(null), 1500)
+        }
+        return result
       } finally {
-        setBusy(false)
+        if (!options?.quiet) setBusy(false)
       }
     },
     [api, s]
+  )
+
+  const save = useCallback(
+    async (input: IntentRouterConfigInput): Promise<boolean> => (await saveConfig(input)).success,
+    [saveConfig]
+  )
+
+  const saveQuiet = useCallback(
+    (input: IntentRouterConfigInput): Promise<IpcResult<IntentRouterSnapshot>> =>
+      saveConfig(input, { quiet: true }),
+    [saveConfig]
   )
 
   return (
@@ -1234,15 +1364,15 @@ export function IntentRouterPage({
           ) : tab === 'models' ? (
             <ModelsTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
           ) : tab === 'policies' ? (
-            <PoliciesTab snapshot={snapshot} s={s} busy={busy} onSave={save} />
+            <PoliciesTab snapshot={snapshot} s={s} onSave={saveQuiet} />
           ) : tab === 'bench' ? (
             <BenchTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
           ) : (
             <EvolveTab
               api={api}
               s={s}
-              intents={snapshot.config.intents}
-              defaultWorktree={snapshot.config.evolveWorktree}
+              config={snapshot.config}
+              onSaveConfig={saveQuiet}
               onIntentsChanged={() => void refresh()}
             />
           ))}

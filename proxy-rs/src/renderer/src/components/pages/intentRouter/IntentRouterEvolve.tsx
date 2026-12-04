@@ -1,13 +1,19 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot, Check, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react'
 import { Badge, Button, Select } from '../../ui'
+import type { IpcResult } from '../../../../../shared/ipcResult'
 import {
   INTENT_AGENTS,
+  INTENT_EVOLVE_SCHEDULES,
   type IntentAgent,
+  type IntentEvolveSchedule,
   type IntentEvolveSnapshot,
   type IntentPolicy,
   type IntentProposal,
   type IntentRouterApi,
+  type IntentRouterConfigInput,
+  type IntentRouterConfigView,
+  type IntentRouterSnapshot,
   type IntentSuggestion,
   type IntentTarget
 } from '../../../../../shared/intentRouter'
@@ -19,6 +25,17 @@ interface WorkerDraft {
   model: string
   effort: string
   worktree: string
+  schedule: IntentEvolveSchedule
+}
+
+function workerFromConfig(config: IntentRouterConfigView): WorkerDraft {
+  return {
+    agent: config.evolveAgent,
+    model: config.evolveModel,
+    effort: config.evolveEffort,
+    worktree: config.evolveWorktree,
+    schedule: config.evolveSchedule
+  }
 }
 
 function TargetEditor({
@@ -176,28 +193,32 @@ function ProposalDiff({
 export function EvolveTab({
   api,
   s,
-  intents,
-  defaultWorktree,
+  config,
+  onSaveConfig,
   onIntentsChanged
 }: {
   api: IntentRouterApi
   s: Translate
-  intents: IntentPolicy[]
-  defaultWorktree: string
+  config: IntentRouterConfigView
+  onSaveConfig: (input: IntentRouterConfigInput) => Promise<IpcResult<IntentRouterSnapshot>>
   /** 意图表被改动后通知页面刷新快照 */
   onIntentsChanged: () => void
 }): React.JSX.Element {
+  const intents = config.intents
   const [data, setData] = useState<IntentEvolveSnapshot | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [worktrees, setWorktrees] = useState<string[] | null>(null)
-  const [worker, setWorker] = useState<WorkerDraft>({
-    agent: 'claude',
-    model: '',
-    effort: '',
-    worktree: defaultWorktree
-  })
+  const [worker, setWorker] = useState<WorkerDraft>(() => workerFromConfig(config))
+  const workerRef = useRef(worker)
+  workerRef.current = worker
+  const onSaveConfigRef = useRef(onSaveConfig)
+  onSaveConfigRef.current = onSaveConfig
+  const lastServerWorkerKeyRef = useRef(JSON.stringify(workerFromConfig(config)))
+  const savingWorkerRef = useRef(false)
+  const queuedWorkerRef = useRef<WorkerDraft | null>(null)
+
   const load = useCallback(async () => {
     const result = await api.evolve()
     if (result.success) setData(result.data)
@@ -206,17 +227,75 @@ export function EvolveTab({
   useEffect(() => {
     void load()
   }, [load])
+
+  useEffect(() => {
+    const incoming = workerFromConfig(config)
+    const incomingKey = JSON.stringify(incoming)
+    if (incomingKey === lastServerWorkerKeyRef.current) return
+    lastServerWorkerKeyRef.current = incomingKey
+    setWorker(incoming)
+  }, [
+    config,
+    config.evolveAgent,
+    config.evolveModel,
+    config.evolveEffort,
+    config.evolveWorktree,
+    config.evolveSchedule
+  ])
+
+  const persistWorker = useCallback(
+    async (next: WorkerDraft): Promise<void> => {
+      if (savingWorkerRef.current) {
+        queuedWorkerRef.current = next
+        return
+      }
+      savingWorkerRef.current = true
+      try {
+        const result = await onSaveConfigRef.current({
+          evolveAgent: next.agent,
+          evolveModel: next.model,
+          evolveEffort: next.effort,
+          evolveWorktree: next.worktree,
+          evolveSchedule: next.schedule
+        })
+        if (!result.success) {
+          setError(result.error)
+          return
+        }
+        lastServerWorkerKeyRef.current = JSON.stringify(workerFromConfig(result.data.config))
+        setError(null)
+        await load()
+      } finally {
+        savingWorkerRef.current = false
+        const queued = queuedWorkerRef.current
+        queuedWorkerRef.current = null
+        if (queued) void persistWorker(queued)
+      }
+    },
+    [load]
+  )
+
+  const updateWorker = useCallback(
+    (patch: Partial<WorkerDraft>): void => {
+      const next: WorkerDraft = { ...workerRef.current, ...patch }
+      workerRef.current = next
+      setWorker(next)
+      void persistWorker(next)
+    },
+    [persistWorker]
+  )
+
   useEffect(() => {
     if (!data?.orcaAvailable || worktrees) return
     void api.listWorktrees().then((result) => {
       if (result.success) {
         setWorktrees(result.data)
-        setWorker((current) =>
-          current.worktree || !result.data[0] ? current : { ...current, worktree: result.data[0] }
-        )
+        if (!workerRef.current.worktree && result.data[0]) {
+          updateWorker({ worktree: result.data[0] })
+        }
       } else setError(result.error)
     })
-  }, [api, data?.orcaAvailable, worktrees])
+  }, [api, data?.orcaAvailable, worktrees, updateWorker])
 
   const run = async (
     action: () => Promise<
@@ -242,7 +321,17 @@ export function EvolveTab({
     }
   }
   const startWorker = (suggestionId: string | null): void =>
-    void run(() => api.startEvolveWorker({ suggestionId, ...worker }), s('workerStarted'))
+    void run(
+      () =>
+        api.startEvolveWorker({
+          suggestionId,
+          agent: worker.agent,
+          model: worker.model,
+          effort: worker.effort,
+          worktree: worker.worktree
+        }),
+      s('workerStarted')
+    )
   const canDispatch = Boolean(data?.orcaAvailable && worker.worktree)
   const labels = new Map(intents.map((item) => [item.id, item.label]))
 
@@ -275,7 +364,7 @@ export function EvolveTab({
                 options={[
                   ...new Set([...(worktrees ?? []), ...(worker.worktree ? [worker.worktree] : [])])
                 ].map((path) => ({ value: path, label: path }))}
-                onChange={(worktree) => setWorker((current) => ({ ...current, worktree }))}
+                onChange={(worktree) => updateWorker({ worktree })}
               />
             </label>
             <label className="space-y-1 text-xs">
@@ -284,12 +373,11 @@ export function EvolveTab({
                 value={worker.agent}
                 options={INTENT_AGENTS.map((item) => ({ value: item, label: item }))}
                 onChange={(agent) =>
-                  setWorker((current) => ({
-                    ...current,
+                  updateWorker({
                     agent: agent as IntentAgent,
                     model: '',
                     effort: ''
-                  }))
+                  })
                 }
               />
             </label>
@@ -303,10 +391,10 @@ export function EvolveTab({
                 model={worker.model}
                 effort={worker.effort}
                 s={s}
-                onChange={(patch) => setWorker((current) => ({ ...current, ...patch }))}
+                onChange={(patch) => updateWorker(patch)}
               />
             </div>
-            <div className="sm:col-span-2 lg:col-span-5">
+            <div className="flex flex-wrap items-end gap-3 sm:col-span-2 lg:col-span-5">
               <Button
                 size="sm"
                 variant="outline"
@@ -316,6 +404,23 @@ export function EvolveTab({
                 <Bot className="size-4" />
                 {s('fullReview')}
               </Button>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">{s('scheduleLabel')}</span>
+                <Select
+                  className="min-w-[8rem]"
+                  value={worker.schedule}
+                  options={INTENT_EVOLVE_SCHEDULES.map((value) => ({
+                    value,
+                    label: s(`schedule.${value}`)
+                  }))}
+                  onChange={(value) => updateWorker({ schedule: value as IntentEvolveSchedule })}
+                />
+              </label>
+              <span className="pb-2 text-xs tabular-nums text-muted-foreground">
+                {data?.nextScheduledReviewAt != null
+                  ? s('nextReviewAt', { time: dateTime(data.nextScheduledReviewAt) })
+                  : s('scheduleDisabled')}
+              </span>
             </div>
           </div>
         )}

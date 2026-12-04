@@ -199,6 +199,31 @@ export interface IntentRouterSettings {
   minPromptChars: number
   /** 进化 worker 用的 Orca 工作区（worktree 路径）；空串表示没选 */
   evolveWorktree: string
+  /** 自进化定时复盘周期；off 表示关闭 */
+  evolveSchedule: IntentEvolveSchedule
+  /** 进化 worker 使用的执行者 */
+  evolveAgent: IntentAgent
+  /** 进化 worker 使用的模型；空串表示默认 */
+  evolveModel: string
+  /** 进化 worker 使用的强度；空串表示不指定 */
+  evolveEffort: string
+}
+
+/** 自进化定时复盘周期 */
+export type IntentEvolveSchedule = 'off' | '6h' | 'daily' | 'weekly'
+export const INTENT_EVOLVE_SCHEDULES: readonly IntentEvolveSchedule[] = [
+  'off',
+  '6h',
+  'daily',
+  'weekly'
+]
+const HOUR_MS = 3_600_000
+/** 各定时复盘周期对应的毫秒间隔；off 为 null */
+export const INTENT_EVOLVE_INTERVAL_MS: Record<IntentEvolveSchedule, number | null> = {
+  off: null,
+  '6h': 6 * HOUR_MS,
+  daily: 24 * HOUR_MS,
+  weekly: 7 * 24 * HOUR_MS
 }
 
 /** 用户确认过意图的样本：识别时取相似的几条当示例 */
@@ -539,6 +564,8 @@ export interface IntentEvolveSnapshot {
   runs: IntentEvolveRun[]
   examples: IntentExample[]
   orcaAvailable: boolean
+  /** 下一次定时复盘的预计时间戳（毫秒）；未开启、未配工作区或 Orca 不可用时为 null */
+  nextScheduledReviewAt: number | null
 }
 
 export interface IntentEvolveWorkerInput {
@@ -815,6 +842,10 @@ export function defaultIntentRouterConfig(): IntentRouterConfig {
     askBelow: 0.85,
     minPromptChars: 8,
     evolveWorktree: '',
+    evolveSchedule: 'off',
+    evolveAgent: 'claude',
+    evolveModel: '',
+    evolveEffort: '',
     models: [],
     intents: DEFAULT_INTENTS.map((item) => ({ ...item })),
     testCases: DEFAULT_TEST_CASES.map((item) => ({ ...item })),

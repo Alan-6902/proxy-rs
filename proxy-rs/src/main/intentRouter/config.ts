@@ -6,6 +6,7 @@ import {
   INTENT_DESCRIPTIONS_REPLACED_IN_VERSION,
   INTENT_EFFORTS,
   INTENT_EVENT_PROMPT_CHARS,
+  INTENT_EVOLVE_SCHEDULES,
   INTENT_EXAMPLE_LIMIT,
   INTENT_KEY_SOURCES,
   INTENT_OTHER,
@@ -172,6 +173,17 @@ export function mergeIntentConfig(
     next.minPromptChars = Math.round(bounded(input.minPromptChars, 'minPromptChars', 0, 200))
   if (input.evolveWorktree !== undefined)
     next.evolveWorktree = text(input.evolveWorktree, 'evolveWorktree', 1_024)
+  if (input.evolveSchedule !== undefined)
+    next.evolveSchedule = oneOf(input.evolveSchedule, INTENT_EVOLVE_SCHEDULES, 'evolveSchedule')
+  if (input.evolveAgent !== undefined)
+    next.evolveAgent = oneOf<IntentAgent>(input.evolveAgent, INTENT_AGENTS, 'evolveAgent')
+  if (input.evolveModel !== undefined)
+    next.evolveModel = text(input.evolveModel, 'evolveModel', 200)
+  if (input.evolveEffort !== undefined)
+    next.evolveEffort = oneOf(input.evolveEffort, INTENT_EFFORTS, 'evolveEffort')
+  // Orca 要求 --effort 必须和 --model 一起给
+  if (next.evolveEffort && !next.evolveModel)
+    throw new IntentConfigError('进化 worker：指定强度时必须指定模型')
   if (input.examples !== undefined) {
     const items = list<IntentExample>(input.examples, 'examples').map(example)
     next.examples = items.slice(-INTENT_EXAMPLE_LIMIT)

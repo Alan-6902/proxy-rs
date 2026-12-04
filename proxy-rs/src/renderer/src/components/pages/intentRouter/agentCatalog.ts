@@ -5,12 +5,18 @@ import type { IntentAgentCatalog, IntentRouterApi } from '../../../../../shared/
 export interface AgentCatalogState {
   catalogs: IntentAgentCatalog[] | null
   loading: boolean
+  /** 最近一次拿到清单的时间 */
+  updatedAt: number | null
+  /** 整次读取失败的原因（单个执行者失败记在各自的 error 里） */
+  error: string | null
   refresh: () => void
 }
 
 export const AgentCatalogContext = createContext<AgentCatalogState>({
   catalogs: null,
   loading: false,
+  updatedAt: null,
+  error: null,
   refresh: () => undefined
 })
 
@@ -18,18 +24,25 @@ export const AgentCatalogContext = createContext<AgentCatalogState>({
 export function useAgentCatalogs(api: IntentRouterApi): AgentCatalogState {
   const [catalogs, setCatalogs] = useState<IntentAgentCatalog[] | null>(null)
   const [loading, setLoading] = useState(false)
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const load = useCallback(
     (refresh: boolean) => {
       setLoading(true)
+      setError(null)
       void api
         .agentModels(refresh)
         .then((result) => {
-          if (result.success) setCatalogs(result.data)
+          if (result.success) {
+            setCatalogs(result.data)
+            setUpdatedAt(Date.now())
+          } else setError(result.error)
         })
+        .catch((reason: unknown) => setError(String(reason)))
         .finally(() => setLoading(false))
     },
     [api]
   )
   useEffect(() => load(false), [load])
-  return { catalogs, loading, refresh: () => load(true) }
+  return { catalogs, loading, updatedAt, error, refresh: () => load(true) }
 }

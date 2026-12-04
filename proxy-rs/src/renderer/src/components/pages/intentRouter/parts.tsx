@@ -30,15 +30,32 @@ export function Section({
   )
 }
 
-/** 「刷新模型」按钮，顺带列出探测失败的执行者 */
+/** 「刷新模型」按钮：显示刷新中、更新时间与各家模型数，失败时写出原因 */
 export function AgentCatalogRefresh({ s }: { s: Translate }): React.JSX.Element {
-  const { catalogs, loading, refresh } = useContext(AgentCatalogContext)
+  const { catalogs, loading, updatedAt, error, refresh } = useContext(AgentCatalogContext)
   const failed = (catalogs ?? []).filter((item) => item.error)
+  const counts = (catalogs ?? [])
+    .filter((item) => !item.error)
+    .map((item) => `${item.agent} ${item.models.length}`)
+    .join(' · ')
   return (
-    <span className="flex items-center gap-2">
-      {failed.length > 0 && (
+    <span className="flex flex-wrap items-center justify-end gap-2 text-xs">
+      {loading ? (
+        <span className="text-muted-foreground">{s('agentModelsLoading')}</span>
+      ) : error ? (
+        <span className="text-destructive">{error}</span>
+      ) : (
+        updatedAt && (
+          <span className="text-muted-foreground tabular-nums" title={counts}>
+            {s('agentModelsUpdated', {
+              time: new Date(updatedAt).toLocaleTimeString([], { hour12: false })
+            })}
+          </span>
+        )
+      )}
+      {!loading && failed.length > 0 && (
         <span
-          className="text-xs text-destructive"
+          className="text-destructive"
           title={failed.map((item) => `${item.agent}：${item.error}`).join('\n')}
         >
           {s('agentModelsFailed', { agents: failed.map((item) => item.agent).join('、') })}
@@ -67,6 +84,7 @@ export function ModelPicker({
   effort,
   s,
   compact = false,
+  className = 'space-y-1',
   onChange
 }: {
   agent: IntentAgent
@@ -74,6 +92,8 @@ export function ModelPicker({
   effort: string
   s: Translate
   compact?: boolean
+  /** 外层样式；传 contents 时各控件直接参与父级网格排版 */
+  className?: string
   onChange: (patch: { model: string; effort: string }) => void
 }): React.JSX.Element {
   const { catalogs } = useContext(AgentCatalogContext)
@@ -92,7 +112,7 @@ export function ModelPicker({
   }
   const height = compact ? 'h-8 text-xs' : ''
   return (
-    <div className="space-y-1">
+    <div className={className}>
       <Select
         value={custom ? CUSTOM_MODEL : model}
         options={[

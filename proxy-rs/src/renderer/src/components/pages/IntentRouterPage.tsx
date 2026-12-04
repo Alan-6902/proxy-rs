@@ -49,6 +49,11 @@ const HOST_EVENTS = [
 const textareaClass =
   'w-full rounded-xl border border-input bg-background/60 px-3 py-2 text-sm font-mono leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40'
 
+/** 策略表三栏：意图（名称 + 说明）、执行者与模型、条件 */
+const POLICY_GRID = 'lg:grid-cols-[minmax(0,1.5fr)_minmax(22rem,26rem)_minmax(0,1fr)] lg:gap-4'
+/** 文本框随内容撑高，不出内部滚动条 */
+const AUTO_HEIGHT = 'resize-none [field-sizing:content]'
+
 function newId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}`
 }
@@ -803,76 +808,70 @@ function PoliciesTab({
         </>
       }
     >
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[60rem] text-left text-xs">
-          <thead className="text-muted-foreground">
-            <tr>
-              {['colIntent', 'colAgent', 'colModel', 'colNote'].map((key) => (
-                <th key={key} className="py-1 pr-2 font-medium">
-                  {s(key)}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {draft.map((item, index) => (
-              <tr key={item.id} className="border-t border-border/60 align-top">
-                <td className="w-[18rem] py-2 pr-2">
-                  <Input
-                    className="h-8 text-xs font-medium"
-                    value={item.label}
-                    onChange={(event) => update(index, { label: event.target.value })}
-                  />
-                  <textarea
-                    className={`${textareaClass} mt-1 text-xs`}
-                    rows={2}
-                    value={item.description}
-                    onChange={(event) => update(index, { description: event.target.value })}
-                  />
-                  <code className="text-[10px] text-muted-foreground">{item.id}</code>
-                </td>
-                <td className="w-[9rem] py-2 pr-2">
-                  <Select
-                    value={item.agent}
-                    options={INTENT_AGENTS.map((value) => ({ value, label: value }))}
-                    onChange={(value) =>
-                      update(index, { agent: value as IntentAgent, model: '', effort: '' })
-                    }
-                  />
-                  <label className="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(item.dispatchSmall)}
-                      onChange={(event) =>
-                        update(index, { dispatchSmall: event.target.checked || undefined })
-                      }
-                    />
-                    {s('dispatchSmall')}
-                  </label>
-                </td>
-                <td className="w-[12rem] py-2 pr-2">
-                  <ModelPicker
-                    key={`${item.id}:${item.agent}`}
-                    agent={item.agent}
-                    model={item.model}
-                    effort={item.effort}
-                    s={s}
-                    compact
-                    onChange={(patch) => update(index, patch)}
-                  />
-                </td>
-                <td className="py-2">
-                  <textarea
-                    className={`${textareaClass} text-xs`}
-                    rows={3}
-                    value={item.note}
-                    onChange={(event) => update(index, { note: event.target.value })}
-                  />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="divide-y divide-border/60">
+        <div
+          className={`${POLICY_GRID} hidden pb-2 text-xs font-medium text-muted-foreground lg:grid`}
+        >
+          <span>{s('colIntent')}</span>
+          <span>
+            {s('colAgent')} · {s('colModel')}
+          </span>
+          <span>{s('colNote')}</span>
+        </div>
+        {draft.map((item, index) => (
+          <div key={item.id} className={`${POLICY_GRID} grid gap-3 py-4`}>
+            <div className="min-w-0 space-y-2">
+              <div className="flex items-center gap-2">
+                <Input
+                  className="h-9 text-sm font-medium"
+                  value={item.label}
+                  onChange={(event) => update(index, { label: event.target.value })}
+                />
+                <code className="w-24 shrink-0 truncate rounded-md bg-muted/40 px-1.5 py-0.5 text-center text-[10px] text-muted-foreground">
+                  {item.id}
+                </code>
+              </div>
+              <textarea
+                className={`${textareaClass} ${AUTO_HEIGHT} min-h-[2.75rem] font-sans text-xs`}
+                value={item.description}
+                onChange={(event) => update(index, { description: event.target.value })}
+              />
+            </div>
+            <div className="grid grid-cols-2 content-start items-center gap-2">
+              <Select
+                value={item.agent}
+                options={INTENT_AGENTS.map((value) => ({ value, label: value }))}
+                onChange={(value) =>
+                  update(index, { agent: value as IntentAgent, model: '', effort: '' })
+                }
+              />
+              <ModelPicker
+                key={`${item.id}:${item.agent}`}
+                agent={item.agent}
+                model={item.model}
+                effort={item.effort}
+                s={s}
+                className="contents"
+                onChange={(patch) => update(index, patch)}
+              />
+              <label className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={Boolean(item.dispatchSmall)}
+                  onChange={(event) =>
+                    update(index, { dispatchSmall: event.target.checked || undefined })
+                  }
+                />
+                {s('dispatchSmall')}
+              </label>
+            </div>
+            <textarea
+              className={`${textareaClass} ${AUTO_HEIGHT} min-h-[2.75rem] font-sans text-xs`}
+              value={item.note}
+              onChange={(event) => update(index, { note: event.target.value })}
+            />
+          </div>
+        ))}
       </div>
     </Section>
   )

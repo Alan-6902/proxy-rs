@@ -189,6 +189,8 @@ export class IntentRouterService {
   private evolveTimer: NodeJS.Timeout | null = null
   private checkingScheduledEvolve = false
   private lastScheduledFailAt: number | null = null
+  /** 上一次定时复盘跳过的原因：同一原因只记一次日志，免得每 10 分钟刷一行 */
+  private lastScheduledSkip: string | null = null
 
   constructor(private readonly options: IntentRouterServiceOptions) {
     this.now = options.now ?? Date.now
@@ -545,6 +547,12 @@ export class IntentRouterService {
     return Math.max(now, anchor + intervalMs)
   }
 
+  private logScheduledSkip(reason: string): void {
+    if (this.lastScheduledSkip === reason) return
+    this.lastScheduledSkip = reason
+    this.log(`定时复盘跳过：${reason}`)
+  }
+
   /** 检查自进化定时复盘是否到期，到期且满足条件时派发一次全面复盘 */
   async checkScheduledEvolve(): Promise<boolean> {
     if (this.checkingScheduledEvolve) return false
@@ -564,12 +572,12 @@ export class IntentRouterService {
       (lastRun.status === 'started' || lastRun.status === 'running') &&
       now - lastRun.at <= EVOLVE_ACTIVE_RUN_MAX_MS
     ) {
-      this.log(`定时复盘跳过：上一次进化任务 ${lastRun.id} 仍在进行中`)
+      this.logScheduledSkip(`上一次进化任务 ${lastRun.id} 仍在进行中`)
       return false
     }
     const routes = lastRun ? this.events.routesSince(lastRun.at + 1) : this.history()
     if (!routes.some((event) => !event.skip && !event.explicit)) {
-      this.log('定时复盘跳过：自上一次复盘以来没有新的识别记录')
+      this.logScheduledSkip('自上一次复盘以来没有新的识别记录')
       return false
     }
     this.checkingScheduledEvolve = true
@@ -581,6 +589,7 @@ export class IntentRouterService {
         effort: this.config.evolveEffort,
         worktree
       })
+      this.lastScheduledSkip = null
       this.log(`定时复盘已派发：${this.config.evolveAgent} (${worktree})`)
       return true
     } catch (error) {

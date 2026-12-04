@@ -212,6 +212,40 @@ describe('配置校验', () => {
     )
   })
 
+  it('版本 4 配置里 Orca 不放行的强度降到允许的最高档，且之后不能再存', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
+    const intents = DEFAULT_INTENTS.map((item) =>
+      item.id === 'diagnose'
+        ? { ...item, agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' }
+        : item.id === 'desktopGui'
+          ? { ...item, model: 'gpt-6.2-sol', effort: 'max' }
+          : item
+    )
+    writeFileSync(
+      join(dir, 'intent-router.json'),
+      JSON.stringify({ version: 4, intents, testCases: DEFAULT_TEST_CASES, models: [] })
+    )
+    const loaded = loadIntentConfig(dir)
+    const byId = new Map(loaded.intents.map((item) => [item.id, item]))
+    expect(byId.get('diagnose')?.effort).toBe('high')
+    // codex 不受限制，原样保留
+    expect(byId.get('desktopGui')?.effort).toBe('max')
+    expect(() =>
+      mergeIntentConfig(loaded, {
+        intents: loaded.intents.map((item) =>
+          item.id === 'diagnose' ? { ...item, effort: 'xhigh' } : item
+        )
+      })
+    ).toThrow(/Orca 不支持/)
+    expect(() =>
+      mergeIntentConfig(loaded, {
+        evolveAgent: 'antigravity',
+        evolveModel: 'gemini-4-neon',
+        evolveEffort: 'xhigh'
+      })
+    ).toThrow(/Orca 不支持/)
+  })
+
   it('老版本配置只补一次新版本的默认意图与测试用例', () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
     const file = join(dir, 'intent-router.json')
@@ -396,7 +430,7 @@ describe('决策与降级', () => {
       decision: 'dispatch',
       explicit: true,
       model: 'gemini-4-neon',
-      effort: 'xhigh'
+      effort: 'high'
     })
   })
 

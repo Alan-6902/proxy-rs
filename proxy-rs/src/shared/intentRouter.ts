@@ -120,6 +120,20 @@ export const INTENT_EFFORTS = [
 ] as const
 export type IntentAgent = (typeof INTENT_AGENTS)[number]
 
+/**
+ * Orca 对部分执行者只放行这些强度，其余直接拒绝派发
+ * （实测 antigravity 回 `does not support effort xhigh`，尽管 agy 自己有 xhigh 档）。没列出的执行者不限制。
+ */
+export const ORCA_AGENT_EFFORTS: Partial<Record<IntentAgent, readonly string[]>> = {
+  antigravity: ['low', 'medium', 'high']
+}
+
+/** 这个强度能否经 Orca 派给该执行者；空串（不指定）总是可以 */
+export function orcaAllowsEffort(agent: IntentAgent, effort: string): boolean {
+  const allowed = ORCA_AGENT_EFFORTS[agent]
+  return !effort || !allowed || allowed.includes(effort)
+}
+
 /** 本机探测到的一个可派发模型 */
 export interface IntentAgentModel {
   id: string
@@ -237,7 +251,7 @@ export interface IntentExample {
  * 配置版本。老版本读入时只补一次该版本新增的默认意图与测试用例，
  * 之后用户删掉也不会再被加回来。
  */
-export const INTENT_ROUTER_CONFIG_VERSION = 4
+export const INTENT_ROUTER_CONFIG_VERSION = 5
 
 /** 各版本新增的默认意图 id */
 export const INTENT_ADDED_IN_VERSION: Record<number, string[]> = {
@@ -665,7 +679,7 @@ export interface IntentRouterApi {
   onBenchmarkProgress(listener: (progress: IntentBenchProgress) => void): () => void
 }
 
-const DISPATCH_HIGH = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' } as const
+const DISPATCH_HIGH = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' } as const
 const DISPATCH_LIGHT = {
   agent: 'antigravity',
   model: 'gemini-4-hydrogen',

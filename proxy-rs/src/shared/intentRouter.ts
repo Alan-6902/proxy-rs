@@ -16,9 +16,7 @@ export const INTENT_ROUTER_CHANNEL = {
   stats: 'intent-router:stats',
   labelEvent: 'intent-router:label-event',
   evolve: 'intent-router:evolve',
-  applySuggestion: 'intent-router:apply-suggestion',
   startEvolveWorker: 'intent-router:start-evolve-worker',
-  decideProposal: 'intent-router:decide-proposal',
   rollback: 'intent-router:rollback',
   removeExample: 'intent-router:remove-example',
   listWorktrees: 'intent-router:list-worktrees',
@@ -528,6 +526,7 @@ export interface IntentProposal {
   runId: string | null
   summary: string
   intents: IntentPolicy[]
+  /** applied：与现有表有差异并已生效；rejected：没有差异被舍弃；pending 只出现在旧记录里 */
   status: 'pending' | 'applied' | 'rejected'
 }
 
@@ -540,6 +539,8 @@ export interface IntentLedgerEntry {
   before: IntentPolicy[]
   after: IntentPolicy[]
   rolledBack: boolean
+  /** 由哪次进化 worker 产生；旧记录和回滚没有 */
+  runId?: string | null
 }
 
 export interface IntentEffectWindow {
@@ -564,15 +565,18 @@ export interface IntentEvolveRun {
   model: string
   effort: string
   worktree: string
-  suggestionId: string | null
   taskId: string | null
   dispatchId: string | null
   status: 'started' | 'running' | 'succeeded' | 'failed' | 'stuck'
+  /** 手动点「立即复盘」还是定时触发；旧记录没有 */
+  trigger?: IntentEvolveTrigger
+  /** worker 的 worker_done 回报（标题 + 正文），从 Orca 同步回来 */
+  report?: string
 }
 
+export type IntentEvolveTrigger = 'manual' | 'schedule'
+
 export interface IntentEvolveSnapshot {
-  suggestions: IntentSuggestion[]
-  proposals: IntentProposal[]
   ledger: IntentLedgerEntry[]
   effects: IntentEffect[]
   runs: IntentEvolveRun[]
@@ -580,10 +584,11 @@ export interface IntentEvolveSnapshot {
   orcaAvailable: boolean
   /** 下一次定时复盘的预计时间戳（毫秒）；未开启、未配工作区或 Orca 不可用时为 null */
   nextScheduledReviewAt: number | null
+  /** 只追加的进化日志（JSONL），供事后分析 */
+  logFile: string
 }
 
 export interface IntentEvolveWorkerInput {
-  suggestionId: string | null
   agent: IntentAgent
   model: string
   effort: string
@@ -665,12 +670,7 @@ export interface IntentRouterApi {
     addToTests: boolean
   ): Promise<IpcResult<IntentRouterSnapshot>>
   evolve(): Promise<IpcResult<IntentEvolveSnapshot>>
-  applySuggestion(
-    suggestionId: string,
-    target: IntentTarget
-  ): Promise<IpcResult<IntentEvolveSnapshot>>
   startEvolveWorker(input: IntentEvolveWorkerInput): Promise<IpcResult<IntentEvolveSnapshot>>
-  decideProposal(proposalId: string, accept: boolean): Promise<IpcResult<IntentEvolveSnapshot>>
   rollback(entryId: string): Promise<IpcResult<IntentEvolveSnapshot>>
   removeExample(at: number): Promise<IpcResult<IntentEvolveSnapshot>>
   listWorktrees(): Promise<IpcResult<string[]>>

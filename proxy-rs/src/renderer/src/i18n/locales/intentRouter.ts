@@ -218,20 +218,10 @@ export const intentRouterZh = {
     stuck: '卡住'
   },
   evolveHelp:
-    '反馈来自先问的选择、你事后的纠正、要求重来，以及 Orca 上的派发结果。执行者类建议可以直接应用；要改写意图描述的交给 Orca worker，用你指定的 agent 和模型。',
-  suggestionsTitle: '进化建议',
-  suggestionsEmpty: '反馈还不够，暂时没有建议。先问、纠正和派发结果攒多了会出现在这里。',
-  suggestionKind: {
-    executor: '改执行者',
-    rewrite: '改写描述'
-  },
-  samples: '相关样本',
+    '反馈来自先问的选择、你事后的纠正、要求重来，以及 Orca 上的派发结果。Orca worker 拿这些证据复盘意图表，自己判断改不改。',
   agentLabel: '执行者',
   modelLabel: '模型',
   effortLabel: '强度',
-  apply: '应用',
-  applied: '已应用',
-  sendToWorker: '交给 Orca worker',
   workerTitle: 'Orca 进化 worker',
   workerHelp:
     'worker 读取反馈证据，自己判断改动是否有价值：有价值就提交并直接生效（记入下方台账，可回滚），没价值就舍弃。',
@@ -249,7 +239,16 @@ export const intentRouterZh = {
   nextReviewAt: '下次复盘：{time}',
   workerStarted: '已派发进化 worker',
   orcaMissing: '没有找到 Orca CLI，无法派发进化 worker。',
-  runsTitle: 'worker 记录',
+  recordsTitle: '进化记录',
+  recordsHelp: '每次复盘一条：worker 的回报、改了什么、改后效果。完整日志（JSONL，只追加）：{file}',
+  recordsEmpty: '还没有复盘过。',
+  trigger: {
+    manual: '手动',
+    schedule: '定时'
+  },
+  outcomeUnchanged: '没有改动',
+  workerReport: 'worker 回报',
+  changesDetail: '改动明细',
   runStatus: {
     started: '已派发',
     running: '进行中',
@@ -257,20 +256,8 @@ export const intentRouterZh = {
     failed: '失败',
     stuck: '卡住'
   },
-  proposalsTitle: '待采纳提案',
-  proposalsEmpty: '没有待处理的提案。',
-  accept: '采纳',
-  reject: '拒绝',
-  proposalStatus: {
-    pending: '待处理',
-    applied: '已采纳',
-    rejected: '已拒绝'
-  },
   diffAdded: '新增',
   diffRemoved: '删除',
-  diffUnchanged: '其余 {count} 类不变',
-  ledgerTitle: '进化台账',
-  ledgerEmpty: '还没有应用过改动。',
   ledgerKind: {
     executor: '改执行者',
     rewrite: '进化改写',
@@ -511,21 +498,10 @@ export const intentRouterEn: IntentRouterStrings = {
     stuck: 'Stuck'
   },
   evolveHelp:
-    'Feedback comes from your answers, later corrections, redo requests and Orca dispatch results. Executor suggestions apply directly; description rewrites go to an Orca worker using the agent and model you pick.',
-  suggestionsTitle: 'Suggestions',
-  suggestionsEmpty:
-    'Not enough feedback yet. Suggestions appear as answers, corrections and dispatch results build up.',
-  suggestionKind: {
-    executor: 'Executor',
-    rewrite: 'Rewrite'
-  },
-  samples: 'Samples',
+    'Feedback comes from your answers, later corrections, redo requests and Orca dispatch results. The Orca worker reviews the intent table against it and decides on its own whether to change anything.',
   agentLabel: 'Agent',
   modelLabel: 'Model',
   effortLabel: 'Effort',
-  apply: 'Apply',
-  applied: 'Applied',
-  sendToWorker: 'Send to Orca worker',
   workerTitle: 'Orca evolve worker',
   workerHelp:
     'The worker reads the evidence and decides whether a change is worth it: worthwhile changes are applied right away (logged in the ledger below, revertible), the rest are dropped.',
@@ -543,7 +519,17 @@ export const intentRouterEn: IntentRouterStrings = {
   nextReviewAt: 'Next review: {time}',
   workerStarted: 'Evolve worker dispatched',
   orcaMissing: 'Orca CLI not found; cannot dispatch an evolve worker.',
-  runsTitle: 'Worker runs',
+  recordsTitle: 'Evolution log',
+  recordsHelp:
+    'One entry per review: the worker report, what changed and the effect afterwards. Full log (JSONL, append-only): {file}',
+  recordsEmpty: 'No reviews yet.',
+  trigger: {
+    manual: 'Manual',
+    schedule: 'Scheduled'
+  },
+  outcomeUnchanged: 'No changes',
+  workerReport: 'Worker report',
+  changesDetail: 'Changes',
   runStatus: {
     started: 'Dispatched',
     running: 'Running',
@@ -551,20 +537,8 @@ export const intentRouterEn: IntentRouterStrings = {
     failed: 'Failed',
     stuck: 'Stuck'
   },
-  proposalsTitle: 'Pending proposals',
-  proposalsEmpty: 'No pending proposals.',
-  accept: 'Accept',
-  reject: 'Reject',
-  proposalStatus: {
-    pending: 'Pending',
-    applied: 'Accepted',
-    rejected: 'Rejected'
-  },
   diffAdded: 'Added',
   diffRemoved: 'Removed',
-  diffUnchanged: '{count} other intents unchanged',
-  ledgerTitle: 'Ledger',
-  ledgerEmpty: 'No changes applied yet.',
   ledgerKind: {
     executor: 'Executor',
     rewrite: 'Rewrite',

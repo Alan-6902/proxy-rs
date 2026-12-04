@@ -31,6 +31,7 @@ import {
   type IntentDiscoveredSource,
   type IntentEvolveRun,
   type IntentEvolveSnapshot,
+  type IntentEvolveTrigger,
   type IntentEvolveWorkerInput,
   type IntentExample,
   type IntentFeedbackEvent,
@@ -47,7 +48,6 @@ import {
   type IntentRouterConfigInput,
   type IntentRouterSnapshot,
   type IntentStats,
-  type IntentTarget,
   type IntentTestResult,
   type IntentAgentCatalog
 } from '../../shared/intentRouter'
@@ -78,13 +78,15 @@ import {
 import { discoverSources } from './discovery'
 import { IntentEventStore } from './events'
 import {
-  applyTarget,
+  appendEvolveLog,
   buildEvolveSpec,
   computeEffects,
   computeSuggestions,
+  INTENT_EVOLVE_LOG_FILE,
   loadEvolveState,
   rollbackIntents,
   saveEvolveState,
+  type IntentEvolveLogEvent,
   type IntentEvolveState
 } from './evolve'
 import { followUpSignal, learnedChoice, parseChoice, pickExamples } from './feedback'
@@ -468,15 +470,24 @@ export class IntentRouterService {
     const differs =
       intents.length !== currentById.size ||
       intents.some((item) => currentById.get(item.id) !== policyKey(item))
-    let changed = 0
-    if (differs) {
-      changed = this.changeIntents('rewrite', proposal.summary || '进化 worker 改写', intents)
-        .intentIds.length
-      proposal.status = 'applied'
-    }
+    const entry = differs
+      ? this.changeIntents('rewrite', proposal.summary || '进化 worker 改写', intents, run?.id)
+      : null
+    if (entry) proposal.status = 'applied'
     this.evolveState.proposals.push(proposal)
     this.saveEvolve()
-    return { proposal, changed }
+    this.logEvolve({
+      type: 'submit',
+      runId: proposal.runId,
+      proposalId: proposal.id,
+      outcome: entry ? 'applied' : 'unchanged',
+      summary: proposal.summary,
+      ledgerId: entry?.id ?? null,
+      intentIds: entry?.intentIds ?? [],
+      before: entry?.before ?? [],
+      after: entry?.after ?? []
+    })
+    return { proposal, changed: entry?.intentIds.length ?? 0 }
   }
 
   stats(days: number): IntentStats {
@@ -530,14 +541,13 @@ export class IntentRouterService {
     const routes = this.history()
     const feedbackOf = (id: string): IntentFeedbackEvent[] => this.events.feedbackOf(id)
     return {
-      suggestions: computeSuggestions(routes, feedbackOf, this.config.intents),
-      proposals: [...this.evolveState.proposals].reverse(),
       ledger: [...this.evolveState.ledger].reverse(),
       effects: computeEffects(this.evolveState.ledger, routes, feedbackOf, this.now()),
       runs: [...this.evolveState.runs].reverse(),
       examples: [...this.config.examples].reverse(),
       orcaAvailable: Boolean(this.orca?.available()),
-      nextScheduledReviewAt: this.nextScheduledReviewAt()
+      nextScheduledReviewAt: this.nextScheduledReviewAt(),
+      logFile: join(this.options.configDir, INTENT_EVOLVE_LOG_FILE)
     }
   }
 
@@ -592,13 +602,15 @@ export class IntentRouterService {
     }
     this.checkingScheduledEvolve = true
     try {
-      await this.startEvolveWorker({
-        suggestionId: null,
-        agent: this.config.evolveAgent,
-        model: this.config.evolveModel,
-        effort: this.config.evolveEffort,
-        worktree
-      })
+      await this.startEvolveWorker(
+        {
+          agent: this.config.evolveAgent,
+          model: this.config.evolveModel,
+          effort: this.config.evolveEffort,
+          worktree
+        },
+        'schedule'
+      )
       this.lastScheduledSkip = null
       this.log(`定时复盘已派发：${this.config.evolveAgent} (${worktree})`)
       return true
@@ -614,7 +626,8 @@ export class IntentRouterService {
   private changeIntents(
     kind: IntentLedgerEntry['kind'],
     summary: string,
-    next: IntentPolicy[]
+    next: IntentPolicy[],
+    runId: string | null = null
   ): IntentLedgerEntry {
     const before = this.config.intents
     this.commit({ intents: next })
@@ -631,33 +644,18 @@ export class IntentRouterService {
       intentIds: ids,
       before: before.filter((item) => ids.includes(item.id)),
       after: this.config.intents.filter((item) => ids.includes(item.id)),
-      rolledBack: false
+      rolledBack: false,
+      runId
     }
     this.evolveState.ledger.push(entry)
     this.saveEvolve()
     return entry
   }
 
-  applySuggestion(suggestionId: string, target: IntentTarget): IntentEvolveSnapshot {
-    const suggestion = this.evolve().suggestions.find((item) => item.id === suggestionId)
-    if (!suggestion) throw new IntentRouterError('建议已失效，请刷新')
-    const checked = parseTarget(target)
-    let next: IntentPolicy[]
-    try {
-      next = applyTarget(this.config.intents, suggestion.intent, checked)
-    } catch (error) {
-      throw new IntentRouterError((error as Error).message)
-    }
-    const where = `${checked.agent}${checked.model ? `（${[checked.model, checked.effort].filter(Boolean).join(' ')}）` : ''}`
-    this.changeIntents(
-      'executor',
-      `「${suggestion.intentLabel}」改为${where}：${suggestion.detail}`,
-      next
-    )
-    return this.evolve()
-  }
-
-  async startEvolveWorker(input: IntentEvolveWorkerInput): Promise<IntentEvolveSnapshot> {
+  async startEvolveWorker(
+    input: IntentEvolveWorkerInput,
+    trigger: IntentEvolveTrigger = 'manual'
+  ): Promise<IntentEvolveSnapshot> {
     if (!this.orca?.available()) throw new IntentRouterError('没有找到 Orca CLI')
     if (!(INTENT_AGENTS as readonly string[]).includes(input.agent))
       throw new IntentRouterError('执行者无效')
@@ -667,12 +665,14 @@ export class IntentRouterService {
     const model = typeof input.model === 'string' ? input.model.trim().slice(0, 200) : ''
     const worktree = typeof input.worktree === 'string' ? input.worktree.trim() : ''
     if (!worktree || !isAbsolute(worktree)) throw new IntentRouterError('请选择 Orca 工作区')
-    const suggestion = input.suggestionId
-      ? this.evolve().suggestions.find((item) => item.id === input.suggestionId)
-      : null
-    if (input.suggestionId && !suggestion) throw new IntentRouterError('建议已失效，请刷新')
+    const routes = this.history()
+    const hints = computeSuggestions(
+      routes,
+      (id) => this.events.feedbackOf(id),
+      this.config.intents
+    )
     const evolveId = newId()
-    const evidence = this.evidence(suggestion?.intent ?? null)
+    const evidence = this.evidence()
     const specDir = join(this.options.configDir, 'intent-router-evolve')
     mkdirSync(specDir, { recursive: true, mode: 0o700 })
     const specFile = join(specDir, `${evolveId}.md`)
@@ -680,13 +680,13 @@ export class IntentRouterService {
       specFile,
       buildEvolveSpec({
         evolveId,
-        suggestion: suggestion ?? null,
+        hints,
         intents: this.config.intents,
         evidence,
         hookPath: this.hookPath
       })
     )
-    const title = `意图路由进化：${suggestion?.title ?? '全面复盘意图表'} [ir-evolve:${evolveId}]`
+    const title = `意图路由进化：全面复盘意图表 [ir-evolve:${evolveId}]`
     let started: { taskId: string | null; dispatchId: string | null }
     try {
       started = await this.orca.startWorker({
@@ -698,6 +698,13 @@ export class IntentRouterService {
         specFile
       })
     } catch (error) {
+      this.logEvolve({
+        type: 'startFailed',
+        trigger,
+        agent: input.agent,
+        worktree,
+        error: (error as Error).message
+      })
       throw new IntentRouterError((error as Error).message)
     }
     const run: IntentEvolveRun = {
@@ -707,13 +714,26 @@ export class IntentRouterService {
       model,
       effort: input.effort,
       worktree,
-      suggestionId: suggestion?.id ?? null,
       taskId: started.taskId,
       dispatchId: started.dispatchId,
-      status: 'started'
+      status: 'started',
+      trigger
     }
     this.evolveState.runs.push(run)
     this.saveEvolve()
+    this.logEvolve({
+      type: 'start',
+      runId: run.id,
+      trigger,
+      agent: run.agent,
+      model,
+      effort: input.effort,
+      worktree,
+      taskId: run.taskId,
+      specFile,
+      evidence: evidence.length,
+      hints: hints.map((item) => `${item.title}：${item.detail}`)
+    })
     this.lastScheduledFailAt = null
     if (
       this.config.evolveWorktree !== worktree ||
@@ -731,8 +751,8 @@ export class IntentRouterService {
     return this.evolve()
   }
 
-  /** 给进化 worker 的证据：指定意图时取它和标注成它的记录，否则取最近的 */
-  private evidence(intent: string | null): Array<{
+  /** 给进化 worker 的证据：最近的识别记录及其反馈 */
+  private evidence(): Array<{
     prompt: string
     intent: string | null
     decision: string | null
@@ -740,14 +760,7 @@ export class IntentRouterService {
     label: string | null
   }> {
     const routes = this.history().filter((event) => !event.skip && !event.explicit)
-    const picked = routes.filter((event) => {
-      if (!intent) return true
-      if (event.intent === intent) return true
-      return this.events
-        .feedbackOf(event.id)
-        .some((item) => item.kind === 'label' && item.intent === intent)
-    })
-    return picked.slice(-EVOLVE_EVIDENCE_LIMIT).map((event) => {
+    return routes.slice(-EVOLVE_EVIDENCE_LIMIT).map((event) => {
       const feedback = this.events.feedbackOf(event.id)
       const label = [...feedback].reverse().find((item) => item.kind === 'label')
       return {
@@ -762,27 +775,25 @@ export class IntentRouterService {
     })
   }
 
-  decideProposal(proposalId: string, accept: boolean): IntentEvolveSnapshot {
-    const proposal = this.evolveState.proposals.find((item) => item.id === proposalId)
-    if (!proposal) throw new IntentRouterError('提案不存在')
-    if (proposal.status !== 'pending') throw new IntentRouterError('提案已处理')
-    if (accept) this.changeIntents('rewrite', proposal.summary || '采纳进化提案', proposal.intents)
-    proposal.status = accept ? 'applied' : 'rejected'
-    this.saveEvolve()
-    return this.evolve()
-  }
-
   rollback(entryId: string): IntentEvolveSnapshot {
     const entry = this.evolveState.ledger.find((item) => item.id === entryId)
     if (!entry || entry.kind === 'rollback') throw new IntentRouterError('台账记录不存在')
     if (entry.rolledBack) throw new IntentRouterError('已经回滚过')
-    this.changeIntents(
+    const rolled = this.changeIntents(
       'rollback',
       `回滚：${entry.summary}`,
-      rollbackIntents(this.config.intents, entry)
+      rollbackIntents(this.config.intents, entry),
+      entry.runId ?? null
     )
     entry.rolledBack = true
     this.saveEvolve()
+    this.logEvolve({
+      type: 'rollback',
+      ledgerId: rolled.id,
+      targetId: entry.id,
+      runId: entry.runId ?? null,
+      intentIds: rolled.intentIds
+    })
     return this.evolve()
   }
 
@@ -801,6 +812,15 @@ export class IntentRouterService {
 
   private saveEvolve(): void {
     saveEvolveState(this.options.configDir, this.evolveState)
+  }
+
+  /** 进化日志写失败只记一行，不影响意图表本身的改动 */
+  private logEvolve(event: IntentEvolveLogEvent): void {
+    try {
+      appendEvolveLog(this.options.configDir, this.now(), event)
+    } catch (error) {
+      this.log(`写进化日志失败：${(error as Error).message}`)
+    }
   }
 
   /** 拉 Orca 上带标记的任务：派发结果写成反馈，进化 worker 更新状态 */
@@ -830,10 +850,21 @@ export class IntentRouterService {
           const run = this.evolveState.runs.find((item) => item.id === tag)
           if (!run) continue
           const next = status ?? 'running'
-          if (run.status !== next || run.taskId !== last.taskId) {
+          const report = last.report ?? run.report
+          if (run.status !== next || run.taskId !== last.taskId || run.report !== report) {
+            const statusChanged = run.status !== next || run.report !== report
             run.status = next
             run.taskId = last.taskId
+            if (report) run.report = report
             evolveChanged = true
+            if (statusChanged)
+              this.logEvolve({
+                type: 'status',
+                runId: run.id,
+                status: next,
+                taskId: last.taskId,
+                report: report ?? null
+              })
           }
           continue
         }
@@ -1149,21 +1180,5 @@ export function parseProposalRequest(value: unknown): IntentProposalRequest {
     tag: typeof raw.tag === 'string' && SHORT_ID.test(raw.tag) ? raw.tag : null,
     summary: typeof raw.summary === 'string' ? raw.summary.trim() : '',
     intents: raw.intents
-  }
-}
-
-export function parseTarget(value: IntentTarget): IntentTarget {
-  const raw = value as Partial<IntentTarget> | null
-  if (!raw) throw new IntentRouterError('目标无效')
-  if (!(INTENT_AGENTS as readonly string[]).includes(raw.agent as string))
-    throw new IntentRouterError('执行者无效')
-  if (!(INTENT_EFFORTS as readonly string[]).includes(raw.effort as string))
-    throw new IntentRouterError('强度无效')
-  const model = typeof raw.model === 'string' ? raw.model.trim().slice(0, 200) : ''
-  if (raw.effort && !model) throw new IntentRouterError('指定强度时必须指定模型')
-  return {
-    agent: raw.agent as IntentAgent,
-    model,
-    effort: raw.effort as string
   }
 }

@@ -1,21 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Bot, Check, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react'
+import { Bot, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 import { Badge, Button, Select } from '../../ui'
 import type { IpcResult } from '../../../../../shared/ipcResult'
 import {
   INTENT_AGENTS,
   INTENT_EVOLVE_SCHEDULES,
   type IntentAgent,
+  type IntentEvolveRun,
   type IntentEvolveSchedule,
   type IntentEvolveSnapshot,
+  type IntentLedgerEntry,
   type IntentPolicy,
-  type IntentProposal,
   type IntentRouterApi,
   type IntentRouterConfigInput,
   type IntentRouterConfigView,
-  type IntentRouterSnapshot,
-  type IntentSuggestion,
-  type IntentTarget
+  type IntentRouterSnapshot
 } from '../../../../../shared/intentRouter'
 import { dateTime, type Translate } from './format'
 import { AgentCatalogRefresh, ModelPicker, Section } from './parts'
@@ -38,115 +37,20 @@ function workerFromConfig(config: IntentRouterConfigView): WorkerDraft {
   }
 }
 
-function TargetEditor({
-  value,
-  s,
-  onChange
-}: {
-  value: IntentTarget
-  s: Translate
-  onChange: (value: IntentTarget) => void
-}): React.JSX.Element {
-  const set = (patch: Partial<IntentTarget>): void => onChange({ ...value, ...patch })
-  return (
-    <div className="grid gap-2 sm:grid-cols-2">
-      <label className="space-y-1 text-xs">
-        <span className="text-muted-foreground">{s('agentLabel')}</span>
-        <Select
-          value={value.agent}
-          options={INTENT_AGENTS.map((item) => ({ value: item, label: item }))}
-          onChange={(agent) => set({ agent: agent as IntentAgent, model: '', effort: '' })}
-        />
-      </label>
-      <div className="space-y-1 text-xs">
-        <span className="text-muted-foreground">
-          {s('modelLabel')} · {s('effortLabel')}
-        </span>
-        <ModelPicker
-          key={value.agent}
-          agent={value.agent}
-          model={value.model}
-          effort={value.effort}
-          s={s}
-          onChange={set}
-        />
-      </div>
-    </div>
-  )
-}
-
-function SuggestionCard({
-  suggestion,
-  s,
-  busy,
-  canDispatch,
-  onApply,
-  onWorker
-}: {
-  suggestion: IntentSuggestion
-  s: Translate
-  busy: boolean
-  canDispatch: boolean
-  onApply: (target: IntentTarget) => void
-  onWorker: () => void
-}): React.JSX.Element {
-  const [target, setTarget] = useState<IntentTarget | undefined>(suggestion.target)
-  return (
-    <div className="space-y-2 rounded-xl border border-border/70 bg-muted/10 p-3 text-sm">
-      <div className="flex flex-wrap items-center gap-2">
-        <Badge variant="secondary">{s(`suggestionKind.${suggestion.kind}`)}</Badge>
-        <strong>{suggestion.title}</strong>
-        <span className="text-xs text-muted-foreground">{suggestion.detail}</span>
-      </div>
-      {suggestion.samples.length > 0 && (
-        <details className="text-xs">
-          <summary className="cursor-pointer text-muted-foreground">{s('samples')}</summary>
-          <ul className="mt-1 list-disc space-y-0.5 pl-5">
-            {suggestion.samples.map((sample, index) => (
-              <li key={index}>{sample}</li>
-            ))}
-          </ul>
-        </details>
-      )}
-      {target && <TargetEditor value={target} s={s} onChange={setTarget} />}
-      <div className="flex flex-wrap gap-2">
-        {target && (
-          <Button size="sm" disabled={busy} onClick={() => onApply(target)}>
-            <Check className="size-4" />
-            {s('apply')}
-          </Button>
-        )}
-        <Button size="sm" variant="outline" disabled={busy || !canDispatch} onClick={onWorker}>
-          <Bot className="size-4" />
-          {s('sendToWorker')}
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-/** 提案相对当前意图表的改动：逐条列出变了的字段 */
-function ProposalDiff({
-  proposal,
-  current,
-  s
-}: {
-  proposal: IntentProposal
-  current: IntentPolicy[]
-  s: Translate
-}): React.JSX.Element {
-  const before = new Map(current.map((item) => [item.id, item]))
-  const after = new Map(proposal.intents.map((item) => [item.id, item]))
+/** 一条台账改动前后的差异：逐条列出变了的字段 */
+function LedgerDiff({ entry, s }: { entry: IntentLedgerEntry; s: Translate }): React.JSX.Element {
+  const before = new Map(entry.before.map((item) => [item.id, item]))
+  const after = new Map(entry.after.map((item) => [item.id, item]))
   const fields: Array<keyof IntentPolicy> = [
     'label',
     'description',
     'agent',
     'model',
     'effort',
+    'dispatchSmall',
     'note'
   ]
   const rows: React.JSX.Element[] = []
-  let unchanged = 0
   for (const id of new Set([...before.keys(), ...after.keys()])) {
     const old = before.get(id)
     const next = after.get(id)
@@ -162,32 +66,42 @@ function ProposalDiff({
       continue
     }
     const changed = fields.filter((field) => old[field] !== next[field])
-    if (!changed.length) {
-      unchanged++
-      continue
-    }
+    if (!changed.length) continue
     rows.push(
       <li key={id} className="space-y-0.5">
         <strong>{old.label}</strong>
         {changed.map((field) => (
           <div key={field} className="pl-3">
             <span className="text-muted-foreground">{field}：</span>
-            <span className="line-through opacity-60">{String(old[field]) || '—'}</span>
+            <span className="line-through opacity-60">{String(old[field] ?? '') || '—'}</span>
             {' → '}
-            <span>{String(next[field]) || '—'}</span>
+            <span>{String(next[field] ?? '') || '—'}</span>
           </div>
         ))}
       </li>
     )
   }
-  return (
-    <ul className="space-y-1.5 text-xs">
-      {rows}
-      {unchanged > 0 && (
-        <li className="text-muted-foreground">{s('diffUnchanged', { count: unchanged })}</li>
-      )}
-    </ul>
-  )
+  return <ul className="space-y-1.5 text-xs">{rows}</ul>
+}
+
+interface EvolveRecord {
+  at: number
+  run: IntentEvolveRun | null
+  entries: IntentLedgerEntry[]
+}
+
+/** 每次复盘一条，带上它产生的台账改动；没有对应复盘的旧台账（含回滚）单独成条 */
+function buildRecords(runs: IntentEvolveRun[], ledger: IntentLedgerEntry[]): EvolveRecord[] {
+  const runIds = new Set(runs.map((run) => run.id))
+  const records: EvolveRecord[] = runs.map((run) => ({
+    at: run.at,
+    run,
+    entries: ledger.filter((entry) => entry.runId === run.id)
+  }))
+  for (const entry of ledger)
+    if (!entry.runId || !runIds.has(entry.runId))
+      records.push({ at: entry.at, run: null, entries: [entry] })
+  return records.sort((a, b) => b.at - a.at)
 }
 
 export function EvolveTab({
@@ -320,11 +234,10 @@ export function EvolveTab({
       setBusy(false)
     }
   }
-  const startWorker = (suggestionId: string | null): void =>
+  const startWorker = (): void =>
     void run(
       () =>
         api.startEvolveWorker({
-          suggestionId,
           agent: worker.agent,
           model: worker.model,
           effort: worker.effort,
@@ -412,7 +325,7 @@ export function EvolveTab({
                   size="sm"
                   variant="outline"
                   disabled={busy || !canDispatch}
-                  onClick={() => startWorker(null)}
+                  onClick={startWorker}
                 >
                   <Bot className="size-4" />
                   {s('fullReview')}
@@ -429,125 +342,115 @@ export function EvolveTab({
         )}
       </Section>
 
-      <Section title={s('suggestionsTitle')}>
-        {!data || data.suggestions.length === 0 ? (
-          <p className="text-sm text-muted-foreground">{s('suggestionsEmpty')}</p>
+      <Section
+        title={s('recordsTitle')}
+        help={data ? s('recordsHelp', { file: data.logFile }) : undefined}
+      >
+        {!data || (data.runs.length === 0 && data.ledger.length === 0) ? (
+          <p className="text-sm text-muted-foreground">{s('recordsEmpty')}</p>
         ) : (
           <div className="grid gap-2">
-            {data.suggestions.map((item) => (
-              <SuggestionCard
-                key={item.id}
-                suggestion={item}
-                s={s}
-                busy={busy}
-                canDispatch={canDispatch}
-                onApply={(target) =>
-                  void run(() => api.applySuggestion(item.id, target), s('applied'), true)
-                }
-                onWorker={() => startWorker(item.id)}
-              />
-            ))}
-          </div>
-        )}
-      </Section>
-
-      <Section title={s('proposalsTitle')}>
-        {!data || data.proposals.filter((item) => item.status === 'pending').length === 0 ? (
-          <p className="text-sm text-muted-foreground">{s('proposalsEmpty')}</p>
-        ) : (
-          <div className="grid gap-2">
-            {data.proposals
-              .filter((item) => item.status === 'pending')
-              .map((proposal) => (
-                <div
-                  key={proposal.id}
-                  className="space-y-2 rounded-xl border border-border/70 bg-muted/10 p-3 text-sm"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-muted-foreground">{dateTime(proposal.at)}</span>
-                    <strong>{proposal.summary || proposal.id}</strong>
-                  </div>
-                  <ProposalDiff proposal={proposal} current={intents} s={s} />
-                  <div className="flex gap-2">
-                    <Button
-                      size="sm"
-                      disabled={busy}
-                      onClick={() =>
-                        void run(() => api.decideProposal(proposal.id, true), s('applied'), true)
-                      }
-                    >
-                      <Check className="size-4" />
-                      {s('accept')}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busy}
-                      onClick={() => void run(() => api.decideProposal(proposal.id, false))}
-                    >
-                      <X className="size-4" />
-                      {s('reject')}
-                    </Button>
-                  </div>
-                </div>
-              ))}
-          </div>
-        )}
-      </Section>
-
-      <Section title={s('ledgerTitle')}>
-        {!data || data.ledger.length === 0 ? (
-          <p className="text-sm text-muted-foreground">{s('ledgerEmpty')}</p>
-        ) : (
-          <div className="grid gap-2">
-            {data.ledger.map((entry) => {
-              const effect = data.effects.find((item) => item.entryId === entry.id)
+            {buildRecords(data.runs, data.ledger).map((record) => {
+              const item = record.run
               return (
                 <div
-                  key={entry.id}
-                  className="space-y-1 rounded-xl border border-border/70 bg-muted/10 px-3 py-2 text-sm"
+                  key={item?.id ?? record.entries[0]?.id}
+                  className="space-y-2 rounded-xl border border-border/70 bg-muted/10 px-3 py-2 text-sm"
                 >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="secondary">{s(`ledgerKind.${entry.kind}`)}</Badge>
-                    <span className="text-xs text-muted-foreground">{dateTime(entry.at)}</span>
-                    <span className="min-w-0 flex-1">{entry.summary}</span>
-                    {entry.rolledBack ? (
-                      <Badge variant="outline">{s('rolledBack')}</Badge>
-                    ) : (
-                      entry.kind !== 'rollback' && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={busy}
-                          onClick={() =>
-                            void run(() => api.rollback(entry.id), s('rolledBack'), true)
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="tabular-nums text-muted-foreground">
+                      {dateTime(record.at)}
+                    </span>
+                    {item && (
+                      <>
+                        <Badge
+                          variant={
+                            item.status === 'succeeded'
+                              ? 'success'
+                              : item.status === 'failed'
+                                ? 'destructive'
+                                : 'outline'
                           }
                         >
-                          <RotateCcw className="size-4" />
-                          {s('rollback')}
-                        </Button>
-                      )
+                          {s(`runStatus.${item.status}`)}
+                        </Badge>
+                        {item.trigger && (
+                          <Badge variant="outline">{s(`trigger.${item.trigger}`)}</Badge>
+                        )}
+                        <span className="font-mono">
+                          {[item.agent, item.model, item.effort].filter(Boolean).join(' ')}
+                        </span>
+                        {item.status === 'succeeded' && record.entries.length === 0 && (
+                          <span className="text-muted-foreground">{s('outcomeUnchanged')}</span>
+                        )}
+                      </>
                     )}
                   </div>
-                  <p className="text-xs text-muted-foreground">
-                    {entry.intentIds.map((id) => labels.get(id) ?? id).join('、')}
-                  </p>
-                  {effect && (
-                    <p className="text-xs tabular-nums text-muted-foreground">
-                      {s('effectLine', {
-                        days: effect.days,
-                        beforeAdvised: effect.before.advised,
-                        afterAdvised: effect.after.advised,
-                        beforeCorrections: effect.before.corrections,
-                        afterCorrections: effect.after.corrections,
-                        beforeRetries: effect.before.retries,
-                        afterRetries: effect.after.retries,
-                        beforeOk: effect.before.dispatchOk,
-                        afterOk: effect.after.dispatchOk,
-                        beforeFail: effect.before.dispatchFail,
-                        afterFail: effect.after.dispatchFail
-                      })}
-                    </p>
+                  {record.entries.map((entry) => {
+                    const effect = data.effects.find((value) => value.entryId === entry.id)
+                    return (
+                      <div key={entry.id} className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant="secondary">{s(`ledgerKind.${entry.kind}`)}</Badge>
+                          <span className="min-w-0 flex-1">{entry.summary}</span>
+                          {entry.rolledBack ? (
+                            <Badge variant="outline">{s('rolledBack')}</Badge>
+                          ) : (
+                            entry.kind !== 'rollback' && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={busy}
+                                onClick={() =>
+                                  void run(() => api.rollback(entry.id), s('rolledBack'), true)
+                                }
+                              >
+                                <RotateCcw className="size-4" />
+                                {s('rollback')}
+                              </Button>
+                            )
+                          )}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          {entry.intentIds.map((id) => labels.get(id) ?? id).join('、')}
+                        </p>
+                        {effect && (
+                          <p className="text-xs tabular-nums text-muted-foreground">
+                            {s('effectLine', {
+                              days: effect.days,
+                              beforeAdvised: effect.before.advised,
+                              afterAdvised: effect.after.advised,
+                              beforeCorrections: effect.before.corrections,
+                              afterCorrections: effect.after.corrections,
+                              beforeRetries: effect.before.retries,
+                              afterRetries: effect.after.retries,
+                              beforeOk: effect.before.dispatchOk,
+                              afterOk: effect.after.dispatchOk,
+                              beforeFail: effect.before.dispatchFail,
+                              afterFail: effect.after.dispatchFail
+                            })}
+                          </p>
+                        )}
+                        {entry.intentIds.length > 0 && (
+                          <details className="text-xs">
+                            <summary className="cursor-pointer text-muted-foreground">
+                              {s('changesDetail')}
+                            </summary>
+                            <div className="mt-1">
+                              <LedgerDiff entry={entry} s={s} />
+                            </div>
+                          </details>
+                        )}
+                      </div>
+                    )
+                  })}
+                  {item?.report && (
+                    <details className="text-xs">
+                      <summary className="cursor-pointer text-muted-foreground">
+                        {s('workerReport')}
+                      </summary>
+                      <p className="mt-1 whitespace-pre-wrap">{item.report}</p>
+                    </details>
                   )}
                 </div>
               )
@@ -555,47 +458,6 @@ export function EvolveTab({
           </div>
         )}
       </Section>
-
-      {data && data.runs.length > 0 && (
-        <Section title={s('runsTitle')}>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <tbody>
-                {data.runs.map((item) => (
-                  <tr key={item.id} className="border-t border-border/60 first:border-t-0">
-                    <td className="py-1.5 pr-3 whitespace-nowrap">{dateTime(item.at)}</td>
-                    <td className="py-1.5 pr-3">
-                      <Badge
-                        variant={
-                          item.status === 'succeeded'
-                            ? 'success'
-                            : item.status === 'failed'
-                              ? 'destructive'
-                              : 'outline'
-                        }
-                      >
-                        {s(`runStatus.${item.status}`)}
-                      </Badge>
-                    </td>
-                    <td className="py-1.5 pr-3 whitespace-nowrap font-mono">
-                      {[item.agent, item.model, item.effort].filter(Boolean).join(' ')}
-                    </td>
-                    <td className="py-1.5 pr-3 font-mono text-muted-foreground">
-                      {item.taskId ?? '—'}
-                    </td>
-                    <td
-                      className="max-w-[20rem] truncate py-1.5 text-muted-foreground"
-                      title={item.worktree}
-                    >
-                      {item.worktree}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Section>
-      )}
 
       <Section title={s('examplesTitle')} help={s('examplesHelp')}>
         {!data || data.examples.length === 0 ? (

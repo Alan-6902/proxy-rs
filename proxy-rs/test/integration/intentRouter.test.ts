@@ -19,6 +19,7 @@ import {
   type IntentClassification,
   type IntentEvolveSchedule,
   type IntentFeedbackEvent,
+  type IntentPolicy,
   type IntentRouteEvent
 } from '../../src/shared/intentRouter'
 import {
@@ -957,29 +958,6 @@ describe('服务与 hook 端到端', () => {
       ).toBe(400)
       const learned = await route('解释一下号池调度的实现原理', 'fresh')
       expect(learned.advice).toMatchObject({ decision: 'dispatch', learned: true })
-      const evolve = service.evolve()
-      const suggestion = evolve.suggestions.find((item) => item.id === 'executor:explain:codex')
-      expect(suggestion?.target).toMatchObject({ agent: 'codex' })
-      const applied = service.applySuggestion('executor:explain:codex', {
-        agent: 'codex',
-        model: 'gpt-6.2-sol',
-        effort: 'high'
-      })
-      expect(applied.ledger[0]).toMatchObject({ kind: 'executor', intentIds: ['explain'] })
-      expect(service.snapshot().config.intents.find((item) => item.id === 'explain')).toMatchObject(
-        {
-          agent: 'codex',
-          model: 'gpt-6.2-sol'
-        }
-      )
-      const rolled = service.rollback(applied.ledger[0].id)
-      expect(rolled.ledger[0].kind).toBe('rollback')
-      expect(service.snapshot().config.intents.find((item) => item.id === 'explain')).toMatchObject(
-        {
-          agent: 'antigravity',
-          model: 'gemini-4-hydrogen'
-        }
-      )
     })
 
     it('标注写进示例记忆，识别时带上相似示例；可选加进测试集', async () => {
@@ -1013,14 +991,18 @@ describe('服务与 hook 端到端', () => {
 
     it('进化 worker：生成任务说明并启动；提案经接口提交即生效进台账，无差异则舍弃', async () => {
       const evolve = await service.startEvolveWorker({
-        suggestionId: null,
         agent: 'codex',
         model: 'gpt-6.2-sol',
         effort: 'high',
         worktree: '/tmp/worktree-a'
       })
       const run = evolve.runs[0]
-      expect(run).toMatchObject({ agent: 'codex', taskId: 'task_evolve1', status: 'started' })
+      expect(run).toMatchObject({
+        agent: 'codex',
+        taskId: 'task_evolve1',
+        status: 'started',
+        trigger: 'manual'
+      })
       const started = orca.started[0]
       expect(started.title).toContain(`[ir-evolve:${run.id}]`)
       expect(readFileSync(started.specFile, 'utf8')).toContain(
@@ -1039,20 +1021,60 @@ describe('服务与 hook 端到端', () => {
       const bad = join(home, 'bad.json')
       writeFileSync(bad, JSON.stringify({ intents: [{ id: 'other' }] }))
       await expect(run_('propose', bad)).rejects.toThrow()
-      expect(service.evolve().proposals[0]).toMatchObject({ status: 'applied', runId: run.id })
-      expect(service.evolve().ledger[0]).toMatchObject({ kind: 'rewrite', intentIds: ['tidy'] })
+      expect(service.evolve().ledger[0]).toMatchObject({
+        kind: 'rewrite',
+        intentIds: ['tidy'],
+        runId: run.id
+      })
       expect(
         service.snapshot().config.intents.find((item) => item.id === 'tidy')?.description
       ).toBe('只写摘要')
       const same = await run_('propose', proposalFile, '--tag', run.id)
       expect(same.stdout).toContain('没有差异，已舍弃')
-      expect(service.evolve().proposals[0]).toMatchObject({ status: 'rejected' })
       expect(service.evolve().ledger).toHaveLength(1)
       orca.tasks = [
-        { taskId: 'task_evolve1', title: 'x', status: 'completed', tag: run.id, evolve: true }
+        {
+          taskId: 'task_evolve1',
+          title: 'x',
+          status: 'completed',
+          tag: run.id,
+          evolve: true,
+          report: '收窄轻量整理\n\n理由：证据里两次误判'
+        }
       ]
       await service.syncOrca()
-      expect(service.evolve().runs[0].status).toBe('succeeded')
+      await service.syncOrca()
+      expect(service.evolve().runs[0]).toMatchObject({
+        status: 'succeeded',
+        report: '收窄轻量整理\n\n理由：证据里两次误判'
+      })
+      const rolled = service.rollback(service.evolve().ledger[0].id)
+      expect(rolled.ledger[0]).toMatchObject({ kind: 'rollback', runId: run.id })
+      expect(
+        service.snapshot().config.intents.find((item) => item.id === 'tidy')?.description
+      ).not.toBe('只写摘要')
+      const logFile = service.evolve().logFile
+      expect(logFile).toBe(join(home, 'userData', 'intent-router-evolve-log.jsonl'))
+      expect(statSync(logFile).mode & 0o777).toBe(0o600)
+      const logged = readFileSync(logFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+      expect(logged.map((item) => [item.type, item.outcome ?? item.status ?? null])).toEqual([
+        ['start', null],
+        ['submit', 'applied'],
+        ['submit', 'unchanged'],
+        ['status', 'succeeded'],
+        ['rollback', null]
+      ])
+      expect(logged[0]).toMatchObject({
+        runId: run.id,
+        trigger: 'manual',
+        specFile: started.specFile
+      })
+      expect(logged[1]).toMatchObject({ runId: run.id, intentIds: ['tidy'] })
+      expect((logged[1].after as IntentPolicy[])[0].description).toBe('只写摘要')
+      expect(logged[3]).toMatchObject({ report: '收窄轻量整理\n\n理由：证据里两次误判' })
     })
 
     it('hook 子命令与 Claude PostToolUse 自动回报', async () => {
@@ -1321,6 +1343,7 @@ describe('自进化定时复盘调度', () => {
       effort: 'high'
     })
     const firstRun = service.evolve().runs[0]
+    expect(firstRun.trigger).toBe('schedule')
     expect(service.evolve().nextScheduledReviewAt).toBe(firstRun.at + interval6h)
 
     // 未到期不派（即使有新识别记录）

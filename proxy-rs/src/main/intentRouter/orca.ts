@@ -21,6 +21,8 @@ export interface OrcaTaggedTask {
   /** [ir:<id>] 里的识别事件 id，或 [ir-evolve:<id>] 里的进化 id */
   tag: string
   evolve: boolean
+  /** worker 的 worker_done 回报（标题 + 正文）；还没回报时没有 */
+  report?: string
 }
 
 export interface OrcaClient {
@@ -53,6 +55,21 @@ export function parseTaggedTitle(title: string): { tag: string; evolve: boolean 
 }
 
 type Json = Record<string, unknown>
+
+/** task-list --full 里的 result 是 JSON 字符串：取 worker 回报的标题与正文 */
+function reportOf(result: unknown): string | undefined {
+  if (typeof result !== 'string' || !result.trim()) return undefined
+  let parsed: Json
+  try {
+    parsed = JSON.parse(result) as Json
+  } catch {
+    return undefined
+  }
+  const text = [parsed.subject, parsed.body]
+    .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    .join('\n\n')
+  return text || undefined
+}
 
 function asArray(value: unknown, key: string): Json[] {
   if (Array.isArray(value)) return value as Json[]
@@ -123,21 +140,33 @@ export class OrcaCli implements OrcaClient {
       let tasks: Json[]
       try {
         tasks = asArray(
-          await this.run(['orchestration', 'task-list', '--environment', 'local', '--run', run.id]),
+          await this.run([
+            'orchestration',
+            'task-list',
+            '--environment',
+            'local',
+            '--run',
+            run.id,
+            '--full'
+          ]),
           'tasks'
         )
       } catch {
         continue
       }
       for (const task of tasks) {
-        const title = typeof task.title === 'string' ? task.title : ''
+        // --full 的标题字段叫 task_title，简要视图叫 title
+        const raw = task.task_title ?? task.title
+        const title = typeof raw === 'string' ? raw : ''
         const tagged = parseTaggedTitle(title)
         if (!tagged || typeof task.id !== 'string') continue
+        const report = tagged.evolve ? reportOf(task.result) : undefined
         result.push({
           taskId: task.id,
           title,
           status: typeof task.status === 'string' ? task.status : '',
-          ...tagged
+          ...tagged,
+          ...(report ? { report } : {})
         })
       }
     }

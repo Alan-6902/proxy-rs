@@ -71,12 +71,8 @@ const api: KiroApi = {
     labelEvent: (eventId, intent, addToTests) =>
       ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.labelEvent, eventId, intent, addToTests),
     evolve: () => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.evolve),
-    applySuggestion: (suggestionId, target) =>
-      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.applySuggestion, suggestionId, target),
     startEvolveWorker: (input) =>
       ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.startEvolveWorker, input),
-    decideProposal: (proposalId, accept) =>
-      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.decideProposal, proposalId, accept),
     rollback: (entryId) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.rollback, entryId),
     removeExample: (at) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.removeExample, at),
     listWorktrees: () => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.listWorktrees),

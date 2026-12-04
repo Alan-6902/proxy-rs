@@ -1,4 +1,11 @@
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs'
 import { join } from 'node:path'
 import {
   HOST_AGENT,
@@ -21,6 +28,8 @@ import { userChoiceOf } from './feedback'
 import { dispatchStatusOf } from './stats'
 
 export const INTENT_EVOLVE_FILE = 'intent-router-evolve.json'
+/** 只追加、不截断的进化日志：每行一个 JSON 事件，供事后用 AI 分析进化历程 */
+export const INTENT_EVOLVE_LOG_FILE = 'intent-router-evolve-log.jsonl'
 const DAY_MS = 86_400_000
 /** 执行者建议：至少这么多次用户选择、且这么高的一致率 */
 const EXECUTOR_MIN_SAMPLES = 3
@@ -53,6 +62,48 @@ export function loadEvolveState(dir: string): IntentEvolveState {
     ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
     runs: Array.isArray(parsed.runs) ? parsed.runs : []
   }
+}
+
+export type IntentEvolveLogEvent =
+  | {
+      type: 'start'
+      runId: string
+      trigger: string
+      agent: string
+      model: string
+      effort: string
+      worktree: string
+      taskId: string | null
+      specFile: string
+      evidence: number
+      hints: string[]
+    }
+  | { type: 'startFailed'; trigger: string; agent: string; worktree: string; error: string }
+  | {
+      type: 'submit'
+      runId: string | null
+      proposalId: string
+      outcome: 'applied' | 'unchanged'
+      summary: string
+      ledgerId: string | null
+      intentIds: string[]
+      before: IntentPolicy[]
+      after: IntentPolicy[]
+    }
+  | { type: 'status'; runId: string; status: string; taskId: string | null; report: string | null }
+  | {
+      type: 'rollback'
+      ledgerId: string
+      targetId: string
+      runId: string | null
+      intentIds: string[]
+    }
+
+export function appendEvolveLog(dir: string, at: number, event: IntentEvolveLogEvent): void {
+  const file = join(dir, INTENT_EVOLVE_LOG_FILE)
+  appendFileSync(file, `${JSON.stringify({ at: new Date(at).toISOString(), ...event })}\n`, {
+    mode: 0o600
+  })
 }
 
 export function saveEvolveState(dir: string, state: IntentEvolveState): void {
@@ -214,25 +265,6 @@ export function computeSuggestions(
   return suggestions
 }
 
-/** 把目标写进一类意图，返回新表；意图不存在时抛错 */
-export function applyTarget(
-  intents: IntentPolicy[],
-  intent: string,
-  target: IntentTarget
-): IntentPolicy[] {
-  if (!intents.some((item) => item.id === intent)) throw new Error('意图不存在')
-  return intents.map((item) =>
-    item.id === intent
-      ? {
-          ...item,
-          agent: target.agent,
-          model: target.model,
-          effort: target.effort
-        }
-      : item
-  )
-}
-
 /** 回滚：只把这条台账涉及的意图恢复成改动前的样子，其余保持现状 */
 export function rollbackIntents(intents: IntentPolicy[], entry: IntentLedgerEntry): IntentPolicy[] {
   const before = new Map(entry.before.map((item) => [item.id, item]))
@@ -299,7 +331,7 @@ export function computeEffects(
 /** 给进化 worker 的任务说明：证据、现有意图表、提交方式与边界 */
 export function buildEvolveSpec(options: {
   evolveId: string
-  suggestion: IntentSuggestion | null
+  hints: IntentSuggestion[]
   intents: IntentPolicy[]
   evidence: Array<{
     prompt: string
@@ -310,7 +342,7 @@ export function buildEvolveSpec(options: {
   }>
   hookPath: string
 }): string {
-  const { evolveId, suggestion, intents, evidence, hookPath } = options
+  const { evolveId, hints, intents, evidence, hookPath } = options
   const proposalFile = `/tmp/intent-proposal-${evolveId}.json`
   return [
     '# 意图路由进化：改写意图策略表',
@@ -318,10 +350,15 @@ export function buildEvolveSpec(options: {
     '你在为 Proxy RS 的意图路由改写意图描述与策略。只做下面要求的事，不改任何仓库文件、不提交、不 push。',
     '',
     '## 目标',
-    suggestion
-      ? `${suggestion.title}。依据：${suggestion.detail}。`
-      : '根据下面的证据全面复盘意图表，让识别更准、建议更合用户心意。',
+    '根据下面的证据全面复盘意图表，让识别更准、建议更合用户心意。',
     '',
+    ...(hints.length
+      ? [
+          '## 统计线索（按固定阈值算出，只作参考，要不要改由你结合证据判断）',
+          ...hints.map((item) => `- ${item.title}：${item.detail}`),
+          ''
+        ]
+      : []),
     '## 证据（最近的识别记录，提示词已截断）',
     '```json',
     JSON.stringify(evidence, null, 2),

@@ -32,7 +32,8 @@ import {
 import { EvolveTab } from './intentRouter/IntentRouterEvolve'
 import { RecentPanel, StatsPanel } from './intentRouter/IntentRouterStats'
 import { ms, recentVersion, type Translate } from './intentRouter/format'
-import { ModelPicker, Section } from './intentRouter/parts'
+import { AgentCatalogContext, useAgentCatalogs } from './intentRouter/agentCatalog'
+import { AgentCatalogRefresh, ModelPicker, Section } from './intentRouter/parts'
 
 type Tab = 'service' | 'models' | 'policies' | 'bench' | 'evolve'
 
@@ -786,6 +787,7 @@ function PoliciesTab({
       help={s('policiesHelp')}
       actions={
         <>
+          <AgentCatalogRefresh s={s} />
           <Button
             size="sm"
             variant="outline"
@@ -1096,6 +1098,7 @@ export function IntentRouterPage({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const agentCatalogs = useAgentCatalogs(api)
 
   const refresh = useCallback(async (): Promise<void> => {
     const result = await api.snapshot()
@@ -1142,61 +1145,65 @@ export function IntentRouterPage({
   )
 
   return (
-    <div className="h-full space-y-5 overflow-y-auto p-4 sm:p-6">
-      <PageHeader
-        icon={Route}
-        eyebrow={s('eyebrow')}
-        title={s('title')}
-        description={s('description')}
-        accent="violet"
-        actions={
-          <Button variant="outline" onClick={() => void refresh()} disabled={busy}>
-            <RefreshCw className="size-4" />
-            {s('refresh')}
-          </Button>
-        }
-      />
-      <div className="flex flex-wrap items-center gap-3">
-        <SegmentedTabs<Tab>
-          layoutId="intent-router-tabs"
-          value={tab}
-          onChange={setTab}
-          items={[
-            { value: 'service', label: s('tabService') },
-            { value: 'models', label: s('tabModels') },
-            { value: 'policies', label: s('tabPolicies') },
-            { value: 'bench', label: s('tabBench') },
-            { value: 'evolve', label: s('tabEvolve') }
-          ]}
+    <AgentCatalogContext.Provider value={agentCatalogs}>
+      <div className="h-full space-y-5 overflow-y-auto p-4 sm:p-6">
+        <PageHeader
+          icon={Route}
+          eyebrow={s('eyebrow')}
+          title={s('title')}
+          description={s('description')}
+          accent="violet"
+          actions={
+            <Button variant="outline" onClick={() => void refresh()} disabled={busy}>
+              <RefreshCw className="size-4" />
+              {s('refresh')}
+            </Button>
+          }
         />
-        {notice && <span className="text-sm text-emerald-600 dark:text-emerald-400">{notice}</span>}
-        {error && <span className="text-sm text-destructive">{error}</span>}
+        <div className="flex flex-wrap items-center gap-3">
+          <SegmentedTabs<Tab>
+            layoutId="intent-router-tabs"
+            value={tab}
+            onChange={setTab}
+            items={[
+              { value: 'service', label: s('tabService') },
+              { value: 'models', label: s('tabModels') },
+              { value: 'policies', label: s('tabPolicies') },
+              { value: 'bench', label: s('tabBench') },
+              { value: 'evolve', label: s('tabEvolve') }
+            ]}
+          />
+          {notice && (
+            <span className="text-sm text-emerald-600 dark:text-emerald-400">{notice}</span>
+          )}
+          {error && <span className="text-sm text-destructive">{error}</span>}
+        </div>
+        {snapshot &&
+          (tab === 'service' ? (
+            <ServiceTab
+              snapshot={snapshot}
+              s={s}
+              api={api}
+              busy={busy}
+              onSave={save}
+              onSnapshot={setSnapshot}
+            />
+          ) : tab === 'models' ? (
+            <ModelsTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
+          ) : tab === 'policies' ? (
+            <PoliciesTab snapshot={snapshot} s={s} busy={busy} onSave={save} />
+          ) : tab === 'bench' ? (
+            <BenchTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
+          ) : (
+            <EvolveTab
+              api={api}
+              s={s}
+              intents={snapshot.config.intents}
+              defaultWorktree={snapshot.config.evolveWorktree}
+              onIntentsChanged={() => void refresh()}
+            />
+          ))}
       </div>
-      {snapshot &&
-        (tab === 'service' ? (
-          <ServiceTab
-            snapshot={snapshot}
-            s={s}
-            api={api}
-            busy={busy}
-            onSave={save}
-            onSnapshot={setSnapshot}
-          />
-        ) : tab === 'models' ? (
-          <ModelsTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
-        ) : tab === 'policies' ? (
-          <PoliciesTab snapshot={snapshot} s={s} busy={busy} onSave={save} />
-        ) : tab === 'bench' ? (
-          <BenchTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
-        ) : (
-          <EvolveTab
-            api={api}
-            s={s}
-            intents={snapshot.config.intents}
-            defaultWorktree={snapshot.config.evolveWorktree}
-            onIntentsChanged={() => void refresh()}
-          />
-        ))}
-    </div>
+    </AgentCatalogContext.Provider>
   )
 }

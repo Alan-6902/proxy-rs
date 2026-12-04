@@ -47,7 +47,8 @@ import {
   type IntentRouterSnapshot,
   type IntentStats,
   type IntentTarget,
-  type IntentTestResult
+  type IntentTestResult,
+  type IntentAgentCatalog
 } from '../../shared/intentRouter'
 import {
   decideFromClassification,
@@ -56,6 +57,7 @@ import {
   skipReason,
   type DecideContext
 } from './advice'
+import { AgentModelCatalog } from './agentModels'
 import { runBenchmark } from './benchmark'
 import {
   classifyIntent,
@@ -124,6 +126,8 @@ export interface IntentRouterServiceOptions {
   hookSource: string | null
   /** Orca CLI；测试可换成假的，null 表示不用 Orca */
   orca?: OrcaClient | null
+  /** 执行者模型清单；测试可换成假的 */
+  agentModels?: AgentModelCatalog
   now?: () => number
   log?: (message: string) => void
 }
@@ -172,6 +176,7 @@ export class IntentRouterService {
   private readonly events: IntentEventStore
   private evolveState: IntentEvolveState
   private readonly orca: OrcaClient | null
+  private readonly agentCatalog: AgentModelCatalog
   private readonly now: () => number
   private syncTimer: NodeJS.Timeout | null = null
   private firstSync: NodeJS.Timeout | null = null
@@ -194,6 +199,7 @@ export class IntentRouterService {
       this.evolveState = { proposals: [], ledger: [], runs: [] }
     }
     this.orca = options.orca === undefined ? new OrcaCli() : options.orca
+    this.agentCatalog = options.agentModels ?? new AgentModelCatalog()
   }
 
   private log(message: string): void {
@@ -661,6 +667,10 @@ export class IntentRouterService {
     entry.rolledBack = true
     this.saveEvolve()
     return this.evolve()
+  }
+
+  agentModels(refresh: boolean): Promise<IntentAgentCatalog[]> {
+    return this.agentCatalog.list(refresh)
   }
 
   async listWorktrees(): Promise<string[]> {

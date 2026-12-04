@@ -12,7 +12,7 @@ import {
   type IntentTarget
 } from '../../../../../shared/intentRouter'
 import { dateTime, type Translate } from './format'
-import { ModelPicker, Section } from './parts'
+import { AgentCatalogRefresh, ModelPicker, Section } from './parts'
 
 interface WorkerDraft {
   agent: IntentAgent
@@ -258,7 +258,11 @@ export function EvolveTab({
       {notice && <p className="text-sm text-emerald-600 dark:text-emerald-400">{notice}</p>}
       {error && <p className="text-sm text-destructive">{error}</p>}
 
-      <Section title={s('workerTitle')} help={s('workerHelp')}>
+      <Section
+        title={s('workerTitle')}
+        help={s('workerHelp')}
+        actions={<AgentCatalogRefresh s={s} />}
+      >
         {data && !data.orcaAvailable ? (
           <p className="text-sm text-muted-foreground">{s('orcaMissing')}</p>
         ) : (

@@ -80,6 +80,7 @@ const api: KiroApi = {
     rollback: (entryId) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.rollback, entryId),
     removeExample: (at) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.removeExample, at),
     listWorktrees: () => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.listWorktrees),
+    agentModels: (refresh) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.agentModels, refresh),
     onBenchmarkProgress: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, progress: IntentBenchProgress): void =>
         listener(progress)

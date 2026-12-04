@@ -42,6 +42,15 @@ import {
   explicitChoice,
   skipReason
 } from '../../src/main/intentRouter/advice'
+import {
+  AGENT_MODELS_TTL_MS,
+  AgentModelCatalog,
+  codexCatalogPath,
+  parseAgyModels,
+  parseClaudePicker,
+  parseCodexCatalog,
+  parseCursorModels
+} from '../../src/main/intentRouter/agentModels'
 import { percentile, summarize } from '../../src/main/intentRouter/benchmark'
 import { computeSuggestions } from '../../src/main/intentRouter/evolve'
 import { IntentRouterService, parseRouteRequest } from '../../src/main/intentRouter/service'
@@ -1038,5 +1047,98 @@ describe('进化建议的执行者换算', () => {
       id: 'executor:explain:codex',
       target: { agent: 'codex', model: '', effort: '' }
     })
+  })
+})
+
+describe('执行者模型清单', () => {
+  it('agy 的分档 id 合并成基础模型，强度按从低到高排', () => {
+    const models = parseAgyModels(
+      [
+        'Fetching available models...',
+        'gemini-4-neon-high\tGemini 4 Neon (High)',
+        'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+        'gemini-4-neon-low\tGemini 4 Neon (Low)',
+        'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)',
+        'gemini-pro-orchestrator\tOrchestrator (Carbon)'
+      ].join('\n')
+    )
+    expect(models).toEqual([
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh'] },
+      { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: ['medium'] },
+      { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', efforts: [] }
+    ])
+  })
+
+  it('Cursor 的模型强度写在 id 里，不单独给', () => {
+    expect(
+      parseCursorModels(
+        'Available models\n\nauto - Auto (default)\ngpt-5.3-codex-high - Codex 5.3 High\nTip: use --model'
+      )
+    ).toEqual([{ id: 'gpt-5.3-codex-high', label: 'Codex 5.3 High', efforts: [] }])
+  })
+
+  it('Codex 目录只取可见模型，Claude 按 Magpie 的开放档位收窄', () => {
+    const catalog = JSON.stringify({
+      models: [
+        {
+          slug: 'gpt-6.2-sol',
+          display_name: 'GPT-6.2-Sol',
+          visibility: 'list',
+          supported_reasoning_levels: [{ effort: 'ultra' }, { effort: 'low' }]
+        },
+        { slug: 'gpt-reserve', visibility: 'hide', supported_reasoning_levels: [] }
+      ]
+    })
+    expect(parseCodexCatalog(catalog)).toEqual([
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: ['low', 'ultra'] }
+    ])
+    const settings = JSON.stringify({
+      modelPicker: {
+        options: [
+          { model: 'devin/claude-opus-5-5[1m]', label: 'Claude Opus 5.5' },
+          { model: 'group/x[1m]', label: 'X' }
+        ]
+      }
+    })
+    expect(parseClaudePicker(settings, { 'devin/claude-opus-5-5': ['max'] })).toEqual([
+      { id: 'devin/claude-opus-5-5[1m]', label: 'Claude Opus 5.5', efforts: ['max'] },
+      { id: 'group/x[1m]', label: 'X', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }
+    ])
+    expect(codexCatalogPath('model = "x"\nmodel_catalog_json = "~/c.json"\n[a]\n', '/h')).toBe(
+      '/h/c.json'
+    )
+    expect(codexCatalogPath('[a]\nmodel_catalog_json = "/no"\n', '/h')).toBe(
+      '/h/.codex/models_cache.json'
+    )
+  })
+
+  it('单个执行者探测失败不影响其它，结果按时长缓存', async () => {
+    let now = 0
+    let runs = 0
+    const catalog = new AgentModelCatalog(
+      {
+        home: '/h',
+        findBinary: (name) => (name === 'agy' ? '/bin/agy' : null),
+        runCli: async () => {
+          runs++
+          return 'gemini-4-neon-high\tGemini 4 Neon (High)'
+        },
+        readText: () => {
+          throw new Error('读不到')
+        }
+      },
+      () => now
+    )
+    const first = await catalog.list()
+    expect(first.find((item) => item.agent === 'antigravity')?.models).toHaveLength(1)
+    expect(first.find((item) => item.agent === 'cursor')?.error).toContain('cursor-agent')
+    expect(first.find((item) => item.agent === 'codex')?.error).toBe('读不到')
+    await catalog.list()
+    expect(runs).toBe(1)
+    now = AGENT_MODELS_TTL_MS + 1
+    await catalog.list()
+    expect(runs).toBe(2)
+    await catalog.list(true)
+    expect(runs).toBe(3)
   })
 })

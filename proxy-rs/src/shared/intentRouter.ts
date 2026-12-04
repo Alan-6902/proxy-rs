@@ -21,7 +21,8 @@ export const INTENT_ROUTER_CHANNEL = {
   decideProposal: 'intent-router:decide-proposal',
   rollback: 'intent-router:rollback',
   removeExample: 'intent-router:remove-example',
-  listWorktrees: 'intent-router:list-worktrees'
+  listWorktrees: 'intent-router:list-worktrees',
+  agentModels: 'intent-router:agent-models'
 } as const
 
 export const INTENT_ROUTER_EVENT = {
@@ -106,18 +107,34 @@ export const INTENT_KEY_SOURCES: readonly IntentKeySource[] = ['kiroConfig', 'ma
 /** Orca worker-start --agent 可选值里常用的几个 */
 export const INTENT_AGENTS = ['antigravity', 'codex', 'claude', 'cursor'] as const
 /** Orca worker-start --effort 可选值；空串表示不指定 */
-export const INTENT_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+/** 各家强度的并集（Orca 透传）；具体模型支持哪些以本机探测结果为准 */
+export const INTENT_EFFORTS = [
+  '',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra'
+] as const
 export type IntentAgent = (typeof INTENT_AGENTS)[number]
 
-/**
- * 策略表模型下拉的预置清单（Orca 不提供模型列表，--model 收各家原生 id）。
- * 清单外的模型在页面上选「自定义」手填；空串表示用 agent 自己的默认模型。
- */
-export const INTENT_AGENT_MODELS: Record<IntentAgent, readonly string[]> = {
-  antigravity: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'],
-  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra'],
-  claude: ['claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5'],
-  cursor: []
+/** 本机探测到的一个可派发模型 */
+export interface IntentAgentModel {
+  id: string
+  label: string
+  /** 支持的强度；空数组表示不能单独指定（Cursor 把强度写在模型 id 里） */
+  efforts: string[]
+}
+
+/** 一个执行者的模型清单；探测失败时 models 为空、error 写原因 */
+export interface IntentAgentCatalog {
+  agent: IntentAgent
+  models: IntentAgentModel[]
+  /** 读自哪里：命令或文件路径 */
+  source: string
+  error: string | null
 }
 
 /** 宿主自身对应的 Orca agent id：派给自己没有意义 */
@@ -616,6 +633,8 @@ export interface IntentRouterApi {
   rollback(entryId: string): Promise<IpcResult<IntentEvolveSnapshot>>
   removeExample(at: number): Promise<IpcResult<IntentEvolveSnapshot>>
   listWorktrees(): Promise<IpcResult<string[]>>
+  /** 各执行者本机可用的模型与强度；refresh 为 true 时跳过缓存重新探测 */
+  agentModels(refresh: boolean): Promise<IpcResult<IntentAgentCatalog[]>>
   onBenchmarkProgress(listener: (progress: IntentBenchProgress) => void): () => void
 }
 

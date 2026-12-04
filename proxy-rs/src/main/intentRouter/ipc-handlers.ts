@@ -91,4 +91,7 @@ export function registerIntentRouterIpcHandlers(
   )
   handle(INTENT_ROUTER_CHANNEL.removeExample, async (at) => service.removeExample(Number(at)))
   handle(INTENT_ROUTER_CHANNEL.listWorktrees, async () => service.listWorktrees())
+  handle(INTENT_ROUTER_CHANNEL.agentModels, async (refresh) =>
+    service.agentModels(refresh === true)
+  )
 }

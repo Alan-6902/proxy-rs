@@ -3188,7 +3188,8 @@ app.whenReady().then(async () => {
       (loadAccountDbConfig(app.getPath('userData')) ?? defaultAccountDbConfig()).kiroRs.configPath,
     magpieGatewayPath: join(app.getPath('home'), ...MAGPIE_GATEWAY_SEGMENTS),
     hookSource: intentHookScript,
-    jevServerScript,
+    // Python 读不了 app.asar 里的文件，要用 asarUnpack 解包出来的那份
+    jevServerScript: jevServerScript.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1'),
     log: (message) => console.warn(message)
   })
   registerIntentRouterIpcHandlers(intentRouterService, () => mainWindow)

@@ -1011,7 +1011,7 @@ describe('服务与 hook 端到端', () => {
       expect(service.stats(7).feedback).toMatchObject({ dispatchOk: 1, repeated: 1 })
     })
 
-    it('进化 worker：生成任务说明并启动；提案经接口提交、采纳后进台账', async () => {
+    it('进化 worker：生成任务说明并启动；提案经接口提交即生效进台账，无差异则舍弃', async () => {
       const evolve = await service.startEvolveWorker({
         suggestionId: null,
         agent: 'codex',
@@ -1035,17 +1035,19 @@ describe('服务与 hook 端到端', () => {
       const proposalFile = join(home, 'proposal.json')
       writeFileSync(proposalFile, JSON.stringify({ summary: '收窄轻量整理', intents }))
       const { stdout } = await run_('propose', proposalFile, '--tag', run.id)
-      expect(stdout).toContain('已提交提案')
+      expect(stdout).toContain('已直接生效，改动 1 类')
       const bad = join(home, 'bad.json')
       writeFileSync(bad, JSON.stringify({ intents: [{ id: 'other' }] }))
       await expect(run_('propose', bad)).rejects.toThrow()
-      const pending = service.evolve().proposals[0]
-      expect(pending).toMatchObject({ status: 'pending', runId: run.id })
-      const accepted = service.decideProposal(pending.id, true)
-      expect(accepted.ledger[0]).toMatchObject({ kind: 'rewrite', intentIds: ['tidy'] })
+      expect(service.evolve().proposals[0]).toMatchObject({ status: 'applied', runId: run.id })
+      expect(service.evolve().ledger[0]).toMatchObject({ kind: 'rewrite', intentIds: ['tidy'] })
       expect(
         service.snapshot().config.intents.find((item) => item.id === 'tidy')?.description
       ).toBe('只写摘要')
+      const same = await run_('propose', proposalFile, '--tag', run.id)
+      expect(same.stdout).toContain('没有差异，已舍弃')
+      expect(service.evolve().proposals[0]).toMatchObject({ status: 'rejected' })
+      expect(service.evolve().ledger).toHaveLength(1)
       orca.tasks = [
         { taskId: 'task_evolve1', title: 'x', status: 'completed', tag: run.id, evolve: true }
       ]

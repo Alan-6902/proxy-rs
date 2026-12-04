@@ -234,7 +234,7 @@ export const intentRouterZh = {
   sendToWorker: '交给 Orca worker',
   workerTitle: 'Orca 进化 worker',
   workerHelp:
-    'worker 读取反馈证据并改写意图表，用 propose 命令提交；提交的提案要你在下面采纳后才生效。',
+    'worker 读取反馈证据，自己判断改动是否有价值：有价值就提交并直接生效（记入下方台账，可回滚），没价值就舍弃。',
   worktreeLabel: 'Orca 工作区',
   worktreeLoading: '读取工作区…',
   worktreeNone: '请选择工作区',
@@ -273,7 +273,7 @@ export const intentRouterZh = {
   ledgerEmpty: '还没有应用过改动。',
   ledgerKind: {
     executor: '改执行者',
-    rewrite: '采纳提案',
+    rewrite: '进化改写',
     rollback: '回滚'
   },
   rollback: '回滚',
@@ -528,7 +528,7 @@ export const intentRouterEn: IntentRouterStrings = {
   sendToWorker: 'Send to Orca worker',
   workerTitle: 'Orca evolve worker',
   workerHelp:
-    'The worker reads the evidence, rewrites the intent table and submits it with propose. Nothing changes until you accept the proposal below.',
+    'The worker reads the evidence and decides whether a change is worth it: worthwhile changes are applied right away (logged in the ledger below, revertible), the rest are dropped.',
   worktreeLabel: 'Orca workspace',
   worktreeLoading: 'Loading workspaces…',
   worktreeNone: 'Pick a workspace',
@@ -567,7 +567,7 @@ export const intentRouterEn: IntentRouterStrings = {
   ledgerEmpty: 'No changes applied yet.',
   ledgerKind: {
     executor: 'Executor',
-    rewrite: 'Proposal',
+    rewrite: 'Rewrite',
     rollback: 'Rollback'
   },
   rollback: 'Roll back',

@@ -444,8 +444,8 @@ export class IntentRouterService {
     if (!this.events.addFeedback(event)) throw new IntentRouterError('建议编号不存在')
   }
 
-  /** 进化 worker 提交的意图表：校验通过后挂起，等用户在页面上采纳 */
-  submitProposal(request: IntentProposalRequest): IntentProposal {
+  /** 进化 worker 提交的意图表：校验通过后直接生效并记入台账（可回滚）；与现有表无差异则舍弃 */
+  submitProposal(request: IntentProposalRequest): { proposal: IntentProposal; changed: number } {
     let intents: IntentPolicy[]
     try {
       intents = validatePolicies(request.intents)
@@ -462,11 +462,21 @@ export class IntentRouterService {
       runId: run?.id ?? null,
       summary: request.summary.slice(0, PROPOSAL_SUMMARY_CHARS),
       intents,
-      status: 'pending'
+      status: 'rejected'
+    }
+    const currentById = new Map(this.config.intents.map((item) => [item.id, policyKey(item)]))
+    const differs =
+      intents.length !== currentById.size ||
+      intents.some((item) => currentById.get(item.id) !== policyKey(item))
+    let changed = 0
+    if (differs) {
+      changed = this.changeIntents('rewrite', proposal.summary || '进化 worker 改写', intents)
+        .intentIds.length
+      proposal.status = 'applied'
     }
     this.evolveState.proposals.push(proposal)
     this.saveEvolve()
-    return proposal
+    return { proposal, changed }
   }
 
   stats(days: number): IntentStats {
@@ -1054,8 +1064,14 @@ export class IntentRouterService {
         return send(200, { ok: true })
       }
       if (path === INTENT_ROUTER_PROPOSAL_PATH) {
-        const proposal = this.submitProposal(parseProposalRequest(body))
-        return send(200, { ok: true, proposalId: proposal.id, intents: proposal.intents.length })
+        const { proposal, changed } = this.submitProposal(parseProposalRequest(body))
+        return send(200, {
+          ok: true,
+          proposalId: proposal.id,
+          intents: proposal.intents.length,
+          status: proposal.status,
+          changed
+        })
       }
       return send(200, await this.route(parseRouteRequest(body)))
     } catch (error) {

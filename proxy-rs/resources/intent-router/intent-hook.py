@@ -264,7 +264,10 @@ def command_propose(args):
     if tag:
         payload["tag"] = tag
     result = post_json(PROPOSAL_PATH, payload, COMMAND_TIMEOUT_MS)
-    print(f"已提交提案 {result.get('proposalId')}（{result.get('intents')} 类意图），等用户在 Proxy RS 页面上采纳")
+    if result.get("status") == "applied":
+        print(f"已提交提案 {result.get('proposalId')}（{result.get('intents')} 类意图），已直接生效，改动 {result.get('changed')} 类；可在 Proxy RS 进化台账回滚")
+    else:
+        print(f"已提交提案 {result.get('proposalId')}，与现有意图表没有差异，已舍弃")
     return 0
 
 

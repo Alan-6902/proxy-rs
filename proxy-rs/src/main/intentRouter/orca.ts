@@ -5,7 +5,8 @@ import {
   INTENT_EVOLVE_TAG_PATTERN,
   INTENT_TAG_PATTERN,
   type IntentAgent,
-  type IntentDispatchStatus
+  type IntentDispatchStatus,
+  orcaLaunchPreferences
 } from '../../shared/intentRouter'
 
 /** Orca 自带的 CLI；App 主进程的 PATH 里通常没有它 */
@@ -202,8 +203,9 @@ export class OrcaCli implements OrcaClient {
       '--spec-file',
       options.specFile
     ]
-    if (options.model) args.push('--model', options.model)
-    if (options.model && options.effort) args.push('--effort', options.effort)
+    const { model, effort } = orcaLaunchPreferences(options.agent, options.model, options.effort)
+    if (model) args.push('--model', model)
+    if (model && effort) args.push('--effort', effort)
     const result = await this.run(args)
     const pick = (key: string, nested: string): string | null => {
       const direct = result[key]

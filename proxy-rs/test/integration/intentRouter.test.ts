@@ -213,7 +213,7 @@ describe('配置校验', () => {
     )
   })
 
-  it('版本 4 配置里 Orca 不放行的强度降到允许的最高档，且之后不能再存', () => {
+  it('版本 4 配置里 antigravity 的 xhigh 原样保留，也能再存', () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
     const intents = DEFAULT_INTENTS.map((item) =>
       item.id === 'diagnose'
@@ -228,23 +228,25 @@ describe('配置校验', () => {
     )
     const loaded = loadIntentConfig(dir)
     const byId = new Map(loaded.intents.map((item) => [item.id, item]))
-    expect(byId.get('diagnose')?.effort).toBe('high')
-    // codex 不受限制，原样保留
+    expect(byId.get('diagnose')?.effort).toBe('xhigh')
     expect(byId.get('desktopGui')?.effort).toBe('max')
-    expect(() =>
-      mergeIntentConfig(loaded, {
-        intents: loaded.intents.map((item) =>
-          item.id === 'diagnose' ? { ...item, effort: 'xhigh' } : item
-        )
-      })
-    ).toThrow(/Orca 不支持/)
     expect(() =>
       mergeIntentConfig(loaded, {
         evolveAgent: 'antigravity',
         evolveModel: 'gemini-4-neon',
         evolveEffort: 'xhigh'
       })
-    ).toThrow(/Orca 不支持/)
+    ).not.toThrow()
+  })
+
+  it('Orca --effort 不放行的 antigravity 档位写进模型 id 派发', () => {
+    const xhigh = dispatchCommand('antigravity', 'gemini-4-neon', 'xhigh')
+    expect(xhigh).toContain('--model gemini-4-neon-xhigh')
+    expect(xhigh).not.toContain('--effort')
+    expect(dispatchCommand('antigravity', 'gemini-4-neon', 'high')).toContain(
+      '--model gemini-4-neon --effort high'
+    )
+    expect(dispatchCommand('claude', 'opus', 'xhigh')).toContain('--model opus --effort xhigh')
   })
 
   it('老版本配置只补一次新版本的默认意图与测试用例', () => {

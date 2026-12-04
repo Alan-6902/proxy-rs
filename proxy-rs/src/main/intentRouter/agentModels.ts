@@ -5,7 +5,6 @@ import { delimiter, join } from 'node:path'
 import {
   INTENT_AGENTS,
   INTENT_EFFORTS,
-  orcaAllowsEffort,
   type IntentAgent,
   type IntentAgentCatalog,
   type IntentAgentModel
@@ -226,16 +225,8 @@ export class AgentModelCatalog {
     if (this.pending) return this.pending
     this.pending = Promise.all(
       INTENT_AGENTS.map((agent) =>
-        probe(agent, this.sources)
-          // 只给 Orca 放行的强度，免得选了派发时才被拒
-          .then((catalog) => ({
-            ...catalog,
-            models: catalog.models.map((model) => ({
-              ...model,
-              efforts: model.efforts.filter((effort) => orcaAllowsEffort(agent, effort))
-            }))
-          }))
-          .catch(
+        // --effort 不放行的档位（如 antigravity 的 xhigh）派发时会写进模型 id，这里不用过滤
+        probe(agent, this.sources).catch(
             (error: Error): IntentAgentCatalog => ({
               agent,
               models: [],

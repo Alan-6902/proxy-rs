@@ -8,7 +8,8 @@ import {
   type IntentHost,
   type IntentPolicy,
   type IntentRouterConfig,
-  type IntentSkipReason
+  type IntentSkipReason,
+  orcaLaunchPreferences
 } from '../../shared/intentRouter'
 
 /** Orca 派给 worker 的前导语：worker 自己的消息不再识别 */
@@ -220,6 +221,7 @@ export function dispatchCommand(
   effort: string,
   id = ''
 ): string {
+  ;({ model, effort } = orcaLaunchPreferences(agent, model, effort))
   const parts = [
     'orca orchestration worker-start --environment local --worktree current',
     `--agent ${agent}`
@@ -291,9 +293,10 @@ function finalize(
     )
     if ((advice.agent ?? 'antigravity') === 'antigravity') lines.push(AGY_START_UNCONFIRMED_HINT)
   } else if (advice.agent) {
+    const launch = orcaLaunchPreferences(advice.agent, advice.model, advice.effort)
     const target = [
-      advice.model && `--model ${advice.model}`,
-      advice.model && advice.effort && `--effort ${advice.effort}`
+      launch.model && `--model ${launch.model}`,
+      launch.model && launch.effort && `--effort ${launch.effort}`
     ]
       .filter(Boolean)
       .join(' ')

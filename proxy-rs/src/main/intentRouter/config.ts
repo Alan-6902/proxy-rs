@@ -22,8 +22,7 @@ import {
   type IntentRouterConfigInput,
   type IntentRouterConfigView,
   type IntentTestCase,
-  ORCA_AGENT_EFFORTS,
-  orcaAllowsEffort
+  orcaCanDispatchEffort
 } from '../../shared/intentRouter'
 
 export const INTENT_ROUTER_CONFIG_FILE = 'intent-router.json'
@@ -120,7 +119,7 @@ function policy(raw: IntentPolicy): IntentPolicy {
   // Orca 要求 --effort 必须和 --model 一起给
   if (result.effort && !result.model)
     throw new IntentConfigError(`${result.label}：指定强度时必须指定模型`)
-  if (!orcaAllowsEffort(result.agent, result.effort))
+  if (!orcaCanDispatchEffort(result.agent, result.effort))
     throw new IntentConfigError(
       `${result.label}：Orca 不支持给 ${result.agent} 用 ${result.effort} 强度`
     )
@@ -190,7 +189,7 @@ export function mergeIntentConfig(
   // Orca 要求 --effort 必须和 --model 一起给
   if (next.evolveEffort && !next.evolveModel)
     throw new IntentConfigError('进化 worker：指定强度时必须指定模型')
-  if (!orcaAllowsEffort(next.evolveAgent, next.evolveEffort))
+  if (!orcaCanDispatchEffort(next.evolveAgent, next.evolveEffort))
     throw new IntentConfigError(
       `进化 worker：Orca 不支持给 ${next.evolveAgent} 用 ${next.evolveEffort} 强度`
     )
@@ -284,13 +283,7 @@ function migrate(
         if (legacy?.executor !== 'self') return item
         return { ...item, agent: 'claude', model: '', effort: '' }
       })
-    // 版本 5：Orca 不放行的强度（antigravity 的 xhigh/max）降到它允许的最高档，否则派发直接失败
-    if (from < 5)
-      intents = intents.map((item) => {
-        const allowed = item?.agent ? ORCA_AGENT_EFFORTS[item.agent] : undefined
-        if (!allowed || orcaAllowsEffort(item.agent, item.effort)) return item
-        return { ...item, effort: allowed.at(-1) ?? '' }
-      })
+    // 版本 5 曾把 antigravity 的 xhigh/max 降到 high；现在这些档位写进模型 id 派发，不再降档
     intents = intents.map((item) => {
       const fresh = item?.id ? defaultsById.get(item.id) : undefined
       const stale = replaced.some((table) => table[item?.id] === item?.description)

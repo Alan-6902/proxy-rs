@@ -119,17 +119,39 @@ export const INTENT_EFFORTS = [
 export type IntentAgent = (typeof INTENT_AGENTS)[number]
 
 /**
- * Orca 对部分执行者只放行这些强度，其余直接拒绝派发
- * （实测 antigravity 回 `does not support effort xhigh`，尽管 agy 自己有 xhigh 档）。没列出的执行者不限制。
+ * Orca 的 --effort 对部分执行者只放行这些强度，其余直接拒绝
+ * （antigravity 回 `does not support effort xhigh`，尽管 agy 自己有 xhigh 档）。没列出的执行者不限制。
  */
 export const ORCA_AGENT_EFFORTS: Partial<Record<IntentAgent, readonly string[]>> = {
   antigravity: ['low', 'medium', 'high']
 }
 
-/** 这个强度能否经 Orca 派给该执行者；空串（不指定）总是可以 */
+/**
+ * 强度能写进模型 id 末尾的执行者：`agy models` 直接列出 gemini-4-neon-xhigh 这类 slug，
+ * Orca 的 --model 原样接受，所以 --effort 不放行的档位改成 `--model <模型>-<强度>` 派发。
+ */
+const EFFORT_IN_MODEL_ID_AGENTS: readonly IntentAgent[] = ['antigravity']
+
+/** 这个强度能否直接用 --effort 派给该执行者；空串（不指定）总是可以 */
 export function orcaAllowsEffort(agent: IntentAgent, effort: string): boolean {
   const allowed = ORCA_AGENT_EFFORTS[agent]
   return !effort || !allowed || allowed.includes(effort)
+}
+
+/** 这个强度能否经 Orca 派给该执行者（含写进模型 id 的方式） */
+export function orcaCanDispatchEffort(agent: IntentAgent, effort: string): boolean {
+  return orcaAllowsEffort(agent, effort) || EFFORT_IN_MODEL_ID_AGENTS.includes(agent)
+}
+
+/** 换算成 Orca worker-start 实际要传的 --model / --effort */
+export function orcaLaunchPreferences(
+  agent: IntentAgent,
+  model: string,
+  effort: string
+): { model: string; effort: string } {
+  if (!model || !effort || orcaAllowsEffort(agent, effort)) return { model, effort }
+  if (EFFORT_IN_MODEL_ID_AGENTS.includes(agent)) return { model: `${model}-${effort}`, effort: '' }
+  return { model, effort }
 }
 
 /** 本机探测到的一个可派发模型 */

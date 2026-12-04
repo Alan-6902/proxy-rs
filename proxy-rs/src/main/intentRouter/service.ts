@@ -3,6 +3,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import {
+  HOST_AGENT,
   INTENT_AGENTS,
   INTENT_CHOICES,
   INTENT_EFFORTS,
@@ -23,6 +24,7 @@ import {
   INTENT_ROUTER_ROUTE_PATH,
   INTENT_ROUTER_TOKEN_FILE,
   INTENT_ROUTER_TOKEN_HEADER,
+  INTENT_ROUTE_CONTEXT_CHARS,
   type IntentAdvice,
   type IntentAgent,
   type IntentBenchProgress,
@@ -90,6 +92,7 @@ import {
   type IntentEvolveState
 } from './evolve'
 import { followUpSignal, learnedChoice, parseChoice, pickExamples } from './feedback'
+import { JEV_DIR, JevProcess, jevOptions, jevState, jevTop, type JevClient } from './jev'
 import { dispatchStatusFromTask, OrcaCli, type OrcaClient } from './orca'
 import { computeStats, toRecentItem } from './stats'
 
@@ -111,6 +114,7 @@ const EVOLVE_CHECK_MS = 10 * 60_000
 /** 进行中的进化 run 未超过此时长时，跳过本轮定时复盘 */
 const EVOLVE_ACTIVE_RUN_MAX_MS = DAY_MS
 const PROPOSAL_SUMMARY_CHARS = 300
+const JEV_LABEL = 'JEV-9B（本机）'
 const SESSION_CHARS = 200
 
 export class IntentRouterError extends Error {
@@ -135,6 +139,10 @@ export interface IntentRouterServiceOptions {
   orca?: OrcaClient | null
   /** 执行者模型清单；测试可换成假的 */
   agentModels?: AgentModelCatalog
+  /** App 内置的 JEV 服务脚本；开发期或测试可为 null */
+  jevServerScript?: string | null
+  /** 本机 JEV 预判；测试可换成假的 */
+  jev?: JevClient
   now?: () => number
   log?: (message: string) => void
 }
@@ -184,6 +192,7 @@ export class IntentRouterService {
   private evolveState: IntentEvolveState
   private readonly orca: OrcaClient | null
   private readonly agentCatalog: AgentModelCatalog
+  private readonly jev: JevClient
   private readonly now: () => number
   private syncTimer: NodeJS.Timeout | null = null
   private firstSync: NodeJS.Timeout | null = null
@@ -212,6 +221,13 @@ export class IntentRouterService {
     }
     this.orca = options.orca === undefined ? new OrcaCli() : options.orca
     this.agentCatalog = options.agentModels ?? new AgentModelCatalog()
+    this.jev =
+      options.jev ??
+      new JevProcess({
+        serverScript: options.jevServerScript ?? null,
+        homeDir: join(options.homeDir, JEV_DIR),
+        log: options.log
+      })
   }
 
   private log(message: string): void {
@@ -228,6 +244,7 @@ export class IntentRouterService {
     this.installHook()
     this.writeEndpoint()
     await this.applyServerState()
+    await this.applyJevState()
     if (this.orca?.available()) {
       this.firstSync = setTimeout(() => void this.syncOrca(), ORCA_FIRST_SYNC_MS)
       this.syncTimer = setInterval(() => void this.syncOrca(), ORCA_SYNC_MS)
@@ -246,6 +263,7 @@ export class IntentRouterService {
     this.syncTimer = null
     this.evolveTimer = null
     await this.closeServer()
+    await this.jev.stop()
   }
 
   snapshot(): IntentRouterSnapshot {
@@ -257,7 +275,8 @@ export class IntentRouterService {
         error: this.serverError ?? this.loadError,
         hookPath: this.hookPath,
         hookInstalled: existsSync(this.hookPath),
-        homeDir: this.options.homeDir
+        homeDir: this.options.homeDir,
+        jev: this.jev.status()
       },
       recent: this.events
         .latest(INTENT_ROUTER_RECENT_LIMIT)
@@ -278,6 +297,7 @@ export class IntentRouterService {
     }
     this.writeEndpoint()
     await this.applyServerState()
+    await this.applyJevState()
     return this.snapshot()
   }
 
@@ -308,7 +328,8 @@ export class IntentRouterService {
   private async classify(
     endpoint: IntentModelEndpoint,
     prompt: string,
-    useExamples = true
+    useExamples = true,
+    signal?: AbortSignal
   ): Promise<ClassifyOutcome> {
     const known = new Set([...this.config.intents.map((item) => item.id), INTENT_OTHER])
     return classifyIntent({
@@ -318,8 +339,71 @@ export class IntentRouterService {
       prompt,
       timeoutMs: this.config.timeoutMs,
       maxTokens: this.config.maxTokens,
-      examples: useExamples ? pickExamples(this.config.examples, prompt, known) : []
+      examples: useExamples ? pickExamples(this.config.examples, prompt, known) : [],
+      signal
     })
+  }
+
+  /**
+   * 本机 JEV 预判：判成「其他」或宿主自己做的意图、概率够高时给出结论，否则 null。
+   * 要派发的意图仍交给识别模型：派错代价大，还要它给的规模判断。
+   */
+  private localGuess(request: IntentRouteRequest): Promise<ClassifyOutcome | null> | null {
+    if (!this.config.jevEnabled || !this.jev.ready) return null
+    const options = jevOptions(this.config.intents)
+    if (!options) return null
+    const started = performance.now()
+    return this.jev.choose(jevState(request.prompt, request.context), options.texts).then(
+      ({ probs }) => {
+        const { intent, probability } = jevTop(options.ids, probs)
+        const policy = this.config.intents.find((item) => item.id === intent)
+        const host = HOST_AGENT[request.host]
+        const usable =
+          intent === INTENT_OTHER ||
+          (policy !== undefined && host !== null && policy.agent === host)
+        if (!usable || probability < this.config.jevAcceptAbove) return null
+        return {
+          classification: {
+            intent,
+            confidence: probability,
+            scale: 'small',
+            reason: `本机 JEV 预判为${policy?.label ?? '其他'}（概率 ${probability.toFixed(2)}）`
+          },
+          latencyMs: Math.round(performance.now() - started),
+          rawText: JSON.stringify(probs.map((value) => Number(value.toFixed(3))))
+        }
+      },
+      (error: Error) => {
+        this.log(`本机 JEV 预判失败：${error.message}`)
+        return null
+      }
+    )
+  }
+
+  /** JEV 与识别模型并行：JEV 先给出可用结论就取消识别模型；否则用识别模型的结果 */
+  private async firstUsable(
+    local: Promise<ClassifyOutcome | null> | null,
+    endpoint: IntentModelEndpoint,
+    prompt: string
+  ): Promise<{ outcome: ClassifyOutcome; label: string }> {
+    const controller = new AbortController()
+    const remote = this.classify(endpoint, prompt, true, controller.signal).then(
+      (outcome) => ({ source: 'remote' as const, ok: true as const, outcome }),
+      (error: unknown) => ({ source: 'remote' as const, ok: false as const, error })
+    )
+    const waiting = new Promise<never>(() => undefined)
+    const localWin = local
+      ? local.then((outcome) => (outcome ? { source: 'local' as const, outcome } : waiting))
+      : waiting
+    const first = await Promise.race([localWin, remote])
+    if (first.source === 'local') {
+      controller.abort()
+      return { outcome: first.outcome, label: JEV_LABEL }
+    }
+    if (first.ok) return { outcome: first.outcome, label: this.label(endpoint) }
+    const fallback = local ? await local : null
+    if (fallback) return { outcome: fallback, label: JEV_LABEL }
+    throw first.error
   }
 
   private history(): IntentRouteEvent[] {
@@ -353,9 +437,14 @@ export class IntentRouterService {
     if (explicit)
       return record({ skip: null, advice: decideFromExplicit(this.config, explicit, context) })
     const endpoint = this.config.models.find((item) => item.id === this.config.activeModelId)
-    if (!endpoint) return record({ skip: 'noModel', advice: null })
+    const local = this.localGuess(request)
+    if (!endpoint && !local) return record({ skip: 'noModel', advice: null })
     try {
-      const outcome = await this.classify(endpoint, request.prompt)
+      const chosen = endpoint
+        ? await this.firstUsable(local, endpoint, request.prompt)
+        : await local?.then((outcome) => (outcome ? { outcome, label: JEV_LABEL } : null))
+      if (!chosen) return record({ skip: 'noModel', advice: null })
+      const { outcome, label } = chosen
       const learned = learnedChoice(
         this.history(),
         (eventId) => this.events.feedbackOf(eventId),
@@ -365,7 +454,7 @@ export class IntentRouterService {
       const advice = decideFromClassification(
         this.config,
         outcome.classification,
-        { ...context, latencyMs: outcome.latencyMs, modelLabel: this.label(endpoint) },
+        { ...context, latencyMs: outcome.latencyMs, modelLabel: label },
         learned
       )
       return record({ skip: null, advice })
@@ -1016,6 +1105,11 @@ export class IntentRouterService {
     writePrivate(target, content, 0o755)
   }
 
+  /** 本机 JEV 跟随意图路由总开关：路由关着就不占内存 */
+  private async applyJevState(): Promise<void> {
+    await this.jev.apply(this.config.enabled && this.config.jevEnabled, this.config.jevPort)
+  }
+
   private async applyServerState(): Promise<void> {
     if (!this.config.enabled) {
       await this.closeServer()
@@ -1144,7 +1238,10 @@ export function parseRouteRequest(value: unknown): IntentRouteRequest {
     host,
     inOrca: raw.inOrca === true,
     ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : {}),
-    ...(typeof raw.session === 'string' && raw.session ? { session: raw.session } : {})
+    ...(typeof raw.session === 'string' && raw.session ? { session: raw.session } : {}),
+    ...(typeof raw.context === 'string'
+      ? { context: raw.context.slice(-INTENT_ROUTE_CONTEXT_CHARS) }
+      : {})
   }
 }
 

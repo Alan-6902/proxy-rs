@@ -157,6 +157,17 @@ export const intentRouterZh = {
   tabEvolve: '自进化',
   askBelow: '先问置信度上限',
   askBelowHelp: '置信度在「派发下限」和它之间时，让主 agent 先问你用哪个执行者；不大于下限即关闭。',
+  jevTitle: '本机 JEV 预判',
+  jevHelp:
+    '与识别模型并行：JEV-9B 判成「其他」或当前宿主自己做的意图且概率够高时，直接采用，不等识别模型；要派发的消息仍以识别模型为准。常驻约 10 GB 内存，模型放在意图路由目录的 jev/ 下。',
+  jevAcceptAbove: '直接采用的概率下限',
+  jevAcceptAboveHelp: '低于它就等识别模型的结果。',
+  jevPort: 'JEV 端口',
+  jevState_off: '已关闭',
+  jevState_missing: '未准备',
+  jevState_starting: '加载中',
+  jevState_ready: '就绪',
+  jevState_failed: '异常',
   postHookRow: 'Claude Code（自动回收反馈）',
   statsTitle: '识别统计',
   statsHelp:
@@ -436,6 +447,17 @@ export const intentRouterEn: IntentRouterStrings = {
   askBelow: 'Ask below confidence',
   askBelowHelp:
     'Between the dispatch floor and this value, the agent asks you which executor to use. Set it at or below the floor to turn it off.',
+  jevTitle: 'Local JEV pre-check',
+  jevHelp:
+    'Runs alongside the classifier model. When JEV-9B picks "other" or an intent the current host handles itself with enough probability, its answer is used without waiting; anything that may be dispatched still follows the classifier. Keeps about 10 GB of memory resident; the model lives under jev/ in the intent router directory.',
+  jevAcceptAbove: 'Accept above probability',
+  jevAcceptAboveHelp: 'Below it, wait for the classifier model.',
+  jevPort: 'JEV port',
+  jevState_off: 'Off',
+  jevState_missing: 'Not prepared',
+  jevState_starting: 'Loading',
+  jevState_ready: 'Ready',
+  jevState_failed: 'Error',
   postHookRow: 'Claude Code (collects feedback)',
   statsTitle: 'Routing stats',
   statsHelp:

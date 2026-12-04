@@ -156,13 +156,15 @@ async function postJson(
   url: string,
   headers: Record<string, string>,
   body: unknown,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<unknown> {
+  const timeout = AbortSignal.timeout(timeoutMs)
   const init: RequestInit = {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     dispatcher: dispatcherFor(url)
   }
   let response: Awaited<ReturnType<typeof undiciFetch>>
@@ -194,6 +196,8 @@ export interface ClassifyOptions {
   maxTokens: number
   /** 用户确认过的相似示例 */
   examples?: Array<{ prompt: string; intent: string }>
+  /** 本机 JEV 先给出结论时用来取消这次请求 */
+  signal?: AbortSignal
 }
 
 export interface ClassifyOutcome {
@@ -203,7 +207,7 @@ export interface ClassifyOutcome {
 }
 
 export async function classifyIntent(options: ClassifyOptions): Promise<ClassifyOutcome> {
-  const { endpoint, apiKey, intents, prompt, timeoutMs, maxTokens, examples } = options
+  const { endpoint, apiKey, intents, prompt, timeoutMs, maxTokens, examples, signal } = options
   const system = buildSystemPrompt(intents, examples)
   const content = userContent(prompt)
   const url =
@@ -231,7 +235,7 @@ export async function classifyIntent(options: ClassifyOptions): Promise<Classify
           ]
         }
   const started = performance.now()
-  const response = await postJson(url, headersFor(endpoint, apiKey), body, timeoutMs)
+  const response = await postJson(url, headersFor(endpoint, apiKey), body, timeoutMs, signal)
   const rawText = replyText(endpoint.protocol, response)
   const classification = parseClassification(rawText, intents)
   return { classification, latencyMs: Math.round(performance.now() - started), rawText }

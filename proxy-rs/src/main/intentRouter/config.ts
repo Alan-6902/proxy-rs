@@ -176,6 +176,17 @@ export function mergeIntentConfig(
   if (input.askBelow !== undefined) next.askBelow = bounded(input.askBelow, 'askBelow', 0, 1)
   if (input.minPromptChars !== undefined)
     next.minPromptChars = Math.round(bounded(input.minPromptChars, 'minPromptChars', 0, 200))
+  if (input.jevEnabled !== undefined) {
+    if (typeof input.jevEnabled !== 'boolean')
+      throw new IntentConfigError('jevEnabled 必须是布尔值')
+    next.jevEnabled = input.jevEnabled
+  }
+  if (input.jevPort !== undefined)
+    next.jevPort = Math.round(bounded(input.jevPort, 'jevPort', PORT_MIN, PORT_MAX))
+  if (input.jevAcceptAbove !== undefined)
+    next.jevAcceptAbove = bounded(input.jevAcceptAbove, 'jevAcceptAbove', 0, 1)
+  if (next.jevEnabled && next.jevPort === next.port)
+    throw new IntentConfigError('本机 JEV 的端口不能和意图路由服务相同')
   if (input.evolveWorktree !== undefined)
     next.evolveWorktree = text(input.evolveWorktree, 'evolveWorktree', 1_024)
   if (input.evolveSchedule !== undefined)

@@ -15,6 +15,7 @@ import {
   INTENT_ROUTER_CONFIG_VERSION,
   INTENT_ROUTER_HOME_SEGMENTS,
   INTENT_ROUTER_TOKEN_HEADER,
+  INTENT_ROUTE_CONTEXT_CHARS,
   MAGPIE_DEFAULT_ADDR,
   defaultIntentRouterConfig,
   type IntentClassification,
@@ -58,6 +59,14 @@ import {
 import { percentile, summarize } from '../../src/main/intentRouter/benchmark'
 import { computeSuggestions } from '../../src/main/intentRouter/evolve'
 import { IntentRouterService, parseRouteRequest } from '../../src/main/intentRouter/service'
+import {
+  JEV_MAX_OPTIONS,
+  JEV_OTHER_OPTIONS,
+  jevOptions,
+  jevState,
+  jevTop,
+  type JevClient
+} from '../../src/main/intentRouter/jev'
 import type { OrcaClient, OrcaTaggedTask } from '../../src/main/intentRouter/orca'
 
 const run = promisify(execFile)
@@ -1419,5 +1428,280 @@ describe('自进化定时复盘调度', () => {
     now += interval6h
     expect(await service.checkScheduledEvolve()).toBe(true)
     expect(orca.started).toHaveLength(1)
+  })
+})
+
+describe('本机 JEV 预判', () => {
+  it('选项：其他拆成 4 项，概率按意图合并；自定义意图用名称加描述首句；超过 16 项不预判', () => {
+    const options = jevOptions(DEFAULT_INTENTS)!
+    expect(options.texts).toHaveLength(DEFAULT_INTENTS.length + JEV_OTHER_OPTIONS.length)
+    expect(options.ids.filter((id) => id === 'other')).toHaveLength(JEV_OTHER_OPTIONS.length)
+    const probs = options.ids.map((id) => (id === 'other' ? 0.15 : 0.04))
+    expect(jevTop(options.ids, probs)).toMatchObject({ intent: 'other' })
+    expect(jevTop(options.ids, probs).probability).toBeCloseTo(0.6)
+    const custom: IntentPolicy = {
+      ...DEFAULT_INTENTS[0],
+      id: 'deploy',
+      label: '部署',
+      description: '把构建产物装到本机。不属于此类：只构建'
+    }
+    expect(jevOptions([custom])!.texts[0]).toBe('部署：把构建产物装到本机')
+    const many = Array.from({ length: JEV_MAX_OPTIONS }, (_, i) => ({ ...custom, id: `x${i}` }))
+    expect(jevOptions(many)).toBeNull()
+  })
+
+  it('state：有上一轮回复时带上，会话首条注明，读不到时只放消息', () => {
+    expect(jevState('改成自动保存', undefined)).toBe('改成自动保存')
+    expect(jevState('改成自动保存', '')).toContain('会话的第一条消息')
+    expect(jevState('改成自动保存', '已加上保存按钮')).toBe(
+      '上一轮助手回复（末尾）：已加上保存按钮\n\n用户这一轮的消息：改成自动保存'
+    )
+  })
+
+  it('端口不能与意图路由服务相同；上下文只留末尾', () => {
+    const base = defaultIntentRouterConfig()
+    expect(() => mergeIntentConfig(base, { jevPort: base.port })).toThrow(/端口/)
+    expect(mergeIntentConfig(base, { jevEnabled: false, jevPort: base.port }).jevEnabled).toBe(
+      false
+    )
+    const long = 'a'.repeat(INTENT_ROUTE_CONTEXT_CHARS) + 'tail'
+    const parsed = parseRouteRequest({ prompt: 'x', context: long })
+    expect(parsed.context).toHaveLength(INTENT_ROUTE_CONTEXT_CHARS)
+    expect(parsed.context?.endsWith('tail')).toBe(true)
+    expect(parsed).toMatchObject({ prompt: 'x' })
+    expect(parseRouteRequest({ prompt: 'x' })).not.toHaveProperty('context')
+  })
+
+  /** 假的 JEV：按 state 里的关键字给概率；可设延迟或报错 */
+  class FakeJev implements JevClient {
+    states: string[] = []
+    applied: Array<[boolean, number]> = []
+    fail = false
+    delayMs = 0
+    get ready(): boolean {
+      return true
+    }
+    status(): { state: 'ready'; detail: null } {
+      return { state: 'ready', detail: null }
+    }
+    async apply(enabled: boolean, port: number): Promise<void> {
+      this.applied.push([enabled, port])
+    }
+    async stop(): Promise<void> {
+      // 假进程，没什么可停的
+    }
+    async choose(state: string, options: string[]): Promise<{ probs: number[]; ms: number }> {
+      this.states.push(state)
+      if (this.delayMs) await new Promise((done) => setTimeout(done, this.delayMs))
+      if (this.fail) throw new Error('JEV 挂了')
+      const ids = jevOptions(DEFAULT_INTENTS)!.ids
+      const target = state.includes('诊断')
+        ? 'diagnose'
+        : state.includes('解释')
+          ? 'explain'
+          : state.includes('含糊')
+            ? 'review'
+            : 'other'
+      const sure = state.includes('含糊') ? 0.3 : 0.9
+      const count = ids.filter((id) => id === target).length
+      const probs = ids.map((id) =>
+        id === target ? sure / count : (1 - sure) / (ids.length - count)
+      )
+      expect(probs).toHaveLength(options.length)
+      return { probs, ms: 1 }
+    }
+  }
+
+  /** 假识别模型：固定回 explain，可设延迟、可让它报 500 */
+  function slowModel(delayMs: number): Promise<{
+    server: Server
+    url: string
+    hits: { count: number; aborted: number }
+    broken: { value: boolean }
+  }> {
+    const hits = { count: 0, aborted: 0 }
+    const broken = { value: false }
+    const server = createServer((req, res) => {
+      hits.count += 1
+      req.resume()
+      const timer = setTimeout(() => {
+        if (broken.value) {
+          res.writeHead(500)
+          res.end('down')
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ intent: 'explain', confidence: 0.95, scale: 'large' })
+              }
+            ]
+          })
+        )
+      }, delayMs)
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          hits.aborted += 1
+          clearTimeout(timer)
+        }
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () =>
+        done({
+          server,
+          url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+          hits,
+          broken
+        })
+      )
+    )
+  }
+
+  let home: string
+  let service: IntentRouterService
+  let jev: FakeJev
+  let model: Awaited<ReturnType<typeof slowModel>>
+  const MODEL_DELAY_MS = 400
+
+  beforeEach(async () => {
+    home = mkdtempSync(join(tmpdir(), 'intent-jev-'))
+    jev = new FakeJev()
+    model = await slowModel(MODEL_DELAY_MS)
+    service = new IntentRouterService({
+      configDir: join(home, 'userData'),
+      homeDir: join(home, ...INTENT_ROUTER_HOME_SEGMENTS),
+      kiroConfigPath: () => join(home, 'missing.json'),
+      magpieGatewayPath: join(home, 'gateway.json'),
+      hookSource: HOOK,
+      orca: null,
+      jev
+    })
+    await service.start()
+    await service.save({
+      port: await freePort(),
+      models: [
+        {
+          id: 'slow',
+          label: 'Slow',
+          protocol: 'anthropic',
+          baseUrl: model.url,
+          model: 'flash',
+          keySource: 'none'
+        }
+      ],
+      activeModelId: 'slow'
+    })
+  })
+
+  afterEach(async () => {
+    await service.stop()
+    await new Promise((done) => model.server.close(done))
+  })
+
+  const route = (prompt: string, context?: string): ReturnType<IntentRouterService['route']> =>
+    service.route({
+      prompt,
+      host: 'claude',
+      inOrca: true,
+      ...(context === undefined ? {} : { context })
+    })
+
+  it('跟随总开关与 JEV 开关拉起或停掉', async () => {
+    expect(jev.applied.at(-1)).toEqual([true, defaultIntentRouterConfig().jevPort])
+    await service.save({ jevEnabled: false })
+    expect(jev.applied.at(-1)?.[0]).toBe(false)
+    await service.save({ jevEnabled: true, enabled: false })
+    expect(jev.applied.at(-1)?.[0]).toBe(false)
+  })
+
+  it('判成其他且有把握：直接采用、取消识别模型，不注入', async () => {
+    jev.delayMs = 100
+    const started = Date.now()
+    const response = await route('好的，就按这个来吧')
+    expect(Date.now() - started).toBeLessThan(MODEL_DELAY_MS)
+    expect(response.advice).toMatchObject({ decision: 'none', intent: 'other' })
+    expect(response.advice?.modelLabel).toContain('JEV')
+    await new Promise((done) => setTimeout(done, 50))
+    expect(model.hits).toEqual({ count: 1, aborted: 1 })
+  })
+
+  it('宿主自己做的意图且有把握：直接自己做', async () => {
+    const response = await route('帮我诊断一下反代为什么偶发 502')
+    expect(response.advice).toMatchObject({ decision: 'self', intent: 'diagnose' })
+    expect(response.advice?.modelLabel).toContain('JEV')
+  })
+
+  it('要派发的意图或拿不准：等识别模型的结果', async () => {
+    for (const prompt of ['解释一下号池调度的实现', '这个需求说得有点含糊']) {
+      const response = await route(prompt)
+      expect(response.advice).toMatchObject({ decision: 'dispatch', intent: 'explain' })
+      expect(response.advice?.modelLabel).toBe('Slow')
+    }
+  })
+
+  it('JEV 报错走识别模型；识别模型失败时用晚到的 JEV 结论', async () => {
+    jev.fail = true
+    expect((await route('好的，就按这个来吧')).advice?.modelLabel).toBe('Slow')
+    jev.fail = false
+    model.broken.value = true
+    jev.delayMs = MODEL_DELAY_MS + 200
+    const response = await route('好的，就按这个来吧')
+    expect(response.advice).toMatchObject({ decision: 'none' })
+    expect(response.advice?.modelLabel).toContain('JEV')
+    expect((await route('解释一下号池调度的实现')).skip).toBe('classifyFailed')
+  })
+
+  it('关掉 JEV 不调用它', async () => {
+    await service.save({ jevEnabled: false })
+    expect((await route('好的，就按这个来吧')).advice?.modelLabel).toBe('Slow')
+    expect(jev.states).toHaveLength(0)
+  })
+
+  it('hook 从会话记录读出上一轮回复交给 JEV（Claude Code 与 Codex 两种格式）', async () => {
+    const claude = join(home, 'claude.jsonl')
+    writeFileSync(
+      claude,
+      [
+        { type: 'user', message: { content: '先看看' } },
+        { type: 'assistant', message: { content: [{ type: 'text', text: '已加上保存按钮' }] } },
+        { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash' }] } }
+      ]
+        .map((item) => JSON.stringify(item))
+        .join('\n')
+    )
+    const codex = join(home, 'codex.jsonl')
+    writeFileSync(
+      codex,
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: '构建通过了' }]
+        }
+      })
+    )
+    const empty = join(home, 'empty.jsonl')
+    writeFileSync(empty, JSON.stringify({ type: 'user', message: { content: '你好' } }))
+    for (const [host, transcript] of [
+      ['claude', claude],
+      ['codex', codex],
+      ['claude', empty]
+    ]) {
+      const child = execFile('python3', [HOOK, host], {
+        env: { PATH: process.env.PATH ?? '', HOME: home, ORCA_TERMINAL_HANDLE: 'term_test' }
+      })
+      child.stdin?.end(
+        JSON.stringify({ prompt: '好的，就按这个来吧', transcript_path: transcript })
+      )
+      await new Promise((done) => child.on('close', done))
+    }
+    expect(jev.states[0]).toContain('上一轮助手回复（末尾）：已加上保存按钮')
+    expect(jev.states[1]).toContain('上一轮助手回复（末尾）：构建通过了')
+    expect(jev.states[2]).toContain('会话的第一条消息')
   })
 })

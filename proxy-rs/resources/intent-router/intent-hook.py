@@ -33,6 +33,10 @@ DEFAULT_PORT = 12895
 DEFAULT_TIMEOUT_MS = 7500
 # 服务端请求体上限是 64 KiB；中文按 3 字节算，留足余量
 PROMPT_CHARS = 16000
+# 随消息带上的上一轮助手回复末尾字数（与服务端 INTENT_ROUTE_CONTEXT_CHARS 一致）
+CONTEXT_CHARS = 500
+# 只读会话记录的末尾这么多字节，长会话也不拖慢提交
+TRANSCRIPT_TAIL_BYTES = 512 * 1024
 HOSTS = ("claude", "codex", "cursor", "kiro")
 PROMPT_KEYS = ("prompt", "user_prompt", "userPrompt", "message")
 ORCA_ENV_KEYS = ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_AGENT_PANE")
@@ -132,6 +136,50 @@ def session_of(event):
     return ""
 
 
+def assistant_text(entry):
+    """会话记录里一行助手消息的文字；Claude Code 与 Codex 两种格式，其余返回 None。"""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("type") == "assistant":  # Claude Code
+        content = (entry.get("message") or {}).get("content")
+    else:  # Codex rollout：response_item / message / assistant
+        payload = entry.get("payload") if entry.get("type") == "response_item" else None
+        if not isinstance(payload, dict) or payload.get("type") != "message" or payload.get("role") != "assistant":
+            return None
+        content = payload.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return None
+    texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") in ("text", "output_text")]
+    return "\n".join(t for t in texts if t)
+
+
+def previous_reply(event):
+    """上一轮助手回复的末尾；读不到会话记录返回 None，会话还没有助手回复返回空串。"""
+    path = event.get("transcript_path") if isinstance(event, dict) else None
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - TRANSCRIPT_TAIL_BYTES))
+            lines = handle.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    if size > TRANSCRIPT_TAIL_BYTES:
+        lines = lines[1:]  # 第一行可能被截断
+    for line in reversed(lines):
+        try:
+            text = assistant_text(json.loads(line))
+        except ValueError:
+            continue
+        if text and text.strip():
+            return text.strip()[-CONTEXT_CHARS:]
+    return ""
+
+
 def request_advice(host, event):
     prompt = extract_prompt(event)
     if not prompt.strip():
@@ -149,6 +197,9 @@ def request_advice(host, event):
     session = session_of(event)
     if session:
         payload["session"] = session
+    context = previous_reply(event)
+    if context is not None:
+        payload["context"] = context
     data = post_json(ROUTE_PATH, payload, timeout_ms)
     advice = data.get("advice") if isinstance(data, dict) else None
     if not advice:

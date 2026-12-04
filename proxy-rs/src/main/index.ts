@@ -4,6 +4,7 @@ import { registerIntentRouterIpcHandlers } from './intentRouter/ipc-handlers'
 import { IntentRouterService } from './intentRouter/service'
 import { INTENT_ROUTER_HOME_SEGMENTS, MAGPIE_GATEWAY_SEGMENTS } from '../shared/intentRouter'
 import intentHookScript from '../../resources/intent-router/intent-hook.py?asset'
+import jevServerScript from '../../resources/intent-router/jev/server.py?asset'
 import {
   buildKiroCredentialRefreshSingleflightKey,
   KiroCredentialRefreshSingleflight,
@@ -3187,6 +3188,7 @@ app.whenReady().then(async () => {
       (loadAccountDbConfig(app.getPath('userData')) ?? defaultAccountDbConfig()).kiroRs.configPath,
     magpieGatewayPath: join(app.getPath('home'), ...MAGPIE_GATEWAY_SEGMENTS),
     hookSource: intentHookScript,
+    jevServerScript,
     log: (message) => console.warn(message)
   })
   registerIntentRouterIpcHandlers(intentRouterService, () => mainWindow)

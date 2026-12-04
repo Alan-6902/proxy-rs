@@ -252,6 +252,64 @@ function ServiceTab({
         </div>
       </Section>
 
+      <Section
+        title={s('jevTitle')}
+        help={s('jevHelp')}
+        actions={
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={() =>
+              void onSave({ jevAcceptAbove: draft.jevAcceptAbove, jevPort: draft.jevPort })
+            }
+          >
+            <Save className="size-4" />
+            {s('save')}
+          </Button>
+        }
+      >
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          <Badge
+            variant={
+              status.jev.state === 'ready'
+                ? 'success'
+                : status.jev.state === 'failed'
+                  ? 'destructive'
+                  : 'outline'
+            }
+          >
+            {s(`jevState_${status.jev.state}`)}
+          </Badge>
+          {status.jev.detail && (
+            <span className="min-w-0 truncate text-xs text-muted-foreground">
+              {status.jev.detail}
+            </span>
+          )}
+          <span className="ml-auto flex items-center gap-2">
+            <span>{s('enabled')}</span>
+            <Switch
+              checked={config.jevEnabled}
+              disabled={busy}
+              onCheckedChange={(jevEnabled) => void onSave({ jevEnabled })}
+            />
+          </span>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <NumberField
+            label={s('jevAcceptAbove')}
+            help={s('jevAcceptAboveHelp')}
+            step={0.05}
+            value={draft.jevAcceptAbove}
+            onChange={(v) => set('jevAcceptAbove', v)}
+          />
+          <NumberField
+            label={s('jevPort')}
+            value={draft.jevPort}
+            onChange={(v) => set('jevPort', v)}
+          />
+        </div>
+      </Section>
+
       <Section title={s('hookSetup')} help={s('hookSetupHelp')}>
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-muted-foreground">{s('hookPath')}</span>

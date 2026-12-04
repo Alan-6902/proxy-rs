@@ -28,6 +28,12 @@ export const INTENT_ROUTER_EVENT = {
 } as const
 
 export const INTENT_ROUTER_DEFAULT_PORT = 12895
+/** 本机 JEV 预判服务的默认端口 */
+export const INTENT_JEV_DEFAULT_PORT = 12896
+/** JEV 判成「其他」或宿主自己做的意图、概率不低于此值时直接采用，不等 DeepSeek */
+export const INTENT_JEV_DEFAULT_ACCEPT_ABOVE = 0.4
+/** hook 随消息带上的上一轮助手回复末尾字数 */
+export const INTENT_ROUTE_CONTEXT_CHARS = 500
 /** hook 与服务共用的目录：hook 脚本、访问令牌、端口信息都放这里 */
 export const INTENT_ROUTER_HOME_SEGMENTS = ['.local', 'share', 'proxy-rs', 'intent-router'] as const
 export const INTENT_ROUTER_HOOK_FILE = 'intent-hook.py'
@@ -231,6 +237,11 @@ export interface IntentRouterSettings {
   askBelow: number
   /** 短于此字数的消息不识别（多是续答、确认） */
   minPromptChars: number
+  /** 本机 JEV 预判：模型已准备好时常驻（约 10 GB 内存），与识别模型并行 */
+  jevEnabled: boolean
+  jevPort: number
+  /** JEV 判成「其他」或宿主自己做的意图、概率不低于此值时直接采用 */
+  jevAcceptAbove: number
   /** 进化 worker 用的 Orca 工作区（worktree 路径）；空串表示没选 */
   evolveWorktree: string
   /** 自进化定时复盘周期；off 表示关闭 */
@@ -357,6 +368,8 @@ export interface IntentRouteRequest {
   cwd?: string
   /** 宿主的会话 id；没有时按宿主 + cwd 归并 */
   session?: string
+  /** 上一轮助手回复的末尾；空串表示会话第一条消息，缺省表示 hook 读不到 */
+  context?: string
 }
 
 export type IntentSkipReason =
@@ -617,6 +630,14 @@ export interface IntentEvolveWorkerInput {
   worktree: string
 }
 
+/** 本机 JEV 预判服务的状态：off 关闭，missing 模型或环境没准备好 */
+export type IntentJevState = 'off' | 'missing' | 'starting' | 'ready' | 'failed'
+
+export interface IntentJevStatus {
+  state: IntentJevState
+  detail: string | null
+}
+
 export interface IntentRouterStatus {
   listening: boolean
   port: number
@@ -624,6 +645,7 @@ export interface IntentRouterStatus {
   hookPath: string
   hookInstalled: boolean
   homeDir: string
+  jev: IntentJevStatus
 }
 
 export interface IntentRouterSnapshot {
@@ -877,6 +899,9 @@ export function defaultIntentRouterConfig(): IntentRouterConfig {
     minConfidence: 0.6,
     askBelow: 0.85,
     minPromptChars: 8,
+    jevEnabled: true,
+    jevPort: INTENT_JEV_DEFAULT_PORT,
+    jevAcceptAbove: INTENT_JEV_DEFAULT_ACCEPT_ABOVE,
     evolveWorktree: '',
     evolveSchedule: 'off',
     evolveAgent: 'claude',

@@ -366,7 +366,7 @@ export class IntentRouterService {
           classification: {
             intent,
             confidence: probability,
-            scale: 'small',
+            scale: null,
             reason: `本机 JEV 预判为${policy?.label ?? '其他'}（概率 ${probability.toFixed(2)}）`
           },
           latencyMs: Math.round(performance.now() - started),

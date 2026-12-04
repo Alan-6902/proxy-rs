@@ -333,7 +333,8 @@ export interface IntentRouterConfigInput extends Partial<IntentRouterSettings> {
 export interface IntentClassification {
   intent: string
   confidence: number
-  scale: IntentScale
+  /** 本机 JEV 不判断规模，为 null */
+  scale: IntentScale | null
   reason: string
 }
 

@@ -1633,6 +1633,9 @@ describe('本机 JEV 预判', () => {
     const response = await route('帮我诊断一下反代为什么偶发 502')
     expect(response.advice).toMatchObject({ decision: 'self', intent: 'diagnose' })
     expect(response.advice?.modelLabel).toContain('JEV')
+    // JEV 不判断规模，建议里不写规模
+    expect(response.advice?.scale).toBeNull()
+    expect(response.advice?.text).not.toContain('规模')
   })
 
   it('要派发的意图或拿不准：等识别模型的结果', async () => {

@@ -395,15 +395,6 @@ export function EvolveTab({
               />
             </div>
             <div className="flex flex-wrap items-end gap-3 sm:col-span-2 lg:col-span-5">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy || !canDispatch}
-                onClick={() => startWorker(null)}
-              >
-                <Bot className="size-4" />
-                {s('fullReview')}
-              </Button>
               <label className="space-y-1 text-xs">
                 <span className="text-muted-foreground">{s('scheduleLabel')}</span>
                 <Select
@@ -416,11 +407,23 @@ export function EvolveTab({
                   onChange={(value) => updateWorker({ schedule: value as IntentEvolveSchedule })}
                 />
               </label>
-              <span className="pb-2 text-xs tabular-nums text-muted-foreground">
-                {data?.nextScheduledReviewAt != null
-                  ? s('nextReviewAt', { time: dateTime(data.nextScheduledReviewAt) })
-                  : s('scheduleDisabled')}
-              </span>
+              {worker.schedule === 'off' ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || !canDispatch}
+                  onClick={() => startWorker(null)}
+                >
+                  <Bot className="size-4" />
+                  {s('fullReview')}
+                </Button>
+              ) : (
+                data?.nextScheduledReviewAt != null && (
+                  <span className="pb-2 text-xs tabular-nums text-muted-foreground">
+                    {s('nextReviewAt', { time: dateTime(data.nextScheduledReviewAt) })}
+                  </span>
+                )
+              )}
             </div>
           </div>
         )}

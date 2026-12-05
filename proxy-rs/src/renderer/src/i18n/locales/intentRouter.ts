@@ -113,7 +113,13 @@ export const intentRouterZh = {
     large: '大'
   },
   policiesHelp:
-    '每类意图交给哪个执行者：执行者就是当前会话的宿主就在当前会话做，否则经 Orca 派给它（置信度低、规模小、不在 Orca 时仍在当前会话做）。识别模型只看「名称」和「说明」；「条件」会写进给主 agent 的建议里。拖动左侧把手调整顺序：识别时按这个顺序列给模型，点名派发时沿用最靠前的同执行者、配了模型的那条。',
+    '每类任务交给哪个执行者、用什么模型和强度、满足什么条件才派。保存后自动生成全局规则里的派发表并同步到各宿主，主 agent 在新会话里按它自己判断派发：执行者就是当前宿主时自己做，否则经 Orca 派给它。「说明」取第一句写进规则，「条件」原样写进规则。',
+  dispatchRulesLabel: '全局规则派发表：',
+  dispatchRules_pending: '同步中',
+  dispatchRules_synced: '已同步',
+  dispatchRules_failed: '同步失败',
+  dispatchRules_missing: '找不到规则文件',
+  dispatchRules_off: '未启用',
   dragToReorder: '拖动调整顺序',
   colIntent: '意图',
   colAgent: '执行者',
@@ -401,7 +407,13 @@ export const intentRouterEn: IntentRouterStrings = {
     large: 'Large'
   },
   policiesHelp:
-    'Which agent each intent goes to: the current session handles it when the agent is its own host, otherwise it is dispatched via Orca (low confidence, small scale or no Orca keep it in the session). The classifier sees only name and description; the condition goes into the advice. Drag the handle to reorder: the classifier sees intents in this order, and an explicit dispatch uses the model of the first intent with that agent.',
+    'Which agent, model and effort each kind of task goes to, and when to dispatch it. Saving regenerates the dispatch table in the global rules and syncs it to every host; in new sessions the main agent decides on dispatch by itself: it does the work when the agent is its own host, otherwise it dispatches via Orca. The first sentence of the description and the full condition go into the rules.',
+  dispatchRulesLabel: 'Global rules dispatch table: ',
+  dispatchRules_pending: 'Syncing',
+  dispatchRules_synced: 'Synced',
+  dispatchRules_failed: 'Sync failed',
+  dispatchRules_missing: 'Rules file not found',
+  dispatchRules_off: 'Off',
   dragToReorder: 'Drag to reorder',
   colIntent: 'Intent',
   colAgent: 'Agent',

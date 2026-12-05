@@ -213,7 +213,7 @@ export function decideFromExplicit(
   )
 }
 
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return /^[\w./:-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
 }
 

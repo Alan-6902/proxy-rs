@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process'
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
@@ -68,6 +68,12 @@ import {
   type JevClient
 } from '../../src/main/intentRouter/jev'
 import type { OrcaClient, OrcaTaggedTask } from '../../src/main/intentRouter/orca'
+import {
+  DISPATCH_TABLE_BEGIN,
+  DISPATCH_TABLE_END,
+  renderDispatchTable,
+  replaceDispatchTable
+} from '../../src/main/intentRouter/dispatchRules'
 
 const run = promisify(execFile)
 const HOOK = resolve(import.meta.dirname, '../../resources/intent-router/intent-hook.py')
@@ -1706,5 +1712,161 @@ describe('本机 JEV 预判', () => {
     expect(jev.states[0]).toContain('上一轮助手回复（末尾）：已加上保存按钮')
     expect(jev.states[1]).toContain('上一轮助手回复（末尾）：构建通过了')
     expect(jev.states[2]).toContain('会话的第一条消息')
+  })
+})
+
+describe('策略表生成全局规则派发表', () => {
+  const RULE = `# 规则\n\n前文不动。\n\n${DISPATCH_TABLE_BEGIN}\n旧表\n${DISPATCH_TABLE_END}\n\n后文不动。\n`
+  let home: string
+  let rulesFile: string
+  let syncCalls: string[]
+  let syncError: Error | null
+  let service: IntentRouterService
+
+  const build = (file: string): IntentRouterService =>
+    new IntentRouterService({
+      configDir: join(home, 'userData'),
+      homeDir: join(home, ...INTENT_ROUTER_HOME_SEGMENTS),
+      kiroConfigPath: () => join(home, 'config.json'),
+      magpieGatewayPath: join(home, 'gateway.json'),
+      hookSource: null,
+      orca: null,
+      dispatchRulesFile: file,
+      runRulesSync: async (script) => {
+        syncCalls.push(script)
+        if (syncError) throw syncError
+      }
+    })
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'intent-rules-'))
+    rulesFile = join(home, 'rules', 'auto-subagents.md')
+    mkdirSync(dirname(rulesFile))
+    writeFileSync(rulesFile, RULE)
+    syncCalls = []
+    syncError = null
+  })
+
+  afterEach(async () => {
+    await service?.stop()
+  })
+
+  it('每类意图一行：说明取第一句，参数按 Orca 能接受的写法，竖线和换行转义', () => {
+    const intents: IntentPolicy[] = [
+      {
+        ...DEFAULT_INTENTS[0],
+        label: '诊断',
+        description: '查根因。不属于此类：已知根因。',
+        agent: 'claude',
+        model: 'group/x[1m]',
+        effort: '',
+        note: '整件排查\n自己做 | 不拆'
+      },
+      {
+        ...DEFAULT_INTENTS[0],
+        id: 'implement',
+        label: '实现',
+        description: '按需求改代码',
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        note: ''
+      }
+    ]
+    const table = renderDispatchTable(intents)
+    expect(table).toContain(
+      "| **诊断**：查根因。 | `--agent claude --model 'group/x[1m]'` | 整件排查 自己做 \\| 不拆 |"
+    )
+    expect(table).toContain(
+      '| **实现**：按需求改代码 | `--agent antigravity --model gemini-4-neon-xhigh` | — |'
+    )
+    expect(table).not.toContain('不属于此类')
+  })
+
+  it('只换两个标记之间的内容，缺标记时不改', () => {
+    const next = replaceDispatchTable(RULE, '新表')
+    expect(next).toBe(RULE.replace('旧表', '新表'))
+    expect(replaceDispatchTable('# 没有标记', '新表')).toBeNull()
+  })
+
+  it('启动时写入并跑一次 sync.sh；改策略表再同步，改别的设置不动规则', async () => {
+    service = build(rulesFile)
+    expect(service.snapshot().status.dispatchRules.state).toBe('pending')
+    await service.start()
+    const first = await service.waitDispatchRules()
+    expect(first.state).toBe('synced')
+    expect(syncCalls).toEqual([join(dirname(rulesFile), 'sync.sh')])
+    const written = readFileSync(rulesFile, 'utf8')
+    expect(written).toContain('前文不动。')
+    expect(written).toContain('后文不动。')
+    expect(written).not.toContain('旧表')
+    expect(written).toContain('| **根因诊断**')
+
+    await service.save({ timeoutMs: 7000 })
+    await service.waitDispatchRules()
+    expect(syncCalls).toHaveLength(1)
+
+    const intents = service
+      .snapshot()
+      .config.intents.map((item) =>
+        item.id === 'implement'
+          ? { ...item, agent: 'codex' as const, model: 'gpt-6.2-sol', effort: '' }
+          : item
+      )
+    await service.save({ intents })
+    expect((await service.waitDispatchRules()).state).toBe('synced')
+    expect(syncCalls).toHaveLength(2)
+    expect(readFileSync(rulesFile, 'utf8')).toContain('`--agent codex --model gpt-6.2-sol`')
+  })
+
+  it('sync.sh 失败时显示原因，下次保存即使表格没变也重跑', async () => {
+    service = build(rulesFile)
+    syncError = new Error('python3 not found')
+    await service.start()
+    const failed = await service.waitDispatchRules()
+    expect(failed.state).toBe('failed')
+    expect(failed.message).toContain('python3 not found')
+    expect(service.snapshot().status.dispatchRules.state).toBe('failed')
+
+    syncError = null
+    const before = readFileSync(rulesFile, 'utf8')
+    // 只改说明第一句之后的部分：表格不变，但上次失败，所以照样重跑 sync.sh
+    const intents = service
+      .snapshot()
+      .config.intents.map((item, index) =>
+        index === 0 ? { ...item, description: `${item.description}补一句。` } : item
+      )
+    await service.save({ intents })
+    expect((await service.waitDispatchRules()).state).toBe('synced')
+    expect(readFileSync(rulesFile, 'utf8')).toBe(before)
+    expect(syncCalls).toHaveLength(2)
+  })
+
+  it('规则文件不存在或没有标记时不写文件，状态说明原因', async () => {
+    service = build(join(home, 'nope.md'))
+    await service.start()
+    expect((await service.waitDispatchRules()).state).toBe('missing')
+    await service.stop()
+
+    writeFileSync(rulesFile, '# 没有标记\n')
+    service = build(rulesFile)
+    await service.start()
+    const status = await service.waitDispatchRules()
+    expect(status.state).toBe('failed')
+    expect(status.message).toContain('标记')
+    expect(readFileSync(rulesFile, 'utf8')).toBe('# 没有标记\n')
+    expect(syncCalls).toHaveLength(0)
+  })
+
+  it('没配规则文件时不同步，状态为 off', () => {
+    service = new IntentRouterService({
+      configDir: join(home, 'userData'),
+      homeDir: join(home, ...INTENT_ROUTER_HOME_SEGMENTS),
+      kiroConfigPath: () => join(home, 'config.json'),
+      magpieGatewayPath: join(home, 'gateway.json'),
+      hookSource: null,
+      orca: null
+    })
+    expect(service.snapshot().status.dispatchRules.state).toBe('off')
   })
 })

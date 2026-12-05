@@ -2,6 +2,7 @@ import { app, shell, BrowserWindow, ipcMain, dialog, globalShortcut } from 'elec
 import { registerSerenaIpcHandlers } from './serena/ipc-handlers'
 import { registerIntentRouterIpcHandlers } from './intentRouter/ipc-handlers'
 import { IntentRouterService } from './intentRouter/service'
+import { DISPATCH_RULES_FILE } from './intentRouter/dispatchRules'
 import { INTENT_ROUTER_HOME_SEGMENTS, MAGPIE_GATEWAY_SEGMENTS } from '../shared/intentRouter'
 import intentHookScript from '../../resources/intent-router/intent-hook.py?asset'
 import jevServerScript from '../../resources/intent-router/jev/server.py?asset'
@@ -3190,6 +3191,7 @@ app.whenReady().then(async () => {
     hookSource: intentHookScript,
     // Python 读不了 app.asar 里的文件，要用 asarUnpack 解包出来的那份
     jevServerScript: jevServerScript.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1'),
+    dispatchRulesFile: DISPATCH_RULES_FILE,
     log: (message) => console.warn(message)
   })
   registerIntentRouterIpcHandlers(intentRouterService, () => mainWindow)

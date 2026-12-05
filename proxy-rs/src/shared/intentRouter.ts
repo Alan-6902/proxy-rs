@@ -639,6 +639,14 @@ export interface IntentJevStatus {
   detail: string | null
 }
 
+/** 策略表生成全局规则派发表的同步状态；off 表示没配规则文件 */
+export interface IntentDispatchRulesStatus {
+  file: string | null
+  state: 'off' | 'pending' | 'synced' | 'failed' | 'missing'
+  at: number | null
+  message: string | null
+}
+
 export interface IntentRouterStatus {
   listening: boolean
   port: number
@@ -647,6 +655,7 @@ export interface IntentRouterStatus {
   hookInstalled: boolean
   homeDir: string
   jev: IntentJevStatus
+  dispatchRules: IntentDispatchRulesStatus
 }
 
 export interface IntentRouterSnapshot {

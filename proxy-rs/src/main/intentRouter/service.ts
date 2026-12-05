@@ -30,6 +30,7 @@ import {
   type IntentBenchProgress,
   type IntentBenchResult,
   type IntentChoice,
+  type IntentDispatchRulesStatus,
   type IntentDiscoveredSource,
   type IntentEvolveRun,
   type IntentEvolveSnapshot,
@@ -92,6 +93,7 @@ import {
   type IntentEvolveState
 } from './evolve'
 import { followUpSignal, learnedChoice, parseChoice, pickExamples } from './feedback'
+import { syncDispatchRules, type RunSync } from './dispatchRules'
 import { JEV_DIR, JevProcess, jevOptions, jevState, jevTop, type JevClient } from './jev'
 import { dispatchStatusFromTask, OrcaCli, type OrcaClient } from './orca'
 import { computeStats, toRecentItem } from './stats'
@@ -143,6 +145,10 @@ export interface IntentRouterServiceOptions {
   jevServerScript?: string | null
   /** 本机 JEV 预判；测试可换成假的 */
   jev?: JevClient
+  /** 全局规则里放派发表的文件（@AI/rules/auto-subagents.md）；null 或不传表示不同步 */
+  dispatchRulesFile?: string | null
+  /** 跑规则仓库 sync.sh；测试可换成假的 */
+  runRulesSync?: RunSync
   now?: () => number
   log?: (message: string) => void
 }
@@ -202,6 +208,9 @@ export class IntentRouterService {
   private lastScheduledFailAt: number | null = null
   /** 上一次定时复盘跳过的原因：同一原因只记一次日志，免得每 10 分钟刷一行 */
   private lastScheduledSkip: string | null = null
+  private dispatchRules: IntentDispatchRulesStatus
+  /** 规则同步串行执行，避免两次保存同时改同一个文件 */
+  private rulesSync: Promise<void> = Promise.resolve()
 
   constructor(private readonly options: IntentRouterServiceOptions) {
     this.now = options.now ?? Date.now
@@ -228,6 +237,12 @@ export class IntentRouterService {
         homeDir: join(options.homeDir, JEV_DIR),
         log: options.log
       })
+    this.dispatchRules = {
+      file: options.dispatchRulesFile ?? null,
+      state: options.dispatchRulesFile ? 'pending' : 'off',
+      at: null,
+      message: null
+    }
   }
 
   private log(message: string): void {
@@ -245,6 +260,7 @@ export class IntentRouterService {
     this.writeEndpoint()
     await this.applyServerState()
     await this.applyJevState()
+    this.syncDispatchRules(true)
     if (this.orca?.available()) {
       this.firstSync = setTimeout(() => void this.syncOrca(), ORCA_FIRST_SYNC_MS)
       this.syncTimer = setInterval(() => void this.syncOrca(), ORCA_SYNC_MS)
@@ -276,7 +292,8 @@ export class IntentRouterService {
         hookPath: this.hookPath,
         hookInstalled: existsSync(this.hookPath),
         homeDir: this.options.homeDir,
-        jev: this.jev.status()
+        jev: this.jev.status(),
+        dispatchRules: this.dispatchRules
       },
       recent: this.events
         .latest(INTENT_ROUTER_RECENT_LIMIT)
@@ -311,8 +328,40 @@ export class IntentRouterService {
       throw error
     }
     saveIntentConfig(this.options.configDir, next)
+    const intentsChanged = JSON.stringify(this.config.intents) !== JSON.stringify(next.intents)
     this.config = next
     this.loadError = null
+    if (intentsChanged) this.syncDispatchRules(false)
+  }
+
+  /** 策略表 → 全局规则派发表；上次失败时这次强制重跑 sync.sh */
+  private syncDispatchRules(force: boolean): void {
+    const file = this.options.dispatchRulesFile
+    if (!file) return
+    this.rulesSync = this.rulesSync.then(async () => {
+      const retry = force || this.dispatchRules.state === 'failed'
+      let status: IntentDispatchRulesStatus
+      try {
+        status = await syncDispatchRules(
+          file,
+          this.config.intents,
+          this.now(),
+          retry,
+          this.options.runRulesSync
+        )
+      } catch (error) {
+        // 读写规则文件出错（权限、磁盘）也要记成失败，不能让队列卡在一个被拒绝的 Promise 上
+        status = { file, state: 'failed', at: this.now(), message: (error as Error).message }
+      }
+      if (status.state !== 'synced') this.log(`派发规则同步失败：${status.message}`)
+      this.dispatchRules = status
+    })
+  }
+
+  /** 等当前排队的规则同步做完；测试用 */
+  async waitDispatchRules(): Promise<IntentDispatchRulesStatus> {
+    await this.rulesSync
+    return this.dispatchRules
   }
 
   private endpointById(modelId: string): IntentModelEndpoint {

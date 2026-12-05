@@ -1067,6 +1067,7 @@ function PoliciesTab({
         </>
       }
     >
+      <DispatchRulesLine status={snapshot.status.dispatchRules} s={s} />
       <div
         className={`${POLICY_GRID} hidden pb-2 pl-12 pr-3 text-xs font-medium text-muted-foreground lg:grid`}
       >
@@ -1088,6 +1089,31 @@ function PoliciesTab({
         ))}
       </Reorder.Group>
     </Section>
+  )
+}
+
+/** 策略表生成的全局规则派发表同步到哪了 */
+function DispatchRulesLine({
+  status,
+  s
+}: {
+  status: IntentRouterSnapshot['status']['dispatchRules']
+  s: Translate
+}): React.JSX.Element | null {
+  if (status.state === 'off') return null
+  const tone =
+    status.state === 'synced'
+      ? 'text-emerald-600 dark:text-emerald-400'
+      : status.state === 'pending'
+        ? 'text-muted-foreground'
+        : 'text-destructive'
+  return (
+    <p className="mb-3 text-xs text-muted-foreground">
+      {s('dispatchRulesLabel')}
+      <span className={tone}>{s(`dispatchRules_${status.state}`)}</span>
+      {status.message ? `（${status.message}）` : ''}
+      <span className="ml-2 font-mono">{status.file}</span>
+    </p>
   )
 }
 

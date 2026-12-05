@@ -606,7 +606,7 @@ export interface IntentDispatchWindow {
   dispatched: number
   ok: number
   fail: number
-  /** 派发后用户叫停（「你自己做」「别派」） */
+  /** 派发的任务还没交回时用户叫停（「你自己做」「别派」） */
   stopped: number
   /** 用户点名派给某个执行者 */
   named: number

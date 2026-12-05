@@ -19,7 +19,7 @@ import { choiceOfExplicit, followUpSignal } from './feedback'
 import type { OrcaTask } from './orca'
 import { dispatchStatusOf } from './stats'
 
-/** 派发后这么久以内用户说「你自己做」「别派」，算叫停了那次派发 */
+/** 派发一直没有结果时，最多在这么久以内把「你自己做」「别派」算作叫停 */
 const STOP_WINDOW_MS = 2 * 3_600_000
 const EVIDENCE_PROMPT_CHARS = 200
 const EVIDENCE_REPORT_CHARS = 400
@@ -70,10 +70,12 @@ export interface ReviewMessage {
   /** 最后一个任务的 id，用来取 worker 回报 */
   taskId: string | null
   status: IntentDispatchStatus | null
+  /** 派发的任务交回结果（成功或失败）的时间；还没交回时为 null */
+  settledAt: number | null
   attempts: number
   /** 用户在这条消息里点名的执行方式 */
   named: IntentChoice | null
-  /** stopped：派发之后叫停、改成自己做；retry：要求重来或重发了相似的消息 */
+  /** stopped：派发的任务还没交回时叫停、改成自己做；retry：要求重来或重发了相似的消息 */
   signal: 'stopped' | 'retry' | null
 }
 
@@ -94,7 +96,13 @@ export function reviewMessages(
     const previous = lastInSession.get(event.session)
     const lastDispatch = lastDispatchInSession.get(event.session)
     let signal: ReviewMessage['signal'] = null
-    if (named === 'self' && lastDispatch && event.at - lastDispatch.event.at <= STOP_WINDOW_MS)
+    // 叫停只认「任务还没交回」的时候：交回之后再说「你自己做」，多半是在交代另一件事
+    if (
+      named === 'self' &&
+      lastDispatch &&
+      (lastDispatch.settledAt === null || lastDispatch.settledAt > event.at) &&
+      event.at - lastDispatch.event.at <= STOP_WINDOW_MS
+    )
       signal = 'stopped'
     else if (
       !explicit &&
@@ -111,6 +119,12 @@ export function reviewMessages(
       ],
       taskId: dispatches.at(-1)?.taskId ?? null,
       status: dispatchStatusOf(feedback),
+      settledAt:
+        feedback.find(
+          (item) =>
+            item.kind === 'dispatchResult' &&
+            (item.status === 'succeeded' || item.status === 'failed')
+        )?.at ?? null,
       attempts: feedback.reduce((max, item) => Math.max(max, item.attempts ?? 0), 0),
       named,
       signal
@@ -205,7 +219,7 @@ export function dispatchSummary(window: IntentDispatchWindow): string[] {
   const running = window.dispatched - window.ok - window.fail
   return [
     `Orca 里的用户消息 ${window.messages} 条，主代理派发 ${window.dispatched} 条（成功 ${window.ok}，失败或卡住 ${window.fail}，还没结果 ${Math.max(0, running)}）`,
-    `派发后被用户叫停 ${window.stopped} 次；用户点名派给某个执行者 ${window.named} 次；要求重来或重发 ${window.retries} 次`
+    `任务还没交回就被用户叫停 ${window.stopped} 次；用户点名派给某个执行者 ${window.named} 次；要求重来或重发 ${window.retries} 次`
   ]
 }
 
@@ -244,10 +258,11 @@ export function buildDispatchSpec(options: {
     JSON.stringify(evidence, null, 2),
     '```',
     '',
-    '字段：action=dispatch 表示主代理在这条消息之后派了 Orca 任务，self 表示没派；tasks 是任务标题；result 是任务结果（running 表示还没结果）；attempts 是同一条消息派了几次；report 是 worker 回报的开头；named 是用户在这条消息里点名的执行方式（self 表示让主代理自己做）；signal=stopped 表示用户在派发之后叫停、改成自己做，signal=retry 表示用户要求重来或重发了相似的消息。',
+    '字段：action=dispatch 表示主代理在这条消息之后派了 Orca 任务，self 表示没派；tasks 是任务标题；result 是任务结果（running 表示还没结果）；attempts 是同一条消息派了几次；report 是 worker 回报的开头；named 是用户在这条消息里点名的执行方式（self 表示让主代理自己做）；signal=stopped 表示派发的任务还没交回结果时，用户叫停、改成自己做，signal=retry 表示用户要求重来或重发了相似的消息。',
     '',
     '怎么读：',
     '- 派发后出现 signal=stopped，或 result 是 failed、stuck：这次多半不该派，或派错了执行者、模型。',
+    '- 任务交回之后用户点名自己做（named=self、没有 signal）：结合原话判断，可能是对结果不满意，也可能只是在交代另一件小事。',
     '- 用户点名派给某个执行者（named 是 agent 名），而同一会话里同类任务主代理之前自己做了：多半是该派没派。',
     '- 没派、用户也没有意见的消息是正常情况，不算问题。',
     '',

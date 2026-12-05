@@ -1483,25 +1483,37 @@ describe('自进化定时复盘调度', () => {
     })
     expect(model.requests).toHaveLength(hits)
     now += 60_000
-    orca.tasks = [
-      {
-        taskId: 'task_w1',
-        title: 'textkit 新增 wordcount 与 dedupe 命令',
-        status: 'completed',
-        creator: 'term_main',
-        createdAt: now,
-        report: '已完成 wordcount 与 dedupe\n\n13 个测试通过'
-      }
-    ]
+    const dispatchedTask = {
+      taskId: 'task_w1',
+      title: 'textkit 新增 wordcount 与 dedupe 命令',
+      status: 'in_progress',
+      creator: 'term_main',
+      createdAt: now
+    }
+    orca.tasks = [dispatchedTask]
     now += 60_000
     await service.syncOrca()
     expect(service.snapshot().recent[0]).toMatchObject({
       skip: 'recordOnly',
+      feedback: ['dispatched'],
+      dispatchStatus: null
+    })
+    now += 60_000
+    // 任务还没交回时叫停；短消息在只记录模式下也照记
+    expect(await send('别派')).toEqual({ skip: 'recordOnly', advice: null })
+    now += 10 * 60_000
+    orca.tasks = [
+      {
+        ...dispatchedTask,
+        status: 'completed',
+        report: '已完成 wordcount 与 dedupe\n\n13 个测试通过'
+      }
+    ]
+    await service.syncOrca()
+    expect(service.snapshot().recent.find((item) => item.dispatchStatus)).toMatchObject({
+      skip: 'recordOnly',
       dispatchStatus: 'succeeded'
     })
-    now += 10 * 60_000
-    // 短消息在只记录模式下也照记
-    expect(await send('别派')).toEqual({ skip: 'recordOnly', advice: null })
     now += 60_000
 
     expect(await service.checkScheduledEvolve()).toBe(true)
@@ -1510,7 +1522,7 @@ describe('自进化定时复盘调度', () => {
     expect(spec).toContain('# 派发策略复盘')
     expect(spec).toContain('起最近 3 条用户消息')
     expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0）')
-    expect(spec).toContain('派发后被用户叫停 1 次')
+    expect(spec).toContain('任务还没交回就被用户叫停 1 次')
     expect(spec).toContain('"action": "dispatch"')
     expect(spec).toContain('textkit 新增 wordcount 与 dedupe 命令')
     expect(spec).toContain('13 个测试通过')
@@ -2094,13 +2106,15 @@ describe('主代理自主派发的复盘材料', () => {
   it('推出派发、点名、叫停和重来；窗口统计与证据、任务说明', () => {
     const routes = [
       message('m1', 0, '给 textkit 加 wordcount 和 dedupe 两个命令，带测试和文档'),
+      // 任务 25 分钟才交回：20 分钟时说「你自己做」是叫停
       message('m2', 20 * MIN, '别派了，你自己做'),
+      // 交回之后再说「你自己做」是在交代另一件事，不算叫停
+      message('m2b', 45 * MIN, '这个小改动你自己做'),
       message('m3', 60 * MIN, '把导出改成 CSV 格式并且补上表头'),
       message('m4', 61 * MIN, '还是不对，重来'),
       message('m5', 90 * MIN, '这个交给 agy 去做'),
       // 另一个会话：没有派发在前，「你自己做」不算叫停
       message('n1', 30 * MIN, '你自己做就行', { session: 's2', terminal: 'term_b' }),
-      // 超过两小时再说「你自己做」，不算叫停那次派发
       message('m6', 200 * MIN, '这个你自己做'),
       // 不在 Orca 里、系统消息、逐条识别时期的消息都不进复盘
       message('x1', 10 * MIN, '不在 Orca 里发的消息', { inOrca: false }),
@@ -2128,7 +2142,7 @@ describe('主代理自主派发的复盘材料', () => {
         {
           type: 'feedback',
           id: 'm1',
-          at: base + 15 * MIN,
+          at: base + 25 * MIN,
           kind: 'dispatchResult',
           source: 'orca',
           taskId: 'task_w1',
@@ -2144,6 +2158,7 @@ describe('主代理自主派发的复盘材料', () => {
       'm1',
       'm2',
       'n1',
+      'm2b',
       'm3',
       'm4',
       'm5',
@@ -2157,7 +2172,9 @@ describe('主代理自主派发的复盘材料', () => {
       named: null,
       signal: null
     })
+    expect(byId.get('m1')?.settledAt).toBe(base + 25 * MIN)
     expect(byId.get('m2')).toMatchObject({ dispatched: false, named: 'self', signal: 'stopped' })
+    expect(byId.get('m2b')).toMatchObject({ named: 'self', signal: null })
     expect(byId.get('m4')).toMatchObject({ signal: 'retry' })
     expect(byId.get('m5')).toMatchObject({ named: 'antigravity', signal: null })
     expect(byId.get('n1')).toMatchObject({ named: 'self', signal: null })
@@ -2165,7 +2182,7 @@ describe('主代理自主派发的复盘材料', () => {
 
     const window = dispatchWindow(messages, base, base + 300 * MIN)
     expect(window).toEqual({
-      messages: 7,
+      messages: 8,
       dispatched: 1,
       ok: 1,
       fail: 0,
@@ -2261,7 +2278,50 @@ describe('主代理自主派发的复盘材料', () => {
     }
     const effect = computeEffects([entry], routes, feedbackOf, base + 300 * MIN)[0]
     expect(effect.dispatch?.before).toMatchObject({ messages: 2, dispatched: 1, stopped: 1 })
-    expect(effect.dispatch?.after).toMatchObject({ messages: 5, dispatched: 0, retries: 1 })
+    expect(effect.dispatch?.after).toMatchObject({ messages: 6, dispatched: 0, retries: 1 })
+
+    // 卡住不算交回：这时说「别派」仍是叫停；一直没有结果的派发，超过两小时不再算
+    const dispatchedOnly = (id: string, at: number): IntentFeedbackEvent => ({
+      type: 'feedback',
+      id,
+      at: base + at,
+      kind: 'dispatched',
+      source: 'orca',
+      taskId: `task_${id}`
+    })
+    const others = reviewMessages(
+      [
+        message('r1', 0, '把所有模块的调用链梳理成文档', { session: 's3' }),
+        message('r2', 10 * MIN, '别派了', { session: 's3' }),
+        message('q1', 0, '给导出模块补一套单元测试', { session: 's4' }),
+        message('q2', 130 * MIN, '你自己做吧', { session: 's4' })
+      ].sort((a, b) => a.at - b.at),
+      (id) =>
+        id === 'r1'
+          ? [
+              dispatchedOnly('r1', MIN),
+              {
+                type: 'feedback',
+                id: 'r1',
+                at: base + 5 * MIN,
+                kind: 'dispatchResult',
+                source: 'orca',
+                status: 'stuck',
+                attempts: 1
+              }
+            ]
+          : id === 'q1'
+            ? [dispatchedOnly('q1', MIN)]
+            : []
+    )
+    const signalOf = (id: string): string | null | undefined =>
+      others.find((item) => item.event.id === id)?.signal
+    expect(others.find((item) => item.event.id === 'r1')).toMatchObject({
+      status: 'stuck',
+      settledAt: null
+    })
+    expect(signalOf('r2')).toBe('stopped')
+    expect(signalOf('q2')).toBeNull()
     expect(
       computeEffects([entry], [routes.find((item) => item.id === 'x3')!], feedbackOf, base)[0]
     ).not.toHaveProperty('dispatch')

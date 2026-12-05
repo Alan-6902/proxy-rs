@@ -20,7 +20,10 @@ export const intentRouterZh = {
   notListening: '未监听',
   disabled: '已关闭',
   enabled: '启用服务',
-  enabledHelp: '关闭后 hook 直接放行，不注入任何建议。',
+  enabledHelp: '关闭后 hook 直接放行，不记录消息，自进化也提交不了改动。',
+  classifyEnabled: '逐条识别',
+  classifyEnabledHelp:
+    '关着时只记录 Orca 里的消息，派发由主代理按全局规则自己判断，记录留给自进化复盘；不调识别模型，不注入建议，本机 JEV 不加载。打开后每条消息先识别意图再注入建议。',
   port: '端口',
   timeoutMs: '识别超时（毫秒）',
   timeoutHelp: 'hook 会在此基础上多等 1.5 秒；宿主的 hook 超时要设得比它长。',
@@ -49,6 +52,7 @@ export const intentRouterZh = {
   colLatency: '耗时',
   skip: {
     disabled: '服务关闭',
+    recordOnly: '只记录',
     noModel: '未选模型',
     tooShort: '太短跳过',
     slashCommand: '斜杠命令',
@@ -165,7 +169,7 @@ export const intentRouterZh = {
   askBelowHelp: '置信度在「派发下限」和它之间时，让主 agent 先问你用哪个执行者；不大于下限即关闭。',
   jevTitle: '本机 JEV 预判',
   jevHelp:
-    '与识别模型并行：JEV-9B 判成「其他」或当前宿主自己做的意图且概率够高时，直接采用，不等识别模型；要派发的消息仍以识别模型为准。常驻约 10 GB 内存，模型放在意图路由目录的 jev/ 下。',
+    '与识别模型并行：JEV-9B 判成「其他」或当前宿主自己做的意图且概率够高时，直接采用，不等识别模型；要派发的消息仍以识别模型为准。常驻约 10 GB 内存，模型放在意图路由目录的 jev/ 下。逐条识别关着时不加载。',
   jevAcceptAbove: '直接采用的概率下限',
   jevAcceptAboveHelp: '低于它就等识别模型的结果。',
   jevPort: 'JEV 端口',
@@ -235,7 +239,7 @@ export const intentRouterZh = {
     stuck: '卡住'
   },
   evolveHelp:
-    '反馈来自先问的选择、你事后的纠正、要求重来，以及 Orca 上的派发结果。Orca worker 拿这些证据复盘意图表，自己判断改不改。',
+    '逐条识别关着时，证据是 Orca 里你发的消息、主代理实际派了什么、任务结果，以及你事后叫停、点名或要求重来；逐条识别开着时，证据是识别记录和你的选择、纠正。Orca worker 拿这些证据复盘策略表，自己判断改不改；对派发指南正文的建议写在回报里，由你决定。',
   agentLabel: '执行者',
   modelLabel: '模型',
   effortLabel: '强度',
@@ -284,6 +288,8 @@ export const intentRouterZh = {
   rolledBack: '已回滚',
   effectLine:
     '前 {days} 天 → 后 {days} 天：建议 {beforeAdvised}→{afterAdvised}，纠正 {beforeCorrections}→{afterCorrections}，重来 {beforeRetries}→{afterRetries}，派发成功 {beforeOk}→{afterOk}，失败 {beforeFail}→{afterFail}',
+  dispatchEffectLine:
+    '主代理派发，前 {days} 天 → 后 {days} 天：消息 {beforeMessages}→{afterMessages}，派发 {beforeDispatched}→{afterDispatched}，成功 {beforeOk}→{afterOk}，失败 {beforeFail}→{afterFail}，被叫停 {beforeStopped}→{afterStopped}，点名派发 {beforeNamed}→{afterNamed}，重来 {beforeRetries}→{afterRetries}',
   examplesTitle: '示例记忆',
   examplesHelp: '你标注过的样本；识别时取最相似的 3 条拼进提示词。批量对比不使用它们。',
   examplesEmpty: '还没有示例。在服务页的最近识别里给记录标注意图即可加入。'
@@ -313,7 +319,11 @@ export const intentRouterEn: IntentRouterStrings = {
   notListening: 'Not listening',
   disabled: 'Off',
   enabled: 'Enable service',
-  enabledHelp: 'When off, hooks pass through without injecting anything.',
+  enabledHelp:
+    'When off, hooks pass through, messages are not recorded and self-evolution cannot submit changes.',
+  classifyEnabled: 'Per-message classification',
+  classifyEnabledHelp:
+    'When off, messages sent in Orca are only recorded; the main agent decides dispatch from the global rules and the records feed self-evolution. No classifier call, no injected advice, local JEV stays unloaded. When on, every message is classified and advice is injected.',
   port: 'Port',
   timeoutMs: 'Classify timeout (ms)',
   timeoutHelp: 'The hook waits 1.5 s longer; set the host hook timeout above that.',
@@ -342,6 +352,7 @@ export const intentRouterEn: IntentRouterStrings = {
   colLatency: 'Latency',
   skip: {
     disabled: 'Service off',
+    recordOnly: 'Recorded only',
     noModel: 'No model',
     tooShort: 'Too short',
     slashCommand: 'Slash command',
@@ -461,7 +472,7 @@ export const intentRouterEn: IntentRouterStrings = {
     'Between the dispatch floor and this value, the agent asks you which executor to use. Set it at or below the floor to turn it off.',
   jevTitle: 'Local JEV pre-check',
   jevHelp:
-    'Runs alongside the classifier model. When JEV-9B picks "other" or an intent the current host handles itself with enough probability, its answer is used without waiting; anything that may be dispatched still follows the classifier. Keeps about 10 GB of memory resident; the model lives under jev/ in the intent router directory.',
+    'Runs alongside the classifier model. When JEV-9B picks "other" or an intent the current host handles itself with enough probability, its answer is used without waiting; anything that may be dispatched still follows the classifier. Keeps about 10 GB of memory resident; the model lives under jev/ in the intent router directory. Not loaded while per-message classification is off.',
   jevAcceptAbove: 'Accept above probability',
   jevAcceptAboveHelp: 'Below it, wait for the classifier model.',
   jevPort: 'JEV port',
@@ -532,7 +543,7 @@ export const intentRouterEn: IntentRouterStrings = {
     stuck: 'Stuck'
   },
   evolveHelp:
-    'Feedback comes from your answers, later corrections, redo requests and Orca dispatch results. The Orca worker reviews the intent table against it and decides on its own whether to change anything.',
+    'With per-message classification off, the evidence is the messages you sent in Orca, what the main agent actually dispatched, the task results, and whether you later stopped it, named an agent or asked for a redo; with it on, the evidence is the classification records plus your answers and corrections. The Orca worker reviews the policy table against it and decides on its own whether to change anything; suggestions for the rest of the dispatch guide go into its report for you to decide.',
   agentLabel: 'Agent',
   modelLabel: 'Model',
   effortLabel: 'Effort',
@@ -582,6 +593,8 @@ export const intentRouterEn: IntentRouterStrings = {
   rolledBack: 'Rolled back',
   effectLine:
     '{days}d before → {days}d after: advised {beforeAdvised}→{afterAdvised}, corrected {beforeCorrections}→{afterCorrections}, redo {beforeRetries}→{afterRetries}, dispatch ok {beforeOk}→{afterOk}, failed {beforeFail}→{afterFail}',
+  dispatchEffectLine:
+    'Main-agent dispatch, {days}d before → {days}d after: messages {beforeMessages}→{afterMessages}, dispatched {beforeDispatched}→{afterDispatched}, ok {beforeOk}→{afterOk}, failed {beforeFail}→{afterFail}, stopped {beforeStopped}→{afterStopped}, named {beforeNamed}→{afterNamed}, redo {beforeRetries}→{afterRetries}',
   examplesTitle: 'Example memory',
   examplesHelp:
     'Samples you labelled; the 3 most similar go into the classifier prompt. Benchmarks do not use them.',

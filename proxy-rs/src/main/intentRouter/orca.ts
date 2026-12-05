@@ -15,20 +15,26 @@ const ORCA_TIMEOUT_MS = 20_000
 /** 一次同步最多翻这么多个 Run，旧 Run 里的任务早已结束 */
 const ORCA_RUN_SCAN_LIMIT = 30
 
-export interface OrcaTaggedTask {
+export interface OrcaTask {
   taskId: string
   title: string
   status: string
-  /** [ir:<id>] 里的识别事件 id，或 [ir-evolve:<id>] 里的进化 id */
-  tag: string
-  evolve: boolean
+  /** [ir:<id>] 里的识别事件 id，或 [ir-evolve:<id>] 里的进化 id；标题没有标记时没有 */
+  tag?: string
+  evolve?: boolean
   /** worker 的 worker_done 回报（标题 + 正文）；还没回报时没有 */
   report?: string
+  /** 任务说明 */
+  spec?: string
+  /** 创建任务的终端（ORCA_TERMINAL_HANDLE），用来对回是哪条消息触发的派发 */
+  creator?: string
+  createdAt?: number
 }
 
 export interface OrcaClient {
   available(): boolean
-  listTaggedTasks(): Promise<OrcaTaggedTask[]>
+  /** 最近若干个 Run 里的全部任务 */
+  listTasks(): Promise<OrcaTask[]>
   listWorktrees(): Promise<string[]>
   startWorker(options: {
     worktree: string
@@ -70,6 +76,15 @@ function reportOf(result: unknown): string | undefined {
     .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
     .join('\n\n')
   return text || undefined
+}
+
+/** Orca 的 created_at 是不带时区的 UTC 时间（SQLite datetime）；带时区的 ISO 照常解析 */
+export function parseOrcaTime(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined
+  const text = value.trim()
+  const iso = /[zZ]|[+-]\d{2}:?\d{2}$/.test(text) ? text : `${text.replace(' ', 'T')}Z`
+  const at = Date.parse(iso)
+  return Number.isFinite(at) ? at : undefined
 }
 
 function asArray(value: unknown, key: string): Json[] {
@@ -130,12 +145,12 @@ export class OrcaCli implements OrcaClient {
     })
   }
 
-  async listTaggedTasks(): Promise<OrcaTaggedTask[]> {
+  async listTasks(): Promise<OrcaTask[]> {
     const runs = asArray(
       await this.run(['orchestration', 'run-list', '--environment', 'local']),
       'runs'
     )
-    const result: OrcaTaggedTask[] = []
+    const result: OrcaTask[] = []
     for (const run of runs.slice(0, ORCA_RUN_SCAN_LIMIT)) {
       if (typeof run.id !== 'string') continue
       let tasks: Json[]
@@ -156,18 +171,23 @@ export class OrcaCli implements OrcaClient {
         continue
       }
       for (const task of tasks) {
+        if (typeof task.id !== 'string') continue
         // --full 的标题字段叫 task_title，简要视图叫 title
         const raw = task.task_title ?? task.title
         const title = typeof raw === 'string' ? raw : ''
-        const tagged = parseTaggedTitle(title)
-        if (!tagged || typeof task.id !== 'string') continue
-        const report = tagged.evolve ? reportOf(task.result) : undefined
+        const createdAt = parseOrcaTime(task.created_at)
+        const report = reportOf(task.result)
         result.push({
           taskId: task.id,
           title,
           status: typeof task.status === 'string' ? task.status : '',
-          ...tagged,
-          ...(report ? { report } : {})
+          ...parseTaggedTitle(title),
+          ...(report ? { report } : {}),
+          ...(typeof task.spec === 'string' ? { spec: task.spec } : {}),
+          ...(typeof task.created_by_terminal_handle === 'string'
+            ? { creator: task.created_by_terminal_handle }
+            : {}),
+          ...(createdAt !== undefined ? { createdAt } : {})
         })
       }
     }

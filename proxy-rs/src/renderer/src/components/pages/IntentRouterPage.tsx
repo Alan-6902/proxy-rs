@@ -207,6 +207,17 @@ function ServiceTab({
           </span>
         </div>
         <p className="text-xs text-muted-foreground">{s('enabledHelp')}</p>
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          <span className="font-medium">{s('classifyEnabled')}</span>
+          <span className="ml-auto">
+            <Switch
+              checked={config.classifyEnabled}
+              disabled={busy}
+              onCheckedChange={(classifyEnabled) => void onSave({ classifyEnabled })}
+            />
+          </span>
+        </div>
+        <p className="text-xs text-muted-foreground">{s('classifyEnabledHelp')}</p>
         {status.error && <p className="text-sm text-destructive">{status.error}</p>}
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <label className="block space-y-1 text-sm">

@@ -226,6 +226,11 @@ export interface IntentTestCase {
 
 export interface IntentRouterSettings {
   enabled: boolean
+  /**
+   * 逐条识别：每条消息调识别模型并注入建议。关着时服务只记录消息，
+   * 派发由主代理按全局规则自己判断，记录留给自进化复盘
+   */
+  classifyEnabled: boolean
   port: number
   activeModelId: string | null
   /** 单次识别超时；hook 会在此基础上多等一点 */
@@ -371,10 +376,14 @@ export interface IntentRouteRequest {
   session?: string
   /** 上一轮助手回复的末尾；空串表示会话第一条消息，缺省表示 hook 读不到 */
   context?: string
+  /** 发消息的 Orca 终端（ORCA_TERMINAL_HANDLE）；用来对回这条消息之后派出的 Orca 任务 */
+  terminal?: string
 }
 
 export type IntentSkipReason =
   | 'disabled'
+  /** 逐条识别关着：只记录，不识别 */
+  | 'recordOnly'
   | 'noModel'
   | 'tooShort'
   | 'slashCommand'
@@ -418,6 +427,8 @@ export interface IntentRouteEvent {
   host: IntentHost
   session: string
   inOrca: boolean
+  /** 发消息的 Orca 终端；老记录和不在 Orca 里的没有 */
+  terminal?: string
   prompt: string
   skip: IntentSkipReason | null
   error?: string
@@ -587,11 +598,29 @@ export interface IntentEffectWindow {
   dispatchFail: number
 }
 
+/** 主代理自主派发的效果窗口：不分意图，按整张表算 */
+export interface IntentDispatchWindow {
+  /** Orca 里用户发的消息数 */
+  messages: number
+  /** 其中主代理派发了 Orca 任务的消息数 */
+  dispatched: number
+  ok: number
+  fail: number
+  /** 派发后用户叫停（「你自己做」「别派」） */
+  stopped: number
+  /** 用户点名派给某个执行者 */
+  named: number
+  /** 用户要求重来或重发相似消息 */
+  retries: number
+}
+
 export interface IntentEffect {
   entryId: string
   days: number
   before: IntentEffectWindow
   after: IntentEffectWindow
+  /** 主代理自主派发的前后对比；窗口里没有这类记录时没有 */
+  dispatch?: { before: IntentDispatchWindow; after: IntentDispatchWindow }
 }
 
 export interface IntentEvolveRun {
@@ -902,6 +931,7 @@ export function defaultIntentRouterConfig(): IntentRouterConfig {
   return {
     version: INTENT_ROUTER_CONFIG_VERSION,
     enabled: true,
+    classifyEnabled: false,
     port: INTENT_ROUTER_DEFAULT_PORT,
     activeModelId: null,
     timeoutMs: 6_000,

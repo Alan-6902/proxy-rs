@@ -165,6 +165,11 @@ export function mergeIntentConfig(
     if (typeof input.enabled !== 'boolean') throw new IntentConfigError('enabled 必须是布尔值')
     next.enabled = input.enabled
   }
+  if (input.classifyEnabled !== undefined) {
+    if (typeof input.classifyEnabled !== 'boolean')
+      throw new IntentConfigError('classifyEnabled 必须是布尔值')
+    next.classifyEnabled = input.classifyEnabled
+  }
   if (input.port !== undefined)
     next.port = Math.round(bounded(input.port, 'port', PORT_MIN, PORT_MAX))
   if (input.timeoutMs !== undefined)

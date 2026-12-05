@@ -81,6 +81,15 @@ import {
 import { discoverSources } from './discovery'
 import { IntentEventStore } from './events'
 import {
+  buildDispatchEvidence,
+  buildDispatchSpec,
+  dispatchSummary,
+  dispatchWindow,
+  isReviewable,
+  linkTasks,
+  reviewMessages
+} from './dispatchReview'
+import {
   appendEvolveLog,
   buildEvolveSpec,
   computeEffects,
@@ -103,12 +112,14 @@ export const HOOK_TIMEOUT_SLACK_MS = 1_500
 const TOKEN_BYTES = 32
 const EVENT_ID_BYTES = 5
 const DAY_MS = 86_400_000
-/** 多久同步一次 Orca 上带 [ir:…] 标记的派发任务 */
+/** 多久同步一次 Orca 上的派发任务 */
 const ORCA_SYNC_MS = 3 * 60_000
 /** 启动后等一会儿再做第一次同步，避开 App 启动高峰 */
 const ORCA_FIRST_SYNC_MS = 15_000
 /** 只追踪这么多天内的派发 */
 const ORCA_TRACK_DAYS = 7
+/** 主代理自主派发：这么久以内有新消息才去 Orca 拉任务，机器闲着时不空转 */
+const ORCA_ACTIVE_MS = DAY_MS
 /** 进化 worker 的证据条数上限 */
 const EVOLVE_EVIDENCE_LIMIT = 60
 /** 多久检查一次自进化定时复盘是否到期 */
@@ -472,6 +483,10 @@ export class IntentRouterService {
     }
     if (!this.config.enabled) return record({ skip: 'disabled', advice: null })
     const skip = skipReason(request.prompt, this.config.minPromptChars)
+    // 逐条识别关着：只把用户消息记下来，派发由主代理按全局规则自己判断。
+    // 短消息也照记，叫停和点名往往只有几个字
+    if (!this.config.classifyEnabled && (!skip || skip === 'tooShort'))
+      return record({ skip: 'recordOnly', advice: null })
     if (skip) return record({ skip, advice: null })
     const explicit = explicitChoice(request.prompt)
     this.collectFollowUp(session, at, request.prompt, explicit)
@@ -550,6 +565,7 @@ export class IntentRouterService {
       host: request.host,
       session,
       inOrca: request.inOrca,
+      ...(request.terminal ? { terminal: request.terminal } : {}),
       prompt: request.prompt.slice(0, INTENT_EVENT_PROMPT_CHARS),
       skip: response.skip,
       ...(response.error ? { error: response.error.slice(0, 300) } : {}),
@@ -733,9 +749,14 @@ export class IntentRouterService {
       this.logScheduledSkip(`上一次进化任务 ${lastRun.id} 仍在进行中`)
       return false
     }
-    const routes = lastRun ? this.events.routesSince(lastRun.at + 1) : this.history()
-    if (!routes.some((event) => !event.skip && !event.explicit)) {
-      this.logScheduledSkip('自上一次复盘以来没有新的识别记录')
+    if (this.config.classifyEnabled) {
+      const routes = lastRun ? this.events.routesSince(lastRun.at + 1) : this.history()
+      if (!routes.some((event) => !event.skip && !event.explicit)) {
+        this.logScheduledSkip('自上一次复盘以来没有新的识别记录')
+        return false
+      }
+    } else if (!this.hasNewDispatchSignal(lastRun?.at ?? null)) {
+      this.logScheduledSkip('自上一次复盘以来没有新的派发或用户反馈')
       return false
     }
     this.checkingScheduledEvolve = true
@@ -803,27 +824,14 @@ export class IntentRouterService {
     const model = typeof input.model === 'string' ? input.model.trim().slice(0, 200) : ''
     const worktree = typeof input.worktree === 'string' ? input.worktree.trim() : ''
     if (!worktree || !isAbsolute(worktree)) throw new IntentRouterError('请选择 Orca 工作区')
-    const routes = this.history()
-    const hints = computeSuggestions(
-      routes,
-      (id) => this.events.feedbackOf(id),
-      this.config.intents
-    )
     const evolveId = newId()
-    const evidence = this.evidence()
+    const review = this.config.classifyEnabled
+      ? this.adviceReview(evolveId)
+      : await this.dispatchReview(evolveId)
     const specDir = join(this.options.configDir, 'intent-router-evolve')
     mkdirSync(specDir, { recursive: true, mode: 0o700 })
     const specFile = join(specDir, `${evolveId}.md`)
-    writePrivate(
-      specFile,
-      buildEvolveSpec({
-        evolveId,
-        hints,
-        intents: this.config.intents,
-        evidence,
-        hookPath: this.hookPath
-      })
-    )
+    writePrivate(specFile, review.spec)
     const title = `意图路由进化：全面复盘意图表 [ir-evolve:${evolveId}]`
     let started: { taskId: string | null; dispatchId: string | null }
     try {
@@ -869,8 +877,8 @@ export class IntentRouterService {
       worktree,
       taskId: run.taskId,
       specFile,
-      evidence: evidence.length,
-      hints: hints.map((item) => `${item.title}：${item.detail}`)
+      evidence: review.evidence,
+      hints: review.hints
     })
     this.lastScheduledFailAt = null
     if (
@@ -887,6 +895,75 @@ export class IntentRouterService {
       })
     }
     return this.evolve()
+  }
+
+  /**
+   * 主代理自主派发时值不值得复盘：上次复盘之后有新的派发、派发结果，或用户叫停、点名、要求重来。
+   * 只有普通消息、主代理自己做了、用户也没意见时没有可调整的依据，不派 worker。
+   */
+  private hasNewDispatchSignal(since: number | null): boolean {
+    const feedbackOf = (id: string): IntentFeedbackEvent[] => this.events.feedbackOf(id)
+    return reviewMessages(this.history(), feedbackOf).some(
+      (item) =>
+        (item.dispatched || item.named || item.signal) &&
+        (since === null ||
+          item.event.at > since ||
+          feedbackOf(item.event.id).some((feedback) => feedback.at > since))
+    )
+  }
+
+  /** 逐条识别开着：按识别记录和反馈复盘 */
+  private adviceReview(evolveId: string): { spec: string; evidence: number; hints: string[] } {
+    const hints = computeSuggestions(
+      this.history(),
+      (id) => this.events.feedbackOf(id),
+      this.config.intents
+    )
+    const evidence = this.evidence()
+    return {
+      spec: buildEvolveSpec({
+        evolveId,
+        hints,
+        intents: this.config.intents,
+        evidence,
+        hookPath: this.hookPath
+      }),
+      evidence: evidence.length,
+      hints: hints.map((item) => `${item.title}：${item.detail}`)
+    }
+  }
+
+  /** 逐条识别关着：按主代理实际的派发和用户的反应复盘 */
+  private async dispatchReview(
+    evolveId: string
+  ): Promise<{ spec: string; evidence: number; hints: string[] }> {
+    const messages = reviewMessages(this.history(), (id) => this.events.feedbackOf(id))
+    const shown = messages.slice(-EVOLVE_EVIDENCE_LIMIT)
+    if (!shown.length)
+      throw new IntentRouterError('还没有可复盘的记录：逐条识别关闭后，Orca 里的消息从现在开始记录')
+    const reports = new Map<string, string>()
+    try {
+      for (const task of (await this.orca?.listTasks()) ?? [])
+        if (task.report) reports.set(task.taskId, task.report)
+    } catch (error) {
+      this.log(`读取 worker 回报失败，证据里不带回报：${(error as Error).message}`)
+    }
+    const hints = [
+      `范围：${new Date(shown[0].event.at).toISOString()} 起最近 ${shown.length} 条用户消息`,
+      ...dispatchSummary(dispatchWindow(shown, shown[0].event.at, this.now() + 1))
+    ]
+    return {
+      spec: buildDispatchSpec({
+        evolveId,
+        summary: hints,
+        intents: this.config.intents,
+        evidence: buildDispatchEvidence(shown, (taskId) => reports.get(taskId), shown.length),
+        hookPath: this.hookPath,
+        rulesFile: this.options.dispatchRulesFile ?? null
+      }),
+      evidence: shown.length,
+      hints
+    }
   }
 
   /** 给进化 worker 的证据：最近的识别记录及其反馈 */
@@ -961,24 +1038,34 @@ export class IntentRouterService {
     }
   }
 
-  /** 拉 Orca 上带标记的任务：派发结果写成反馈，进化 worker 更新状态 */
+  /**
+   * 拉 Orca 上的任务：派发结果写成反馈，进化 worker 更新状态。
+   * 带 [ir:…] 标记的按标记对回识别事件；没有标记的（主代理自主派发）按创建它的终端和时间
+   * 对回触发它的那条消息。
+   */
   async syncOrca(): Promise<void> {
     if (this.syncing || !this.orca?.available()) return
     const since = this.now() - ORCA_TRACK_DAYS * DAY_MS
+    const recent = this.events.routesSince(since)
+    const active = this.now() - ORCA_ACTIVE_MS
     const tracking =
-      this.events
-        .routesSince(since)
-        .some((event) => event.decision === 'dispatch' || event.decision === 'ask') ||
-      this.evolveState.runs.some((run) => run.status === 'started' || run.status === 'running')
+      recent.some(
+        (event) =>
+          event.decision === 'dispatch' ||
+          event.decision === 'ask' ||
+          (event.at >= active && event.terminal && isReviewable(event))
+      ) || this.evolveState.runs.some((run) => run.status === 'started' || run.status === 'running')
     if (!tracking) return
     this.syncing = true
     try {
-      const tasks = await this.orca.listTaggedTasks()
+      const tasks = await this.orca.listTasks()
       const byTag = new Map<string, typeof tasks>()
       for (const task of tasks) {
+        if (!task.tag) continue
         const key = `${task.evolve ? 'e' : 'r'}:${task.tag}`
         byTag.set(key, [...(byTag.get(key) ?? []), task])
       }
+      for (const [eventId, list] of linkTasks(recent, tasks)) byTag.set(`r:${eventId}`, list)
       let evolveChanged = false
       for (const [key, list] of byTag) {
         const [kind, tag] = [key[0], key.slice(2)]
@@ -1009,14 +1096,22 @@ export class IntentRouterService {
         const event = this.events.route(tag)
         if (!event || event.at < since) continue
         const feedback = this.events.feedbackOf(tag)
-        if (!feedback.some((item) => item.kind === 'dispatched'))
+        const dispatched = feedback.filter((item) => item.kind === 'dispatched')
+        // 带标记的只记一次；主代理自主派发的每个任务各记一条，标题留作复盘证据
+        const unseen = last.tag
+          ? dispatched.length
+            ? []
+            : [last]
+          : list.filter((task) => !dispatched.some((item) => item.taskId === task.taskId))
+        for (const task of unseen)
           this.events.addFeedback({
             type: 'feedback',
             id: tag,
             at: this.now(),
             kind: 'dispatched',
             source: 'orca',
-            taskId: last.taskId
+            taskId: task.taskId,
+            ...(task.title ? { note: task.title.slice(0, INTENT_EVENT_PROMPT_CHARS) } : {})
           })
         if (!status) continue
         const previous = [...feedback].reverse().find((item) => item.kind === 'dispatchResult')
@@ -1154,9 +1249,12 @@ export class IntentRouterService {
     writePrivate(target, content, 0o755)
   }
 
-  /** 本机 JEV 跟随意图路由总开关：路由关着就不占内存 */
+  /** 本机 JEV 跟随总开关和逐条识别：不识别就不占内存 */
   private async applyJevState(): Promise<void> {
-    await this.jev.apply(this.config.enabled && this.config.jevEnabled, this.config.jevPort)
+    await this.jev.apply(
+      this.config.enabled && this.config.classifyEnabled && this.config.jevEnabled,
+      this.config.jevPort
+    )
   }
 
   private async applyServerState(): Promise<void> {
@@ -1288,6 +1386,9 @@ export function parseRouteRequest(value: unknown): IntentRouteRequest {
     inOrca: raw.inOrca === true,
     ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : {}),
     ...(typeof raw.session === 'string' && raw.session ? { session: raw.session } : {}),
+    ...(typeof raw.terminal === 'string' && ORCA_ID.test(raw.terminal)
+      ? { terminal: raw.terminal }
+      : {}),
     ...(typeof raw.context === 'string'
       ? { context: raw.context.slice(-INTENT_ROUTE_CONTEXT_CHARS) }
       : {})

@@ -431,6 +431,27 @@ export function EvolveTab({
                             })}
                           </p>
                         )}
+                        {effect?.dispatch && (
+                          <p className="text-xs tabular-nums text-muted-foreground">
+                            {s('dispatchEffectLine', {
+                              days: effect.days,
+                              beforeMessages: effect.dispatch.before.messages,
+                              afterMessages: effect.dispatch.after.messages,
+                              beforeDispatched: effect.dispatch.before.dispatched,
+                              afterDispatched: effect.dispatch.after.dispatched,
+                              beforeOk: effect.dispatch.before.ok,
+                              afterOk: effect.dispatch.after.ok,
+                              beforeFail: effect.dispatch.before.fail,
+                              afterFail: effect.dispatch.after.fail,
+                              beforeStopped: effect.dispatch.before.stopped,
+                              afterStopped: effect.dispatch.after.stopped,
+                              beforeNamed: effect.dispatch.before.named,
+                              afterNamed: effect.dispatch.after.named,
+                              beforeRetries: effect.dispatch.before.retries,
+                              afterRetries: effect.dispatch.after.retries
+                            })}
+                          </p>
+                        )}
                         {entry.intentIds.length > 0 && (
                           <details className="text-xs">
                             <summary className="cursor-pointer text-muted-foreground">

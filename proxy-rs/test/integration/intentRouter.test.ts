@@ -57,7 +57,15 @@ import {
   parseCursorModels
 } from '../../src/main/intentRouter/agentModels'
 import { percentile, summarize } from '../../src/main/intentRouter/benchmark'
-import { computeSuggestions } from '../../src/main/intentRouter/evolve'
+import { computeEffects, computeSuggestions } from '../../src/main/intentRouter/evolve'
+import {
+  buildDispatchEvidence,
+  buildDispatchSpec,
+  dispatchSummary,
+  dispatchWindow,
+  linkTasks,
+  reviewMessages
+} from '../../src/main/intentRouter/dispatchReview'
 import { IntentRouterService, parseRouteRequest } from '../../src/main/intentRouter/service'
 import {
   JEV_MAX_OPTIONS,
@@ -67,7 +75,7 @@ import {
   jevTop,
   type JevClient
 } from '../../src/main/intentRouter/jev'
-import type { OrcaClient, OrcaTaggedTask } from '../../src/main/intentRouter/orca'
+import { parseOrcaTime, type OrcaClient, type OrcaTask } from '../../src/main/intentRouter/orca'
 import {
   DISPATCH_TABLE_BEGIN,
   DISPATCH_TABLE_END,
@@ -686,12 +694,12 @@ function fakeModel(): Promise<{
 
 /** 假的 Orca：任务列表和启动记录都在内存里 */
 class FakeOrca implements OrcaClient {
-  tasks: OrcaTaggedTask[] = []
+  tasks: OrcaTask[] = []
   started: Array<Parameters<OrcaClient['startWorker']>[0]> = []
   available(): boolean {
     return true
   }
-  async listTaggedTasks(): Promise<OrcaTaggedTask[]> {
+  async listTasks(): Promise<OrcaTask[]> {
     return this.tasks
   }
   async listWorktrees(): Promise<string[]> {
@@ -755,6 +763,7 @@ describe('服务与 hook 端到端', () => {
     })
     await service.start()
     await service.save({
+      classifyEnabled: true,
       port,
       models: [
         {
@@ -930,6 +939,36 @@ describe('服务与 hook 端到端', () => {
       expect(await hook('claude', prompt)).toBe('{}')
       expect(JSON.parse(await hook('cursor', prompt))).toEqual({ continue: true })
       expect(await hook('kiro', prompt)).toBe('')
+    })
+
+    it('逐条识别关着：hook 不注入、不调模型，带上终端，Orca 任务能对回这条消息', async () => {
+      await service.save({ classifyEnabled: false })
+      const before = model.requests.length
+      expect(await hook('claude', prompt)).toBe('{}')
+      expect(model.requests).toHaveLength(before)
+      expect(service.snapshot().recent[0]).toMatchObject({ skip: 'recordOnly', decision: null })
+      orca.tasks = [
+        {
+          taskId: 'task_free1',
+          title: '梳理号池调度',
+          status: 'completed',
+          creator: 'term_test',
+          createdAt: Date.now() + 1_000
+        },
+        // 别的终端派的任务不算在这条消息上
+        {
+          taskId: 'task_free2',
+          title: '无关任务',
+          status: 'failed',
+          creator: 'term_other',
+          createdAt: Date.now() + 1_000
+        }
+      ]
+      await service.syncOrca()
+      await service.syncOrca()
+      const item = service.snapshot().recent[0]
+      expect(item).toMatchObject({ skip: 'recordOnly', dispatchStatus: 'succeeded' })
+      expect(item.feedback).toEqual(['dispatched', 'dispatchResult'])
     })
 
     it('不在 Orca 时降级为自己做；空输入、坏输入、未知宿主都正常退出', async () => {
@@ -1320,6 +1359,7 @@ describe('自进化定时复盘调度', () => {
     })
     await service.start()
     await service.save({
+      classifyEnabled: true,
       port,
       models: [
         {
@@ -1411,6 +1451,109 @@ describe('自进化定时复盘调度', () => {
     await routeOnce('解释一下自进化模块怎么工作')
     expect(await service.checkScheduledEvolve()).toBe(true)
     expect(orca.started).toHaveLength(3)
+  })
+
+  it('逐条识别关着：按主代理实际的派发和用户反应复盘，效果对比带上派发前后', async () => {
+    await service.save({ classifyEnabled: false, evolveSchedule: '6h' })
+    const send = (prompt: string): ReturnType<IntentRouterService['route']> =>
+      service.route({ prompt, host: 'claude', inOrca: true, session: 's1', terminal: 'term_main' })
+    // 只有系统消息和 worker 提示词时不复盘
+    await send('You have 1 orchestration message. Run `orca orchestration check --run run_zz9`.')
+    await send('You are a dispatched worker. 任务：梳理号池调度的全部细节')
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    await expect(
+      service.startEvolveWorker({
+        agent: 'codex',
+        model: '',
+        effort: '',
+        worktree: '/tmp/worktree-a'
+      })
+    ).rejects.toThrow(/还没有可复盘的记录/)
+    expect(orca.started).toHaveLength(0)
+
+    // 只有主代理自己做、用户也没意见的普通消息，没有可调整的依据，不复盘
+    await send('把导出文件名改成带日期的格式')
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    expect(logs.some((line) => line.includes('没有新的派发或用户反馈'))).toBe(true)
+
+    const hits = model.requests.length
+    expect(await send('给 textkit 加 wordcount 和 dedupe 两个命令，带测试和文档')).toEqual({
+      skip: 'recordOnly',
+      advice: null
+    })
+    expect(model.requests).toHaveLength(hits)
+    now += 60_000
+    orca.tasks = [
+      {
+        taskId: 'task_w1',
+        title: 'textkit 新增 wordcount 与 dedupe 命令',
+        status: 'completed',
+        creator: 'term_main',
+        createdAt: now,
+        report: '已完成 wordcount 与 dedupe\n\n13 个测试通过'
+      }
+    ]
+    now += 60_000
+    await service.syncOrca()
+    expect(service.snapshot().recent[0]).toMatchObject({
+      skip: 'recordOnly',
+      dispatchStatus: 'succeeded'
+    })
+    now += 10 * 60_000
+    // 短消息在只记录模式下也照记
+    expect(await send('别派')).toEqual({ skip: 'recordOnly', advice: null })
+    now += 60_000
+
+    expect(await service.checkScheduledEvolve()).toBe(true)
+    expect(orca.started).toHaveLength(1)
+    const spec = readFileSync(orca.started[0].specFile, 'utf8')
+    expect(spec).toContain('# 派发策略复盘')
+    expect(spec).toContain('起最近 3 条用户消息')
+    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0）')
+    expect(spec).toContain('派发后被用户叫停 1 次')
+    expect(spec).toContain('"action": "dispatch"')
+    expect(spec).toContain('textkit 新增 wordcount 与 dedupe 命令')
+    expect(spec).toContain('13 个测试通过')
+    expect(spec).toContain('"signal": "stopped"')
+    expect(spec).toContain('对派发指南正文的建议')
+    // 系统消息和 worker 提示词不进证据
+    expect(spec).not.toContain('run_zz9')
+    expect(spec).not.toContain('梳理号池调度的全部细节')
+    const run = service.evolve().runs[0]
+    expect(spec).toContain(`propose /tmp/intent-proposal-${run.id}.json --tag ${run.id}`)
+
+    const intents = service
+      .snapshot()
+      .config.intents.map((item) =>
+        item.id === 'implement' ? { ...item, note: '用户叫停过的同类任务自己做' } : item
+      )
+    now += 60_000
+    service.submitProposal({ summary: '收紧实现类的派发条件', intents, tag: run.id })
+    const effect = service.evolve().effects[0]
+    expect(effect.dispatch?.before).toMatchObject({
+      messages: 3,
+      dispatched: 1,
+      ok: 1,
+      fail: 0,
+      stopped: 1
+    })
+    expect(effect.dispatch?.after).toMatchObject({ messages: 0, dispatched: 0 })
+
+    // 上一次复盘之后没有新的派发或反馈：到期也不再派；任务结果晚到算新证据
+    orca.tasks = [
+      ...orca.tasks,
+      { taskId: run.taskId ?? '', title: 'x', status: 'completed', tag: run.id, evolve: true }
+    ]
+    await service.syncOrca()
+    now += INTENT_EVOLVE_INTERVAL_MS['6h']! + 1
+    await send('顺便把 README 里的示例也更新一下')
+    expect(await service.checkScheduledEvolve()).toBe(false)
+    orca.tasks = orca.tasks.map((item) =>
+      item.taskId === 'task_w1' ? { ...item, status: 'failed' } : item
+    )
+    await service.syncOrca()
+    expect(await service.checkScheduledEvolve()).toBe(true)
+    expect(orca.started).toHaveLength(2)
   })
 
   it('派发失败只写日志，不重试，等下一个周期', async () => {
@@ -1588,6 +1731,7 @@ describe('本机 JEV 预判', () => {
     })
     await service.start()
     await service.save({
+      classifyEnabled: true,
       port: await freePort(),
       models: [
         {
@@ -1868,5 +2012,258 @@ describe('策略表生成全局规则派发表', () => {
       orca: null
     })
     expect(service.snapshot().status.dispatchRules.state).toBe('off')
+  })
+})
+
+describe('主代理自主派发的复盘材料', () => {
+  const base = Date.UTC(2026, 5, 1, 0, 0, 0)
+  const MIN = 60_000
+  const message = (
+    id: string,
+    at: number,
+    prompt: string,
+    extra: Partial<IntentRouteEvent> = {}
+  ): IntentRouteEvent => ({
+    type: 'route',
+    id,
+    at: base + at,
+    host: 'claude',
+    session: 's1',
+    inOrca: true,
+    terminal: 'term_a',
+    prompt,
+    skip: 'recordOnly',
+    decision: null,
+    intent: null,
+    confidence: null,
+    scale: null,
+    agent: null,
+    model: '',
+    effort: '',
+    downgrade: null,
+    explicit: false,
+    learned: false,
+    latencyMs: null,
+    modelLabel: null,
+    ...extra
+  })
+  const task = (taskId: string, creator: string | undefined, at: number): OrcaTask => ({
+    taskId,
+    title: taskId,
+    status: 'completed',
+    ...(creator ? { creator } : {}),
+    createdAt: base + at
+  })
+
+  it('Orca 的创建时间不带时区时按 UTC 解析', () => {
+    expect(parseOrcaTime('2026-12-05 14:39:29')).toBe(Date.UTC(2026, 11, 5, 14, 39, 29))
+    expect(parseOrcaTime('2026-12-05T14:59:16.749Z')).toBe(Date.UTC(2026, 11, 5, 14, 59, 16, 749))
+    expect(parseOrcaTime('')).toBeUndefined()
+    expect(parseOrcaTime('not a date')).toBeUndefined()
+    expect(parseOrcaTime(42)).toBeUndefined()
+  })
+
+  it('任务挂到同一终端里创建之前最近的用户消息；系统消息、别的终端、带标记的不算', () => {
+    const routes = [
+      message('m1', 0, '第一件事情，改一下导出'),
+      message('m3', 5 * MIN, '另一个终端里的事情', { terminal: 'term_b', session: 's2' }),
+      message('m2', 10 * MIN, '第二件事情，加两个命令'),
+      message('sys', 12 * MIN, 'You have 1 orchestration message.', { skip: 'systemMessage' }),
+      message('old', 14 * MIN, '逐条识别时期的消息', {
+        skip: null,
+        decision: 'dispatch',
+        intent: 'explain'
+      })
+    ]
+    const linked = linkTasks(routes, [
+      task('t1', 'term_a', 11 * MIN),
+      task('t2', 'term_a', 15 * MIN),
+      task('t3', 'term_b', 6 * MIN),
+      { ...task('t4', 'term_a', 11 * MIN), tag: 'abc123', evolve: false },
+      task('t5', 'term_a', -1 * MIN),
+      // 创建时间只到秒：比消息早不到一秒的也算在这条消息之后
+      { ...task('t8', 'term_b', 5 * MIN), createdAt: base + 5 * MIN - 500 },
+      task('t6', undefined, 11 * MIN),
+      task('t7', 'term_unknown', 11 * MIN)
+    ])
+    expect([...linked.keys()].sort()).toEqual(['m2', 'm3'])
+    expect(linked.get('m2')?.map((item) => item.taskId)).toEqual(['t1', 't2'])
+    expect(linked.get('m3')?.map((item) => item.taskId)).toEqual(['t8', 't3'])
+  })
+
+  it('推出派发、点名、叫停和重来；窗口统计与证据、任务说明', () => {
+    const routes = [
+      message('m1', 0, '给 textkit 加 wordcount 和 dedupe 两个命令，带测试和文档'),
+      message('m2', 20 * MIN, '别派了，你自己做'),
+      message('m3', 60 * MIN, '把导出改成 CSV 格式并且补上表头'),
+      message('m4', 61 * MIN, '还是不对，重来'),
+      message('m5', 90 * MIN, '这个交给 agy 去做'),
+      // 另一个会话：没有派发在前，「你自己做」不算叫停
+      message('n1', 30 * MIN, '你自己做就行', { session: 's2', terminal: 'term_b' }),
+      // 超过两小时再说「你自己做」，不算叫停那次派发
+      message('m6', 200 * MIN, '这个你自己做'),
+      // 不在 Orca 里、系统消息、逐条识别时期的消息都不进复盘
+      message('x1', 10 * MIN, '不在 Orca 里发的消息', { inOrca: false }),
+      message('x2', 11 * MIN, '<task-notification>done</task-notification>', {
+        skip: 'systemMessage'
+      }),
+      message('x3', 12 * MIN, '解释一下号池调度', {
+        skip: null,
+        decision: 'self',
+        intent: 'explain'
+      }),
+      message('x4', 13 * MIN, '好', { skip: 'tooShort' })
+    ].sort((a, b) => a.at - b.at)
+    const feedback: Record<string, IntentFeedbackEvent[]> = {
+      m1: [
+        {
+          type: 'feedback',
+          id: 'm1',
+          at: base + MIN,
+          kind: 'dispatched',
+          source: 'orca',
+          taskId: 'task_w1',
+          note: 'textkit 新增 wordcount 与 dedupe 命令'
+        },
+        {
+          type: 'feedback',
+          id: 'm1',
+          at: base + 15 * MIN,
+          kind: 'dispatchResult',
+          source: 'orca',
+          taskId: 'task_w1',
+          status: 'succeeded',
+          attempts: 1
+        }
+      ]
+    }
+    const feedbackOf = (id: string): IntentFeedbackEvent[] => feedback[id] ?? []
+    const messages = reviewMessages(routes, feedbackOf)
+    const byId = new Map(messages.map((item) => [item.event.id, item]))
+    expect(messages.map((item) => item.event.id)).toEqual([
+      'm1',
+      'm2',
+      'n1',
+      'm3',
+      'm4',
+      'm5',
+      'm6'
+    ])
+    expect(byId.get('m1')).toMatchObject({
+      dispatched: true,
+      titles: ['textkit 新增 wordcount 与 dedupe 命令'],
+      taskId: 'task_w1',
+      status: 'succeeded',
+      named: null,
+      signal: null
+    })
+    expect(byId.get('m2')).toMatchObject({ dispatched: false, named: 'self', signal: 'stopped' })
+    expect(byId.get('m4')).toMatchObject({ signal: 'retry' })
+    expect(byId.get('m5')).toMatchObject({ named: 'antigravity', signal: null })
+    expect(byId.get('n1')).toMatchObject({ named: 'self', signal: null })
+    expect(byId.get('m6')).toMatchObject({ named: 'self', signal: null })
+
+    const window = dispatchWindow(messages, base, base + 300 * MIN)
+    expect(window).toEqual({
+      messages: 7,
+      dispatched: 1,
+      ok: 1,
+      fail: 0,
+      stopped: 1,
+      named: 1,
+      retries: 1
+    })
+    // 窗口按消息时间切
+    expect(dispatchWindow(messages, base + 50 * MIN, base + 100 * MIN)).toMatchObject({
+      messages: 3,
+      dispatched: 0,
+      retries: 1,
+      named: 1
+    })
+
+    const evidence = buildDispatchEvidence(
+      messages,
+      (taskId) => (taskId === 'task_w1' ? '已完成\n\n13 个测试通过' : undefined),
+      100
+    )
+    expect(evidence.map((item) => item.session)).toEqual(['s1', 's2'])
+    expect(evidence[0].messages[0]).toMatchObject({
+      action: 'dispatch',
+      tasks: ['textkit 新增 wordcount 与 dedupe 命令'],
+      result: 'succeeded',
+      report: '已完成\n\n13 个测试通过'
+    })
+    expect(evidence[0].messages[1]).toMatchObject({
+      action: 'self',
+      named: 'self',
+      signal: 'stopped'
+    })
+    expect(evidence[0].messages[0]).not.toHaveProperty('named')
+    // 只取最近 limit 条
+    expect(
+      buildDispatchEvidence(messages, () => undefined, 2).flatMap((item) => item.messages)
+    ).toHaveLength(2)
+
+    const summary = dispatchSummary(window)
+    const spec = buildDispatchSpec({
+      evolveId: 'abc123def0',
+      summary,
+      intents: DEFAULT_INTENTS,
+      evidence,
+      hookPath: '/tmp/intent-hook.py',
+      rulesFile: '/tmp/rules/auto-subagents.md'
+    })
+    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0）')
+    expect(spec).toContain('用户点名派给某个执行者 1 次；要求重来或重发 1 次')
+    expect(spec).toContain('/tmp/rules/auto-subagents.md')
+    expect(spec).toContain(
+      'python3 "/tmp/intent-hook.py" propose /tmp/intent-proposal-abc123def0.json --tag abc123def0'
+    )
+    expect(
+      buildDispatchSpec({
+        evolveId: 'abc123def0',
+        summary,
+        intents: DEFAULT_INTENTS,
+        evidence,
+        hookPath: '/tmp/intent-hook.py',
+        rulesFile: null
+      })
+    ).not.toContain('派发指南全文在')
+
+    // 还没有结果的派发记为 running
+    const pending = reviewMessages([message('p1', 0, '梳理一下所有模块的调用链并写成文档')], () => [
+      {
+        type: 'feedback',
+        id: 'p1',
+        at: base + MIN,
+        kind: 'dispatched',
+        source: 'orca',
+        taskId: 't'
+      }
+    ])
+    expect(buildDispatchEvidence(pending, () => undefined, 10)[0].messages[0]).toMatchObject({
+      action: 'dispatch',
+      result: 'running',
+      tasks: []
+    })
+    expect(dispatchSummary(dispatchWindow(pending, base, base + MIN))[0]).toContain('还没结果 1')
+
+    // 台账的效果对比：窗口里有这类消息才带 dispatch
+    const entry = {
+      id: 'l1',
+      at: base + 30 * MIN,
+      kind: 'rewrite' as const,
+      summary: 'x',
+      intentIds: ['implement'],
+      before: [],
+      after: [],
+      rolledBack: false
+    }
+    const effect = computeEffects([entry], routes, feedbackOf, base + 300 * MIN)[0]
+    expect(effect.dispatch?.before).toMatchObject({ messages: 2, dispatched: 1, stopped: 1 })
+    expect(effect.dispatch?.after).toMatchObject({ messages: 5, dispatched: 0, retries: 1 })
+    expect(
+      computeEffects([entry], [routes.find((item) => item.id === 'x3')!], feedbackOf, base)[0]
+    ).not.toHaveProperty('dispatch')
   })
 })

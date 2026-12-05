@@ -39,7 +39,8 @@ CONTEXT_CHARS = 500
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
 HOSTS = ("claude", "codex", "cursor", "kiro")
 PROMPT_KEYS = ("prompt", "user_prompt", "userPrompt", "message")
-ORCA_ENV_KEYS = ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_AGENT_PANE")
+ORCA_TERMINAL_KEY = "ORCA_TERMINAL_HANDLE"
+ORCA_ENV_KEYS = (ORCA_TERMINAL_KEY, "ORCA_PANE_KEY", "ORCA_AGENT_PANE")
 SESSION_KEYS = ("session_id", "sessionId", "conversation_id", "conversationId")
 TAG_PATTERN = re.compile(r"\[ir:([a-z0-9]{6,16})\]")
 DISPATCH_PATTERN = re.compile(r"\bctx_[A-Za-z0-9]+\b")
@@ -197,6 +198,10 @@ def request_advice(host, event):
     session = session_of(event)
     if session:
         payload["session"] = session
+    # Orca 终端：服务端靠它把之后派出的 Orca 任务对回这条消息
+    terminal = os.environ.get(ORCA_TERMINAL_KEY)
+    if terminal:
+        payload["terminal"] = terminal
     context = previous_reply(event)
     if context is not None:
         payload["context"] = context

@@ -24,6 +24,7 @@ import {
   type IntentSuggestion,
   type IntentTarget
 } from '../../shared/intentRouter'
+import { dispatchWindow, reviewMessages } from './dispatchReview'
 import { userChoiceOf } from './feedback'
 import { dispatchStatusOf } from './stats'
 
@@ -313,17 +314,23 @@ export function computeEffects(
   feedbackOf: (id: string) => IntentFeedbackEvent[],
   now: number
 ): IntentEffect[] {
+  const messages = reviewMessages(routes, feedbackOf)
   return ledger
     .filter((entry) => entry.kind !== 'rollback' && !entry.rolledBack)
     .map((entry) => {
       const days = Math.max(1, Math.min(EFFECT_MAX_DAYS, Math.ceil((now - entry.at) / DAY_MS)))
       const span = days * DAY_MS
       const ids = new Set(entry.intentIds)
+      const dispatch = {
+        before: dispatchWindow(messages, entry.at - span, entry.at),
+        after: dispatchWindow(messages, entry.at, entry.at + span)
+      }
       return {
         entryId: entry.id,
         days,
         before: windowStats(routes, feedbackOf, ids, entry.at - span, entry.at),
-        after: windowStats(routes, feedbackOf, ids, entry.at, entry.at + span)
+        after: windowStats(routes, feedbackOf, ids, entry.at, entry.at + span),
+        ...(dispatch.before.messages || dispatch.after.messages ? { dispatch } : {})
       }
     })
 }

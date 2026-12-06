@@ -277,7 +277,7 @@ export function buildDispatchSpec(options: {
     '提交即直接生效，没有人工审核，并且会立刻改写所有宿主的全局规则。先对照证据自己判断：只有证据清楚指向派发判断不合用户心意，且改动能纠正它时才改；证据太少、只是措辞偏好或拿不准的，不要提交，在 worker_done 里说明为什么舍弃。宁可少改，不要为了有产出而改。',
     '',
     '## 要求',
-    '1. 保留每条的 id；可以改 label、description、note，以及 agent（等于当前会话宿主时主代理自己做，否则经 Orca 派发）、model、effort、dispatchSmall。effort 非空时 model 必须非空。',
+    '1. 保留每条的 id；可以改 label、description、note，以及 agent（和当前会话宿主不同时经 Orca 派发；相同时，model 为空由主代理自己做，model 非空且和主代理当前模型不同就照样派一个该模型的 worker）、model、effort、dispatchSmall。effort 非空时 model 必须非空。',
     '2. 想影响主代理的判断，只有改 description 的第一句和 note 才有用：第一句写清这类任务的交付物和边界，note 写清什么情况派、什么情况自己做。description 每条不超过 400 字。',
     '3. 不能新增 id 为 other 的条目；不要删除条目，除非证据明确表明它从未被用到且和别的重复。',
     `4. 把完整的新策略表写成 JSON 文件 ${proposalFile}，格式：{"summary":"<一句话说明改了什么、为什么>","intents":[...]}`,

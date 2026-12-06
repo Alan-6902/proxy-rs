@@ -117,7 +117,7 @@ export const intentRouterZh = {
     large: '大'
   },
   policiesHelp:
-    '每类任务交给哪个执行者、用什么模型和强度、满足什么条件才派。保存后自动生成全局规则里的派发表并同步到各宿主，主 agent 在新会话里按它自己判断派发：执行者就是当前宿主时自己做，否则经 Orca 派给它。「说明」取第一句写进规则，「条件」原样写进规则。',
+    '每类任务交给哪个执行者、用什么模型和强度、满足什么条件才派。保存后自动生成全局规则里的派发表并同步到各宿主，主 agent 在新会话里按它自己判断派发：执行者和当前宿主不同时经 Orca 派给它；相同时，没配模型的自己做，配了模型且和主 agent 当前模型不同的，照样派一个该模型的 worker。「说明」取第一句写进规则，「条件」原样写进规则。',
   dispatchRulesLabel: '全局规则派发表：',
   dispatchRules_pending: '同步中',
   dispatchRules_synced: '已同步',
@@ -419,7 +419,7 @@ export const intentRouterEn: IntentRouterStrings = {
     large: 'Large'
   },
   policiesHelp:
-    'Which agent, model and effort each kind of task goes to, and when to dispatch it. Saving regenerates the dispatch table in the global rules and syncs it to every host; in new sessions the main agent decides on dispatch by itself: it does the work when the agent is its own host, otherwise it dispatches via Orca. The first sentence of the description and the full condition go into the rules.',
+    'Which agent, model and effort each kind of task goes to, and when to dispatch it. Saving regenerates the dispatch table in the global rules and syncs it to every host; in new sessions the main agent decides on dispatch by itself: it dispatches via Orca when the agent is not its own host; when it is, it does the work itself if no model is set, and still dispatches a worker on that model if a model is set and differs from the one the main agent is running. The first sentence of the description and the full condition go into the rules.',
   dispatchRulesLabel: 'Global rules dispatch table: ',
   dispatchRules_pending: 'Syncing',
   dispatchRules_synced: 'Synced',

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Bot, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
+import { Bot, Loader2, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 import { Badge, Button, Select } from '../../ui'
 import type { IpcResult } from '../../../../../shared/ipcResult'
 import {
   INTENT_AGENTS,
   INTENT_EVOLVE_SCHEDULES,
+  isEvolveRunActive,
   type IntentAgent,
   type IntentEvolveRun,
   type IntentEvolveSchedule,
@@ -18,6 +19,12 @@ import {
 } from '../../../../../shared/intentRouter'
 import { dateTime, type Translate } from './format'
 import { AgentCatalogRefresh, ModelPicker, Section } from './parts'
+
+/** 有复盘还没结束时，自动刷新进化记录的间隔 */
+const ACTIVE_RUN_REFRESH_MS = 20_000
+
+/** 「立即复盘」这次点击的进度：派发要十来秒，进度显示在按钮上，结果显示在按钮旁 */
+type StartState = { phase: 'starting' } | { phase: 'started' } | { phase: 'failed'; error: string }
 
 interface WorkerDraft {
   agent: IntentAgent
@@ -123,6 +130,7 @@ export function EvolveTab({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [startState, setStartState] = useState<StartState | null>(null)
   const [worktrees, setWorktrees] = useState<string[] | null>(null)
   const [worker, setWorker] = useState<WorkerDraft>(() => workerFromConfig(config))
   const workerRef = useRef(worker)
@@ -141,6 +149,14 @@ export function EvolveTab({
   useEffect(() => {
     void load()
   }, [load])
+
+  // 复盘跑完要几分钟：没结束时定时重新读取，结果出来后自己显示出来
+  const hasActiveRun = data?.runs.some(isEvolveRunActive) ?? false
+  useEffect(() => {
+    if (!hasActiveRun) return
+    const timer = window.setInterval(() => void load(), ACTIVE_RUN_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [hasActiveRun, load])
 
   useEffect(() => {
     const incoming = workerFromConfig(config)
@@ -234,17 +250,28 @@ export function EvolveTab({
       setBusy(false)
     }
   }
-  const startWorker = (): void =>
-    void run(
-      () =>
-        api.startEvolveWorker({
-          agent: worker.agent,
-          model: worker.model,
-          effort: worker.effort,
-          worktree: worker.worktree
-        }),
-      s('workerStarted')
-    )
+  const startWorker = async (): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+    setStartState({ phase: 'starting' })
+    try {
+      const result = await api.startEvolveWorker({
+        agent: worker.agent,
+        model: worker.model,
+        effort: worker.effort,
+        worktree: worker.worktree
+      })
+      if (result.success) setData(result.data)
+      setStartState(
+        result.success ? { phase: 'started' } : { phase: 'failed', error: result.error }
+      )
+    } catch (error) {
+      setStartState({ phase: 'failed', error: (error as Error).message })
+    } finally {
+      setBusy(false)
+    }
+  }
   const canDispatch = Boolean(data?.orcaAvailable && worker.worktree)
   const labels = new Map(intents.map((item) => [item.id, item.label]))
 
@@ -321,15 +348,29 @@ export function EvolveTab({
                 />
               </label>
               {worker.schedule === 'off' ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || !canDispatch}
-                  onClick={startWorker}
-                >
-                  <Bot className="size-4" />
-                  {s('fullReview')}
-                </Button>
+                <>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || !canDispatch}
+                    onClick={() => void startWorker()}
+                  >
+                    {startState?.phase === 'starting' ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Bot className="size-4" />
+                    )}
+                    {s(startState?.phase === 'starting' ? 'workerStarting' : 'fullReview')}
+                  </Button>
+                  {startState?.phase === 'started' && hasActiveRun && (
+                    <span className="pb-2 text-xs text-emerald-600 dark:text-emerald-400">
+                      {s('workerStarted')}
+                    </span>
+                  )}
+                  {startState?.phase === 'failed' && (
+                    <span className="pb-2 text-xs text-destructive">{startState.error}</span>
+                  )}
+                </>
               ) : (
                 data?.nextScheduledReviewAt != null && (
                   <span className="pb-2 text-xs tabular-nums text-muted-foreground">

@@ -258,7 +258,8 @@ export const intentRouterZh = {
     weekly: '每周'
   },
   nextReviewAt: '下次复盘：{time}',
-  workerStarted: '已派发进化 worker',
+  workerStarting: '正在派发…',
+  workerStarted: '已派发，一般几分钟出结果，会自动显示在下方的进化记录里',
   orcaMissing: '没有找到 Orca CLI，无法派发进化 worker。',
   recordsTitle: '进化记录',
   recordsHelp: '每次复盘一条：worker 的回报、改了什么、改后效果。完整日志（JSONL，只追加）：{file}',
@@ -562,7 +563,9 @@ export const intentRouterEn: IntentRouterStrings = {
     weekly: 'Weekly'
   },
   nextReviewAt: 'Next review: {time}',
-  workerStarted: 'Evolve worker dispatched',
+  workerStarting: 'Dispatching…',
+  workerStarted:
+    'Dispatched. The result usually arrives within a few minutes and shows up in the evolution log below.',
   orcaMissing: 'Orca CLI not found; cannot dispatch an evolve worker.',
   recordsTitle: 'Evolution log',
   recordsHelp:

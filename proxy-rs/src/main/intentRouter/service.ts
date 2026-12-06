@@ -25,6 +25,7 @@ import {
   INTENT_ROUTER_TOKEN_FILE,
   INTENT_ROUTER_TOKEN_HEADER,
   INTENT_ROUTE_CONTEXT_CHARS,
+  isEvolveRunActive,
   type IntentAdvice,
   type IntentAgent,
   type IntentBenchProgress,
@@ -741,11 +742,7 @@ export class IntentRouterService {
         ? Math.max(lastRun.at, this.lastScheduledFailAt)
         : (lastRun?.at ?? this.lastScheduledFailAt)
     if (anchor !== null && now - anchor < intervalMs) return false
-    if (
-      lastRun &&
-      (lastRun.status === 'started' || lastRun.status === 'running') &&
-      now - lastRun.at <= EVOLVE_ACTIVE_RUN_MAX_MS
-    ) {
+    if (lastRun && isEvolveRunActive(lastRun) && now - lastRun.at <= EVOLVE_ACTIVE_RUN_MAX_MS) {
       this.logScheduledSkip(`上一次进化任务 ${lastRun.id} 仍在进行中`)
       return false
     }
@@ -1054,7 +1051,7 @@ export class IntentRouterService {
           event.decision === 'dispatch' ||
           event.decision === 'ask' ||
           (event.at >= active && event.terminal && isReviewable(event))
-      ) || this.evolveState.runs.some((run) => run.status === 'started' || run.status === 'running')
+      ) || this.evolveState.runs.some(isEvolveRunActive)
     if (!tracking) return
     this.syncing = true
     try {

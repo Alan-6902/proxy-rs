@@ -639,6 +639,11 @@ export interface IntentEvolveRun {
   report?: string
 }
 
+/** 复盘还没结束：已派发或进行中 */
+export function isEvolveRunActive(run: Pick<IntentEvolveRun, 'status'>): boolean {
+  return run.status === 'started' || run.status === 'running'
+}
+
 export type IntentEvolveTrigger = 'manual' | 'schedule'
 
 export interface IntentEvolveSnapshot {

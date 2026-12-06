@@ -788,6 +788,7 @@ export type IntentProposalEvalStatus = 'unevaluated' | 'passed' | 'blocked'
 export type IntentProposalBlockReason =
   | 'no_judge_model'
   | 'judge_failed'
+  | 'evaluation_interrupted'
   | 'rule_conflict'
   | 'stale_evaluation'
   | 'insufficient_cases'

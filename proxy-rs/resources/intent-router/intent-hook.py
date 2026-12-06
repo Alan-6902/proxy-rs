@@ -34,6 +34,8 @@ DECISION_PATH = "/v1/decision"
 CASE_PATH = "/v1/case"
 PROPOSAL_PATH = "/v1/proposal"
 COMMAND_TIMEOUT_MS = 5000
+# 提案会等待整组离线评估；给服务端 90 秒评估预算留出回传时间。
+PROPOSAL_TIMEOUT_MS = 100_000
 DEFAULT_PORT = 12895
 DEFAULT_TIMEOUT_MS = 7500
 # 服务端请求体上限是 64 KiB；中文按 3 字节算，留足余量
@@ -781,7 +783,7 @@ def command_propose(args):
     tag = option(args, "--tag")
     if tag:
         payload["tag"] = tag
-    result = post_json(PROPOSAL_PATH, payload, COMMAND_TIMEOUT_MS)
+    result = post_json(PROPOSAL_PATH, payload, PROPOSAL_TIMEOUT_MS)
     status = result.get("status")
     if status == "applied":
         print(

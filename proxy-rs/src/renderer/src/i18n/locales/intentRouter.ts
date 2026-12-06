@@ -375,8 +375,9 @@ export const intentRouterZh = {
   blockReason: {
     no_judge_model: '无可用裁判模型',
     judge_failed: '裁判调用失败',
+    evaluation_interrupted: '评估超时或提案连接已断开',
     rule_conflict: '存在版本/行冲突',
-    stale_evaluation: '评估期间策略表已变更，基准已过期',
+    stale_evaluation: '评估期间策略表或纠正案例已变更，基准已过期',
     insufficient_cases: '有效业务案例不足',
     insufficient_holdout: '留出验证案例不足',
     no_trusted_expectations: '缺少可信预期',
@@ -815,8 +816,9 @@ export const intentRouterEn: IntentRouterStrings = {
   blockReason: {
     no_judge_model: 'No judge model available',
     judge_failed: 'Judge call failed',
+    evaluation_interrupted: 'Evaluation timed out or the submission disconnected',
     rule_conflict: 'Policy version / row conflict',
-    stale_evaluation: 'Policy changed during evaluation (stale baseline)',
+    stale_evaluation: 'Policy or labeled cases changed during evaluation (stale baseline)',
     insufficient_cases: 'Not enough business cases',
     insufficient_holdout: 'Not enough holdout cases',
     no_trusted_expectations: 'No trusted expectations',

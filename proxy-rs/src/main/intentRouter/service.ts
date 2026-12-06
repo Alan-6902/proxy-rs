@@ -1041,7 +1041,8 @@ export class IntentRouterService {
    * 4. 其余一律保留为 candidate 并写明原因，不悄悄覆盖当前规则。
    */
   async submitProposal(
-    request: IntentProposalRequest
+    request: IntentProposalRequest,
+    signal?: AbortSignal
   ): Promise<{ proposal: IntentProposal; changed: number }> {
     const run = request.tag
       ? this.evolveState.runs.find((item) => item.id === request.tag)
@@ -1131,6 +1132,7 @@ export class IntentRouterService {
       return { proposal, changed: 0 }
     }
 
+    const evaluatedCases = JSON.stringify(this.evolveState.cases)
     const evaluation = await evaluateCandidateProposal({
       currentIntents: evaluatedCurrentIntents,
       basePolicyVersion,
@@ -1140,12 +1142,16 @@ export class IntentRouterService {
       holdoutCaseIds: run?.holdoutCaseIds,
       exposedEventIds: run?.exposedEventIds,
       judge: this.resolveRouteJudge(),
+      signal,
       now: this.now()
     })
 
-    // 写入前同步重核：检查异步等待期间线上版本是否漂移、行基线是否冲突，以及整表是否缺少可信旧基线
+    // 写入前重核：不能用已过期的规则或纠正案例改表，也不能在客户端断开后生效。
     const latestIntents = this.config.intents
     const latestVersion = policyVersionOf(latestIntents)
+    const stale =
+      latestVersion !== evaluatedCurrentVersion ||
+      JSON.stringify(this.evolveState.cases) !== evaluatedCases
     const missingBaseForFullTable =
       !rawDeltas && trustedBaseIntents === null && basePolicyVersion !== latestVersion
     const postConflicts = detectDeltaConflicts({
@@ -1154,20 +1160,19 @@ export class IntentRouterService {
       basePolicyVersion,
       currentPolicyVersion: latestVersion
     })
-    if (
-      latestVersion !== evaluatedCurrentVersion ||
-      postConflicts.length > 0 ||
-      missingBaseForFullTable
-    ) {
+    if (stale || postConflicts.length > 0 || missingBaseForFullTable || signal?.aborted) {
       evaluation.currentPolicyVersion = latestVersion
       const extraConflicts = missingBaseForFullTable ? deltas.map((item) => item.id) : []
       evaluation.conflictIds = [
         ...new Set([...evaluation.conflictIds, ...postConflicts, ...extraConflicts])
       ]
-      if (latestVersion !== evaluatedCurrentVersion) {
+      if (stale) {
         evaluation.blockedReasons = [
           ...new Set<IntentProposalBlockReason>([...evaluation.blockedReasons, 'stale_evaluation'])
         ]
+      }
+      if (signal?.aborted && !evaluation.blockedReasons.includes('evaluation_interrupted')) {
+        evaluation.blockedReasons.push('evaluation_interrupted')
       }
       if (postConflicts.length > 0 || missingBaseForFullTable) {
         evaluation.blockedReasons = [
@@ -1226,6 +1231,7 @@ export class IntentRouterService {
               delete copy.base
               return copy
             })
+    const evaluatedCases = JSON.stringify(this.evolveState.cases)
     const evaluation = await evaluateCandidateProposal({
       currentIntents: evaluatedCurrentIntents,
       basePolicyVersion: baseVersion,
@@ -1245,10 +1251,13 @@ export class IntentRouterService {
       basePolicyVersion: baseVersion,
       currentPolicyVersion: latestVersion
     })
-    if (latestVersion !== evaluatedCurrentVersion || postConflicts.length > 0) {
+    const stale =
+      latestVersion !== evaluatedCurrentVersion ||
+      JSON.stringify(this.evolveState.cases) !== evaluatedCases
+    if (stale || postConflicts.length > 0) {
       evaluation.currentPolicyVersion = latestVersion
       evaluation.conflictIds = [...new Set([...evaluation.conflictIds, ...postConflicts])]
-      if (latestVersion !== evaluatedCurrentVersion) {
+      if (stale) {
         evaluation.blockedReasons = [
           ...new Set<IntentProposalBlockReason>([...evaluation.blockedReasons, 'stale_evaluation'])
         ]
@@ -2282,7 +2291,16 @@ export class IntentRouterService {
         return send(200, { ok: true, caseId: snap.cases[0]?.id ?? null })
       }
       if (path === INTENT_ROUTER_PROPOSAL_PATH) {
-        const { proposal, changed } = await this.submitProposal(parseProposalRequest(body))
+        const connection = new AbortController()
+        if (res.destroyed) connection.abort()
+        res.once('close', () => {
+          if (!res.writableEnded) connection.abort()
+        })
+        const { proposal, changed } = await this.submitProposal(
+          parseProposalRequest(body),
+          connection.signal
+        )
+        if (res.destroyed) return
         return send(200, {
           ok: true,
           proposalId: proposal.id,

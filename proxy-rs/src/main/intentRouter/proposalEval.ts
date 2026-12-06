@@ -35,6 +35,7 @@ export const CANDIDATE_MIN_TOTAL_CASES = 4
 export const CANDIDATE_MIN_HOLDOUT_CASES = 2
 export const CANDIDATE_MIN_NO_DISPATCH_CASES = 1
 const HOLDOUT_RATIO = 0.3
+const CANDIDATE_EVAL_TIMEOUT_MS = 90_000
 
 export interface RouteJudgeSample {
   promptSummary: string
@@ -46,7 +47,11 @@ export interface RouteJudgeSample {
 
 export interface RouteJudge {
   readonly label: string
-  judge(intents: IntentPolicy[], sample: RouteJudgeSample): Promise<IntentEvalDecisionSnapshot>
+  judge(
+    intents: IntentPolicy[],
+    sample: RouteJudgeSample,
+    signal?: AbortSignal
+  ): Promise<IntentEvalDecisionSnapshot>
 }
 
 const PRE_CONTEXT_TEXT: Record<IntentPreContextTag, string> = {
@@ -341,11 +346,10 @@ function classifyVerdict(
   oldDecision: IntentEvalDecisionSnapshot,
   candidateDecision: IntentEvalDecisionSnapshot
 ): IntentEvalCaseVerdict {
-  const protectNoDispatch = item.expectedAction === 'self' || item.isCounterExample
   if (
-    protectNoDispatch &&
-    item.expectedAction === 'self' &&
-    candidateDecision.action === 'dispatch'
+    candidateDecision.action !== 'unknown' &&
+    (item.expectedAction === 'self' || item.isCounterExample) &&
+    !decisionMatchesExpectation(candidateDecision, item)
   ) {
     return 'counter_example_violated'
   }
@@ -374,7 +378,8 @@ export function createModelRouteJudge(options: {
     label: endpoint.label || endpoint.model,
     async judge(
       intents: IntentPolicy[],
-      sample: RouteJudgeSample
+      sample: RouteJudgeSample,
+      signal?: AbortSignal
     ): Promise<IntentEvalDecisionSnapshot> {
       const table = renderDispatchTable(intents)
       const knownIds = intents.map((item) => item.id)
@@ -406,7 +411,8 @@ export function createModelRouteJudge(options: {
         system,
         user,
         timeoutMs,
-        maxTokens: Math.max(120, Math.min(maxTokens, 300))
+        maxTokens: Math.max(120, Math.min(maxTokens, 300)),
+        signal
       })
       return parseJudgeReply(rawText, new Set(knownIds))
     }
@@ -449,6 +455,7 @@ export async function evaluateCandidateProposal(options: {
   holdoutCaseIds?: string[]
   exposedEventIds?: string[]
   judge: RouteJudge | null
+  signal?: AbortSignal
   now: number
 }): Promise<IntentProposalEvaluation> {
   const {
@@ -559,15 +566,19 @@ export async function evaluateCandidateProposal(options: {
   let protectedEvaluated = 0
   let judgeFailures = 0
 
+  const deadline = AbortSignal.timeout(CANDIDATE_EVAL_TIMEOUT_MS)
+  const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline
   for (const item of items) {
+    if (signal.aborted) break
     let oldDecision: IntentEvalDecisionSnapshot
     let candidateDecision: IntentEvalDecisionSnapshot
-    let callFailed = false
     try {
-      oldDecision = await judge.judge(currentIntents, item.sample)
-      candidateDecision = await judge.judge(candidateIntents, item.sample)
+      oldDecision = await judge.judge(currentIntents, item.sample, signal)
+      signal.throwIfAborted()
+      candidateDecision = await judge.judge(candidateIntents, item.sample, signal)
+      signal.throwIfAborted()
     } catch {
-      callFailed = true
+      if (signal.aborted) break
       judgeFailures++
       oldDecision = { action: 'unknown', policyId: null, agent: null, reason: '裁判调用失败' }
       candidateDecision = { action: 'unknown', policyId: null, agent: null, reason: '裁判调用失败' }
@@ -606,9 +617,7 @@ export async function evaluateCandidateProposal(options: {
       if (isProtected) protectedEvaluated++
     } else {
       unknown++
-      if (item.isHoldout || callFailed) {
-        if (item.isHoldout) holdoutUnknown++
-      }
+      if (item.isHoldout) holdoutUnknown++
       if (isProtected) protectedUnknown++
     }
     evalCases.push({
@@ -626,6 +635,10 @@ export async function evaluateCandidateProposal(options: {
     })
   }
 
+  if (signal.aborted) {
+    unknown += items.length - evalCases.length
+    blockedReasons.push('evaluation_interrupted')
+  }
   if (judgeFailures > 0 && judgeFailures === items.length && items.length > 0) {
     blockedReasons.unshift('judge_failed')
     return {

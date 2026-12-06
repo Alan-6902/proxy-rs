@@ -10,6 +10,8 @@ import {
   DEFAULT_INTENTS,
   INTENT_ROUTER_CHANNEL,
   INTENT_ROUTER_HOME_SEGMENTS,
+  INTENT_ROUTER_PROPOSAL_PATH,
+  INTENT_ROUTER_TOKEN_HEADER,
   type IntentPolicy,
   type IntentRouteEvent
 } from '../../src/shared/intentRouter'
@@ -721,11 +723,20 @@ describe('派发自进化完整闭环与边界验收', () => {
     it('独立裁判在留出集与不该派反例上验证：破坏反例则拦截保留；全部通过则生效入台账且不派真实 worker', async () => {
       await service.stop()
       // 假裁判：规则 note 含「激进全派」时把所有案例全判 dispatch（破坏反例）；含「方案已定即派」时只对 plan_agreed 判 dispatch、其余守住 self
+      let baselineAlsoFollowsUp = false
       const judge: RouteJudge = {
         label: 'TestOfflineJudge',
         async judge(intents, sample) {
           const impl = intents.find((item) => item.id === 'implement')
           const note = impl?.note ?? ''
+          if (baselineAlsoFollowsUp && !sample.preContext.includes('plan_agreed')) {
+            return {
+              action: 'follow_up',
+              policyId: 'implement',
+              agent: 'antigravity',
+              reason: '错误地续发'
+            }
+          }
           if (note.includes('激进全派')) {
             return {
               action: 'dispatch',
@@ -769,6 +780,20 @@ describe('派发自进化完整闭环与边界验收', () => {
       const good = baseIntents.map((item) =>
         item.id === 'implement' ? { ...item, note: '方案已定即派；仅在讨论或局部小改自己做' } : item
       )
+      baselineAlsoFollowsUp = true
+      const unsafeFollowUp = await service.submitProposal({
+        tag: null,
+        summary: '旧规则和候选都对明确不派的任务发回原 worker',
+        basePolicyVersion: baseVersion,
+        intents: good
+      })
+      expect(unsafeFollowUp.proposal.status).toBe('candidate')
+      expect(unsafeFollowUp.proposal.evaluation?.holdoutImproved).toBeGreaterThan(0)
+      expect(unsafeFollowUp.proposal.evaluation?.blockedReasons).toContain(
+        'counter_example_regression'
+      )
+
+      baselineAlsoFollowsUp = false
       const passed = await service.submitProposal({
         tag: null,
         summary: '明确方案已定派发且守住讨论/小改反例',
@@ -788,6 +813,70 @@ describe('派发自进化完整闭环与边界验收', () => {
       // 全程离线路由评估，未派任何 worker，classifyEnabled 保持 false
       expect(orca.started).toHaveLength(0)
       expect(service.snapshot().config.classifyEnabled).toBe(false)
+    })
+
+    it('提案客户端断开后中止评估，已接收的候选不自动改表', async () => {
+      await service.stop()
+      let entered!: () => void
+      let release!: () => void
+      const firstCall = new Promise<void>((resolve) => (entered = resolve))
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      let calls = 0
+      service = await createService({
+        label: 'DisconnectJudge',
+        async judge(intents, sample, signal?: AbortSignal) {
+          if (++calls === 1) {
+            entered()
+            if (signal && !signal.aborted) {
+              await new Promise<void>((resolve) => {
+                signal.addEventListener('abort', () => resolve(), { once: true })
+              })
+            } else if (!signal) {
+              // 旧版不会传取消信号：放开裁判才能观察请求断开后的写入行为。
+              await gate
+            }
+          }
+          const candidate = intents.some((item) => item.note === '连接已断开的候选')
+          return candidate && sample.preContext.includes('plan_agreed')
+            ? { action: 'dispatch', policyId: 'implement', agent: 'antigravity', reason: '派' }
+            : { action: 'self', policyId: null, agent: null, reason: '自做' }
+        }
+      })
+      seedBusinessCases(service)
+      const original = service.snapshot().config.intents
+      const abort = new AbortController()
+      const receipt = fetch(`http://127.0.0.1:${port}${INTENT_ROUTER_PROPOSAL_PATH}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [INTENT_ROUTER_TOKEN_HEADER]: readFileSync(
+            join(home, ...INTENT_ROUTER_HOME_SEGMENTS, 'token'),
+            'utf8'
+          ).trim()
+        },
+        body: JSON.stringify({
+          summary: '测试客户端主动断开',
+          intents: original.map((item) =>
+            item.id === 'implement' ? { ...item, note: '连接已断开的候选' } : item
+          )
+        }),
+        signal: abort.signal
+      }).catch((error: Error) => error.name)
+      try {
+        await firstCall
+        abort.abort()
+        release()
+        expect(await receipt).toBe('AbortError')
+        await expect.poll(() => service.evolve().proposals[0]?.status).toBe('candidate')
+        expect(service.evolve().proposals[0]?.evaluation?.blockedReasons).toContain(
+          'evaluation_interrupted'
+        )
+        expect(service.snapshot().config.intents).toEqual(original)
+        expect(calls).toBe(1)
+      } finally {
+        abort.abort()
+        release()
+      }
     })
 
     it('按行版本冲突检测：用户手工改了同一行时提案保留冲突原因不覆盖；改了不同行时按行安全合并', async () => {
@@ -1789,100 +1878,121 @@ describe('派发自进化完整闭环与边界验收', () => {
       ).not.toBe('gemini-4-hydrogen')
     })
 
-    it('③a submitProposal 异步评估等待期间用户改了同一行，恢复后不得覆盖新值，必须保留候选并标冲突', async () => {
-      await service.stop()
-      let releaseJudge!: () => void
-      let judgeEntered!: () => void
-      const enteredPromise = new Promise<void>((resolve) => {
-        judgeEntered = resolve
-      })
-      const gatePromise = new Promise<void>((resolve) => {
-        releaseJudge = resolve
-      })
-      let firstCall = true
-      const asyncJudge: RouteJudge = {
-        label: 'AsyncRaceJudge',
-        async judge(intents, sample) {
-          if (firstCall) {
-            firstCall = false
-            judgeEntered()
-            await gatePromise
+    it.each(['同一行策略', '留出案例的标签'] as const)(
+      '③a 异步评估期间修改%s时保留人工设置和候选提案',
+      async (change) => {
+        await service.stop()
+        let releaseJudge!: () => void
+        let judgeEntered!: () => void
+        const enteredPromise = new Promise<void>((resolve) => {
+          judgeEntered = resolve
+        })
+        const gatePromise = new Promise<void>((resolve) => {
+          releaseJudge = resolve
+        })
+        let firstCall = true
+        const asyncJudge: RouteJudge = {
+          label: 'AsyncRaceJudge',
+          async judge(intents, sample) {
+            if (firstCall) {
+              firstCall = false
+              judgeEntered()
+              await gatePromise
+            }
+            const impl = intents.find((item) => item.id === 'implement')
+            if (impl?.note.includes('异步候选改写') && sample.preContext.includes('plan_agreed')) {
+              return {
+                action: 'dispatch',
+                policyId: 'implement',
+                agent: 'antigravity',
+                reason: '派'
+              }
+            }
+            return { action: 'self', policyId: null, agent: null, reason: '自做' }
           }
-          const impl = intents.find((item) => item.id === 'implement')
-          if (impl?.note.includes('异步候选改写') && sample.preContext.includes('plan_agreed')) {
-            return { action: 'dispatch', policyId: 'implement', agent: 'antigravity', reason: '派' }
+        }
+        service = await createService(asyncJudge)
+        for (const item of [
+          {
+            sampleSource: 'business' as const,
+            promptSummary: '方案已定：竞态训练例',
+            preContext: ['plan_agreed' as const],
+            actualAction: 'self' as const,
+            expectedAction: 'dispatch' as const,
+            expectedAgent: 'antigravity' as const,
+            split: 'train' as const
+          },
+          {
+            sampleSource: 'business' as const,
+            promptSummary: '仅讨论：竞态训练反例',
+            preContext: ['discussing_only' as const],
+            actualAction: 'self' as const,
+            expectedAction: 'self' as const,
+            split: 'train' as const
+          },
+          {
+            sampleSource: 'business' as const,
+            promptSummary: '方案已定：竞态留出例',
+            preContext: ['plan_agreed' as const],
+            actualAction: 'self' as const,
+            expectedAction: 'dispatch' as const,
+            expectedAgent: 'antigravity' as const,
+            split: 'holdout' as const
+          },
+          {
+            sampleSource: 'business' as const,
+            promptSummary: '仅讨论：竞态留出反例',
+            preContext: ['discussing_only' as const],
+            actualAction: 'self' as const,
+            expectedAction: 'self' as const,
+            split: 'holdout' as const
           }
-          return { action: 'self', policyId: null, agent: null, reason: '自做' }
+        ]) {
+          service.saveLearningCase(item)
+        }
+
+        const startIntents = service.snapshot().config.intents
+        const pendingSubmit = service.submitProposal({
+          tag: null,
+          summary: '异步评估期间发生的候选提案',
+          basePolicyVersion: policyVersionOf(startIntents),
+          intents: startIntents.map((item) =>
+            item.id === 'implement' ? { ...item, note: '异步候选改写' } : item
+          )
+        })
+        await enteredPromise
+        if (change === '同一行策略') {
+          await service.save({
+            intents: startIntents.map((item) =>
+              item.id === 'implement' ? { ...item, note: '用户等待期间手工改的新值' } : item
+            )
+          })
+        } else {
+          const item = service
+            .evolve()
+            .cases.find((item) => item.promptSummary.includes('竞态留出例'))!
+          service.saveLearningCase({ ...item, expectedAction: 'self' })
+        }
+        releaseJudge()
+
+        const { proposal } = await pendingSubmit
+        expect(proposal.status).toBe('candidate')
+        expect(proposal.evaluation?.status).toBe('blocked')
+        expect(proposal.evaluation?.blockedReasons).toContain('stale_evaluation')
+        if (change === '同一行策略') {
+          expect(proposal.evaluation?.blockedReasons).toContain('rule_conflict')
+          expect(
+            service.snapshot().config.intents.find((item) => item.id === 'implement')?.note
+          ).toBe('用户等待期间手工改的新值')
+        } else {
+          expect(service.snapshot().config.intents).toEqual(startIntents)
+          expect(
+            service.evolve().cases.find((item) => item.promptSummary.includes('竞态留出例'))
+              ?.expectedAction
+          ).toBe('self')
         }
       }
-      service = await createService(asyncJudge)
-      for (const item of [
-        {
-          sampleSource: 'business' as const,
-          promptSummary: '方案已定：竞态训练例',
-          preContext: ['plan_agreed' as const],
-          actualAction: 'self' as const,
-          expectedAction: 'dispatch' as const,
-          expectedAgent: 'antigravity' as const,
-          split: 'train' as const
-        },
-        {
-          sampleSource: 'business' as const,
-          promptSummary: '仅讨论：竞态训练反例',
-          preContext: ['discussing_only' as const],
-          actualAction: 'self' as const,
-          expectedAction: 'self' as const,
-          split: 'train' as const
-        },
-        {
-          sampleSource: 'business' as const,
-          promptSummary: '方案已定：竞态留出例',
-          preContext: ['plan_agreed' as const],
-          actualAction: 'self' as const,
-          expectedAction: 'dispatch' as const,
-          expectedAgent: 'antigravity' as const,
-          split: 'holdout' as const
-        },
-        {
-          sampleSource: 'business' as const,
-          promptSummary: '仅讨论：竞态留出反例',
-          preContext: ['discussing_only' as const],
-          actualAction: 'self' as const,
-          expectedAction: 'self' as const,
-          split: 'holdout' as const
-        }
-      ]) {
-        service.saveLearningCase(item)
-      }
-
-      const startIntents = service.snapshot().config.intents
-      const pendingSubmit = service.submitProposal({
-        tag: null,
-        summary: '异步评估期间发生的候选提案',
-        basePolicyVersion: policyVersionOf(startIntents),
-        intents: startIntents.map((item) =>
-          item.id === 'implement' ? { ...item, note: '异步候选改写' } : item
-        )
-      })
-      await enteredPromise
-      // 在异步评估挂起期间，用户手工改了 implement 同一行
-      await service.save({
-        intents: startIntents.map((item) =>
-          item.id === 'implement' ? { ...item, note: '用户等待期间手工改的新值' } : item
-        )
-      })
-      releaseJudge()
-
-      const { proposal } = await pendingSubmit
-      expect(proposal.status).toBe('candidate')
-      expect(proposal.evaluation?.status).toBe('blocked')
-      expect(proposal.evaluation?.blockedReasons).toEqual(
-        expect.arrayContaining(['stale_evaluation', 'rule_conflict'])
-      )
-      expect(service.snapshot().config.intents.find((item) => item.id === 'implement')?.note).toBe(
-        '用户等待期间手工改的新值'
-      )
-    })
+    )
 
     it('③b 携带旧 basePolicyVersion 且缺少可信旧基线快照时，整表提交不得拿当前配置充当基线悄悄覆盖', async () => {
       await service.stop()

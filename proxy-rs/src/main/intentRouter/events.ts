@@ -90,8 +90,14 @@ export class IntentEventStore {
     if (list) list.push(record)
     else this.feedback.set(record.id, [record])
     if (record.dedupeKey) this.dedupeKeys.add(record.dedupeKey)
-    if (record.taskId) this.taskToEvent.set(record.taskId, record.id)
-    if (record.dispatchId) this.dispatchToEvent.set(record.dispatchId, record.id)
+    if (record.dispatched !== false && !record.launchError) {
+      if (record.taskId && !this.taskToEvent.has(record.taskId)) {
+        this.taskToEvent.set(record.taskId, record.id)
+      }
+      if (record.dispatchId && !this.dispatchToEvent.has(record.dispatchId)) {
+        this.dispatchToEvent.set(record.dispatchId, record.id)
+      }
+    }
   }
 
   addRoute(event: IntentRouteEvent): void {

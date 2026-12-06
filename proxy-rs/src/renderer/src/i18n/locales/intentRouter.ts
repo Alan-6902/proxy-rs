@@ -376,13 +376,17 @@ export const intentRouterZh = {
     no_judge_model: '无可用裁判模型',
     judge_failed: '裁判调用失败',
     rule_conflict: '存在版本/行冲突',
+    stale_evaluation: '评估期间策略表已变更，基准已过期',
     insufficient_cases: '有效业务案例不足',
     insufficient_holdout: '留出验证案例不足',
     no_trusted_expectations: '缺少可信预期',
     missing_no_dispatch_protection: '缺少不该派反例保护',
+    unscored_holdout_or_counter: '留出案例或保护反例未能可靠评分',
     counter_example_regression: '破坏不该派反例',
     regression: '存在验证退化',
-    no_improvement: '未产生正向纠正'
+    no_improvement: '未产生正向纠正',
+    no_holdout_improvement: '独立留出集未产生正向纠正',
+    unverified_model_or_effort_change: '包含未验证的模型或强度变更，需人工确认'
   },
   verdict: {
     improved: '新增纠正',
@@ -812,13 +816,18 @@ export const intentRouterEn: IntentRouterStrings = {
     no_judge_model: 'No judge model available',
     judge_failed: 'Judge call failed',
     rule_conflict: 'Policy version / row conflict',
+    stale_evaluation: 'Policy changed during evaluation (stale baseline)',
     insufficient_cases: 'Not enough business cases',
     insufficient_holdout: 'Not enough holdout cases',
     no_trusted_expectations: 'No trusted expectations',
     missing_no_dispatch_protection: 'Missing no-dispatch counter-example',
+    unscored_holdout_or_counter:
+      'Protected counter-example or holdout could not be reliably scored',
     counter_example_regression: 'No-dispatch counter-example violated',
     regression: 'Regression detected',
-    no_improvement: 'No net improvement'
+    no_improvement: 'No net improvement',
+    no_holdout_improvement: 'No positive improvement on independent holdout set',
+    unverified_model_or_effort_change: 'Unverified model or effort change requires manual review'
   },
   verdict: {
     improved: 'Improved',

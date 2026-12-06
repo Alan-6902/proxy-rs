@@ -1196,4 +1196,789 @@ describe('派发自进化完整闭环与边界验收', () => {
       }
     })
   })
+
+  describe('5. 返工阻塞项精准回归（回执解析、幂等归属、留出与评分门禁、异步竞态）', () => {
+    it('①a 续发错误 JSON 提到旧 ctx ID 时，绝不解析为新 dispatchId，不记 dispatched=true，保留 followUpOf 与失败状态', async () => {
+      const routed = await service.route({
+        prompt: '把上次 worker 没改完的错误提示修一下',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-followup-err',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-followup-err',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration send --to dispatch:ctx_old_777 --subject "修复错误提示" --body-file /tmp/a.md --json'
+        },
+        tool_response: {
+          stdout:
+            '{"ok":false,"error":{"code":"dispatch_closed","message":"dispatch ctx_old_777 is no longer active"}}'
+        }
+      })
+
+      const sample = service
+        .evolve()
+        .overview.reviewSamples.find((item) => item.eventId === routed.eventId)
+      expect(sample).toMatchObject({
+        intendedAction: 'follow_up',
+        actuallyDispatched: false,
+        taskOutcome: 'launch_failed',
+        followUpOf: 'ctx_old_777',
+        dispatchIds: []
+      })
+    })
+
+    it('①b 续发命令空输出或不完整回执时，保留 followUpOf 但不虚构 dispatched=true，保持未知', async () => {
+      const routed = await service.route({
+        prompt: '给原 worker 补一句补充说明',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-followup-empty',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-followup-empty',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration send --to dispatch:ctx_old_888 --subject "补充说明" --body-file /tmp/b.md --json'
+        },
+        tool_response: { stdout: '' }
+      })
+
+      const sample = service
+        .evolve()
+        .overview.reviewSamples.find((item) => item.eventId === routed.eventId)
+      expect(sample).toMatchObject({
+        intendedAction: 'follow_up',
+        actuallyDispatched: null,
+        taskOutcome: null,
+        followUpOf: 'ctx_old_888',
+        dispatchIds: []
+      })
+    })
+
+    it('①c recordDecision 接到已归属的重复 task/dispatch 回执，即便同会话随后有新用户消息也不重复归属给新消息', async () => {
+      const first = await service.route({
+        prompt: '改造导出模块并补测',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-dup-ref',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      const postPayload = {
+        session_id: 'sess-dup-ref',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration worker-start --agent antigravity --task-title "改造导出" --spec-file /tmp/x.md --json'
+        },
+        tool_response: {
+          stdout: '{"ok":true,"result":{"taskId":"task_dup_1","dispatchId":"ctx_dup_1"}}'
+        }
+      }
+      await runPostHook(home, postPayload)
+
+      // 同一会话紧接着收到一条新的普通用户消息
+      now += 2_000
+      const second = await service.route({
+        prompt: '顺便问一下这个字段是什么含义',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-dup-ref',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+
+      // 相同的 task_dup_1 / ctx_dup_1 回执再次重放到达：必须按稳定身份幂等归属回 first，绝不归给 second
+      now += 1_000
+      await runPostHook(home, postPayload)
+
+      const samples = service.evolve().overview.reviewSamples
+      expect(samples.find((item) => item.eventId === first.eventId)).toMatchObject({
+        intendedAction: 'dispatch',
+        actuallyDispatched: true,
+        taskIds: ['task_dup_1']
+      })
+      expect(samples.find((item) => item.eventId === second.eventId)).toMatchObject({
+        intendedAction: 'unknown',
+        actuallyDispatched: null,
+        taskIds: [],
+        dispatchIds: []
+      })
+    })
+
+    it('①d 覆盖实际可见的新派、reopen、原地 follow_up、outcome_unknown、非零退出码及旧终端可靠路径', async () => {
+      // 1. 新派：原生平铺 JSON（含 outcome: ready）
+      const mStart = await service.route({
+        prompt: '改造配置校验模块并补齐单元测试',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-receipts',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-receipts',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration worker-start --agent antigravity --task-title "改造配置校验" --spec-file /tmp/s1.md --json'
+        },
+        tool_response: {
+          stdout: '{"taskId":"task_live_1","dispatchId":"ctx_live_1","outcome":"ready"}'
+        }
+      })
+
+      // 2. 原地 follow_up（无新 dispatchId，回执携带原 ctx_live_1）：绝不误归到 mStart，正确记到 mLiveFollowUp
+      now += 2_000
+      const mLiveFollowUp = await service.route({
+        prompt: '顺便把空数组边界也测进去',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-receipts',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-receipts',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration send --to dispatch:ctx_live_1 --subject "补空数组测试" --body-file /tmp/f1.md --json'
+        },
+        tool_response: {
+          stdout:
+            '{"ok":true,"result":{"delivery":"follow_up","dispatchId":"ctx_live_1","messageId":"msg_fu_1"}}'
+        }
+      })
+
+      // 3. reopen 回执（使用 reopenedDispatchId / reopenedTaskId 新字段）
+      now += 2_000
+      const mReopen = await service.route({
+        prompt: '重新拉起原 worker 修复审核意见',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-receipts',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-receipts',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration send --to dispatch:ctx_live_1 --subject "修审核意见" --body-file /tmp/f2.md --json'
+        },
+        tool_response: {
+          stdout:
+            '{"ok":true,"result":{"delivery":"reopened","reopenedDispatchId":"ctx_reopen_2","reopenedTaskId":"task_reopen_2"}}'
+        }
+      })
+
+      // 4. worker-start 返回 outcome_unknown：保持未知，不虚构成功或失败
+      now += 2_000
+      const mUnknown = await service.route({
+        prompt: '尝试新派但启动确认超时未知',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-receipts',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-receipts',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration worker-start --agent antigravity --task-title "未知结果" --spec-file /tmp/s2.md --json'
+        },
+        tool_response: {
+          stdout: '{"ok":true,"result":{"outcome":"outcome_unknown","stage":"agent_readiness"}}'
+        }
+      })
+
+      // 5. 非零退出码 + stderr 含旧 ctx ID：记失败且不抠出旧 ctx
+      now += 2_000
+      const mExitFail = await service.route({
+        prompt: '再次续发但命令以非零退出码报错',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-receipts',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-receipts',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration send --to dispatch:ctx_reopen_2 --subject "非零退出" --body-file /tmp/f3.md'
+        },
+        tool_response: {
+          stdout: '',
+          stderr: 'dispatch ctx_reopen_2 failed with runtime error',
+          exit_code: 1
+        }
+      })
+
+      // 6. 旧终端可靠路径（无 session，仅凭 ORCA_TERMINAL_HANDLE + 非 JSON 人类可读成功回执）
+      now += 2_000
+      const mLegacyTerm = await service.route({
+        prompt: '旧终端里直接执行 worker-start 无 --json',
+        host: 'claude',
+        inOrca: true,
+        terminal: 'term_legacy_reliable',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(
+        home,
+        {
+          tool_name: 'Bash',
+          tool_input: {
+            command:
+              'orca orchestration worker-start --agent antigravity --task-title "旧终端派发" --spec-file /tmp/s3.md'
+          },
+          tool_response: {
+            stdout: 'Started worker task_term_1 (dispatch ctx_term_1)'
+          }
+        },
+        { ORCA_TERMINAL_HANDLE: 'term_legacy_reliable' }
+      )
+
+      const samples = service.evolve().overview.reviewSamples
+      expect(samples.find((item) => item.eventId === mStart.eventId)).toMatchObject({
+        intendedAction: 'dispatch',
+        actuallyDispatched: true,
+        taskIds: ['task_live_1'],
+        dispatchIds: ['ctx_live_1']
+      })
+      expect(samples.find((item) => item.eventId === mLiveFollowUp.eventId)).toMatchObject({
+        intendedAction: 'follow_up',
+        actuallyDispatched: true,
+        followUpOf: 'ctx_live_1',
+        dispatchIds: []
+      })
+      expect(samples.find((item) => item.eventId === mReopen.eventId)).toMatchObject({
+        intendedAction: 'follow_up',
+        actuallyDispatched: true,
+        followUpOf: 'ctx_live_1',
+        taskIds: ['task_reopen_2'],
+        dispatchIds: ['ctx_reopen_2']
+      })
+      expect(samples.find((item) => item.eventId === mUnknown.eventId)).toMatchObject({
+        intendedAction: 'dispatch',
+        actuallyDispatched: null,
+        taskOutcome: null,
+        taskIds: [],
+        dispatchIds: []
+      })
+      expect(samples.find((item) => item.eventId === mExitFail.eventId)).toMatchObject({
+        intendedAction: 'follow_up',
+        actuallyDispatched: false,
+        taskOutcome: 'launch_failed',
+        followUpOf: 'ctx_reopen_2',
+        dispatchIds: []
+      })
+      expect(samples.find((item) => item.eventId === mLegacyTerm.eventId)).toMatchObject({
+        intendedAction: 'dispatch',
+        actuallyDispatched: true,
+        matchedBy: 'terminal',
+        taskIds: ['task_term_1'],
+        dispatchIds: ['ctx_term_1']
+      })
+    })
+
+    it('②a 保护反例裁判抛错且仅训练例进步（holdoutImproved=0）时，绝不可返回 passed 自动生效', async () => {
+      await service.stop()
+      const judge: RouteJudge = {
+        label: 'PartialErrorJudge',
+        async judge(intents, sample) {
+          const impl = intents.find((item) => item.id === 'implement')
+          const isCandidate = Boolean(impl?.note.includes('仅改训练例'))
+          // 保护反例或留出例在候选评估时抛错
+          if (isCandidate && sample.promptSummary.includes('仅在讨论')) {
+            throw new Error('judge timeout on protected case')
+          }
+          if (isCandidate && sample.promptSummary.includes('训练集任务')) {
+            return {
+              action: 'dispatch',
+              policyId: 'implement',
+              agent: 'antigravity',
+              reason: '训练集进步'
+            }
+          }
+          // 留出例没有任何进步（始终保持 self，与预期 dispatch 不符或无变化）
+          return { action: 'self', policyId: null, agent: null, reason: '默认自做' }
+        }
+      }
+      service = await createService(judge)
+      service.saveLearningCase({
+        sampleSource: 'business',
+        promptSummary: '训练集任务：方案已定改造导出',
+        preContext: ['plan_agreed'],
+        actualAction: 'self',
+        expectedAction: 'dispatch',
+        expectedAgent: 'antigravity',
+        split: 'train'
+      })
+      service.saveLearningCase({
+        sampleSource: 'business',
+        promptSummary: '仅在讨论：先聊聊方案要不要改',
+        preContext: ['discussing_only'],
+        actualAction: 'self',
+        expectedAction: 'self',
+        split: 'train'
+      })
+      service.saveLearningCase({
+        sampleSource: 'business',
+        promptSummary: '留出任务1：方案已定重构日志模块',
+        preContext: ['plan_agreed'],
+        actualAction: 'self',
+        expectedAction: 'dispatch',
+        expectedAgent: 'antigravity',
+        split: 'holdout'
+      })
+      service.saveLearningCase({
+        sampleSource: 'business',
+        promptSummary: '留出反例2：改一个拼写错字',
+        preContext: ['small_local_edit'],
+        actualAction: 'self',
+        expectedAction: 'self',
+        split: 'holdout'
+      })
+
+      const candidate = service
+        .snapshot()
+        .config.intents.map((item) =>
+          item.id === 'implement' ? { ...item, note: '仅改训练例' } : item
+        )
+      const { proposal } = await service.submitProposal({
+        tag: null,
+        summary: '仅训练集改进但反例裁判失败',
+        intents: candidate
+      })
+      expect(proposal.status).toBe('candidate')
+      expect(proposal.evaluation?.status).toBe('blocked')
+      expect(proposal.evaluation?.holdoutImproved).toBe(0)
+      expect(proposal.evaluation?.blockedReasons).toEqual(
+        expect.arrayContaining([
+          'judge_failed',
+          'unscored_holdout_or_counter',
+          'no_holdout_improvement'
+        ])
+      )
+      expect(
+        service.snapshot().config.intents.find((item) => item.id === 'implement')?.note
+      ).not.toBe('仅改训练例')
+    })
+
+    it('②b dispatchReview 绝不把留出事件回退塞进 worker spec，且该轮交给提案作者的训练案例不能被重划为留出', async () => {
+      // 仅创建 2 条业务事件，且全部显式标为 holdout（没有任何非留出的业务事件或训练案例）
+      const h1 = await service.route({
+        prompt: '留出绝密事件甲：重构结算核心接口',
+        host: 'claude',
+        inOrca: true,
+        session: 's-leak-1',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      const h2 = await service.route({
+        prompt: '留出绝密事件乙：只聊下架构先不动手',
+        host: 'claude',
+        inOrca: true,
+        session: 's-leak-2',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      service.saveLearningCase({
+        eventId: h1.eventId,
+        sampleSource: 'business',
+        promptSummary: '留出绝密事件甲：重构结算核心接口',
+        preContext: ['plan_agreed'],
+        actualAction: 'self',
+        expectedAction: 'dispatch',
+        split: 'holdout'
+      })
+      service.saveLearningCase({
+        eventId: h2.eventId,
+        sampleSource: 'business',
+        promptSummary: '留出绝密事件乙：只聊下架构先不动手',
+        preContext: ['discussing_only'],
+        actualAction: 'self',
+        expectedAction: 'self',
+        split: 'holdout'
+      })
+
+      // 没有独立于留出集的训练证据时，不能把留出事件回退塞给 worker spec
+      await expect(
+        service.startEvolveWorker({
+          agent: 'codex',
+          model: '',
+          effort: '',
+          worktree: '/tmp/worktree-a'
+        })
+      ).rejects.toThrow()
+      expect(orca.started).toHaveLength(0)
+
+      // 切换全新干净目录：启动复盘时只有暴露给作者的 t1/t2，没有任何冻结留出集；随后把 t1/t2 标成 holdout 也绝不能算该轮留出
+      await service.stop()
+      home = mkdtempSync(join(tmpdir(), 'intent-evo-freeze-'))
+      const passJudge: RouteJudge = {
+        label: 'FreezeJudge',
+        async judge(intents, sample) {
+          const impl = intents.find((item) => item.id === 'implement')
+          if (impl?.note.includes('冻结验证') && sample.preContext.includes('plan_agreed')) {
+            return { action: 'dispatch', policyId: 'implement', agent: 'antigravity', reason: '派' }
+          }
+          return { action: 'self', policyId: null, agent: null, reason: '自做' }
+        }
+      }
+      service = await createService(passJudge)
+      const t1 = await service.route({
+        prompt: '已给作者看过的业务事件A',
+        host: 'claude',
+        inOrca: true,
+        session: 's-freeze-1',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      const t2 = await service.route({
+        prompt: '已给作者看过的业务事件B',
+        host: 'claude',
+        inOrca: true,
+        session: 's-freeze-2',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      // 启动复盘时还没有学习案例（trainingCaseIds=[], holdoutCaseIds=[]），但 t1/t2 已暴露在 worker spec 中
+      await service.startEvolveWorker({
+        agent: 'codex',
+        model: '',
+        effort: '',
+        worktree: '/tmp/worktree-a'
+      })
+      const run = service.evolve().runs[0]
+      expect(run.exposedEventIds).toEqual([t1.eventId, t2.eventId])
+      expect(run.holdoutCaseIds).toEqual([])
+      // 随后将已展示给该轮 worker 的 t1、t2 标成学习案例（甚至标 split=holdout）
+      service.saveLearningCase({
+        eventId: t1.eventId,
+        sampleSource: 'business',
+        promptSummary: '已给作者看过的业务事件A',
+        preContext: ['plan_agreed'],
+        actualAction: 'self',
+        expectedAction: 'dispatch',
+        expectedAgent: 'antigravity',
+        split: 'holdout'
+      })
+      service.saveLearningCase({
+        eventId: t2.eventId,
+        sampleSource: 'business',
+        promptSummary: '已给作者看过的业务事件B',
+        preContext: ['discussing_only'],
+        actualAction: 'self',
+        expectedAction: 'self',
+        split: 'holdout'
+      })
+      service.saveLearningCase({
+        sampleSource: 'business',
+        promptSummary: '后续补充案例C',
+        preContext: ['plan_agreed'],
+        actualAction: 'self',
+        expectedAction: 'dispatch',
+        split: 'train'
+      })
+      service.saveLearningCase({
+        sampleSource: 'business',
+        promptSummary: '后续补充案例D',
+        preContext: ['discussing_only'],
+        actualAction: 'self',
+        expectedAction: 'self',
+        split: 'train'
+      })
+
+      const proposed = service
+        .snapshot()
+        .config.intents.map((item) =>
+          item.id === 'implement' ? { ...item, note: '冻结验证' } : item
+        )
+      const { proposal } = await service.submitProposal({
+        tag: run.id,
+        summary: '尝试把已暴露给作者的事件当留出',
+        intents: proposed
+      })
+      expect(proposal.status).toBe('candidate')
+      expect(proposal.evaluation?.holdoutCases).toBe(0)
+      expect(proposal.evaluation?.blockedReasons).toContain('insufficient_holdout')
+    })
+
+    it('②c 提案改动了模型或强度（裁判未评估模型/强度效果）时，必须保留候选供人工确认而非自动生效', async () => {
+      await service.stop()
+      const judge: RouteJudge = {
+        label: 'ActionOnlyJudge',
+        async judge(intents, sample) {
+          const impl = intents.find((item) => item.id === 'implement')
+          if (impl?.note.includes('模型变更测试') && sample.preContext.includes('plan_agreed')) {
+            return { action: 'dispatch', policyId: 'implement', agent: 'antigravity', reason: '派' }
+          }
+          return { action: 'self', policyId: null, agent: null, reason: '自做' }
+        }
+      }
+      service = await createService(judge)
+      for (const item of [
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '方案已定：模块A实现',
+          preContext: ['plan_agreed' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'dispatch' as const,
+          expectedAgent: 'antigravity' as const,
+          split: 'train' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '仅讨论A',
+          preContext: ['discussing_only' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'self' as const,
+          split: 'train' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '方案已定：模块B实现',
+          preContext: ['plan_agreed' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'dispatch' as const,
+          expectedAgent: 'antigravity' as const,
+          split: 'holdout' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '仅讨论B',
+          preContext: ['discussing_only' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'self' as const,
+          split: 'holdout' as const
+        }
+      ]) {
+        service.saveLearningCase(item)
+      }
+
+      const changedModel = service
+        .snapshot()
+        .config.intents.map((item) =>
+          item.id === 'implement'
+            ? { ...item, note: '模型变更测试', model: 'gemini-4-hydrogen', effort: 'medium' }
+            : item
+        )
+      const { proposal } = await service.submitProposal({
+        tag: null,
+        summary: '同时改了条件和模型强度',
+        intents: changedModel
+      })
+      expect(proposal.status).toBe('candidate')
+      expect(proposal.evaluation?.status).toBe('blocked')
+      expect(proposal.evaluation?.blockedReasons).toContain('unverified_model_or_effort_change')
+      expect(
+        service.snapshot().config.intents.find((item) => item.id === 'implement')?.model
+      ).not.toBe('gemini-4-hydrogen')
+      // 手工采纳与回滚仍然可用
+      const afterApply = service.applyProposal(proposal.id)
+      expect(service.snapshot().config.intents.find((item) => item.id === 'implement')?.model).toBe(
+        'gemini-4-hydrogen'
+      )
+      const appliedEntry = afterApply.ledger[0]
+      expect(appliedEntry).toBeDefined()
+      service.rollback(appliedEntry.id)
+      expect(
+        service.snapshot().config.intents.find((item) => item.id === 'implement')?.model
+      ).not.toBe('gemini-4-hydrogen')
+    })
+
+    it('③a submitProposal 异步评估等待期间用户改了同一行，恢复后不得覆盖新值，必须保留候选并标冲突', async () => {
+      await service.stop()
+      let releaseJudge!: () => void
+      let judgeEntered!: () => void
+      const enteredPromise = new Promise<void>((resolve) => {
+        judgeEntered = resolve
+      })
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseJudge = resolve
+      })
+      let firstCall = true
+      const asyncJudge: RouteJudge = {
+        label: 'AsyncRaceJudge',
+        async judge(intents, sample) {
+          if (firstCall) {
+            firstCall = false
+            judgeEntered()
+            await gatePromise
+          }
+          const impl = intents.find((item) => item.id === 'implement')
+          if (impl?.note.includes('异步候选改写') && sample.preContext.includes('plan_agreed')) {
+            return { action: 'dispatch', policyId: 'implement', agent: 'antigravity', reason: '派' }
+          }
+          return { action: 'self', policyId: null, agent: null, reason: '自做' }
+        }
+      }
+      service = await createService(asyncJudge)
+      for (const item of [
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '方案已定：竞态训练例',
+          preContext: ['plan_agreed' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'dispatch' as const,
+          expectedAgent: 'antigravity' as const,
+          split: 'train' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '仅讨论：竞态训练反例',
+          preContext: ['discussing_only' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'self' as const,
+          split: 'train' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '方案已定：竞态留出例',
+          preContext: ['plan_agreed' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'dispatch' as const,
+          expectedAgent: 'antigravity' as const,
+          split: 'holdout' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '仅讨论：竞态留出反例',
+          preContext: ['discussing_only' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'self' as const,
+          split: 'holdout' as const
+        }
+      ]) {
+        service.saveLearningCase(item)
+      }
+
+      const startIntents = service.snapshot().config.intents
+      const pendingSubmit = service.submitProposal({
+        tag: null,
+        summary: '异步评估期间发生的候选提案',
+        basePolicyVersion: policyVersionOf(startIntents),
+        intents: startIntents.map((item) =>
+          item.id === 'implement' ? { ...item, note: '异步候选改写' } : item
+        )
+      })
+      await enteredPromise
+      // 在异步评估挂起期间，用户手工改了 implement 同一行
+      await service.save({
+        intents: startIntents.map((item) =>
+          item.id === 'implement' ? { ...item, note: '用户等待期间手工改的新值' } : item
+        )
+      })
+      releaseJudge()
+
+      const { proposal } = await pendingSubmit
+      expect(proposal.status).toBe('candidate')
+      expect(proposal.evaluation?.status).toBe('blocked')
+      expect(proposal.evaluation?.blockedReasons).toEqual(
+        expect.arrayContaining(['stale_evaluation', 'rule_conflict'])
+      )
+      expect(service.snapshot().config.intents.find((item) => item.id === 'implement')?.note).toBe(
+        '用户等待期间手工改的新值'
+      )
+    })
+
+    it('③b 携带旧 basePolicyVersion 且缺少可信旧基线快照时，整表提交不得拿当前配置充当基线悄悄覆盖', async () => {
+      await service.stop()
+      const judge: RouteJudge = {
+        label: 'NoBaseJudge',
+        async judge(intents, sample) {
+          const impl = intents.find((item) => item.id === 'implement')
+          if (impl?.note.includes('旧基线覆盖') && sample.preContext.includes('plan_agreed')) {
+            return { action: 'dispatch', policyId: 'implement', agent: 'antigravity', reason: '派' }
+          }
+          return { action: 'self', policyId: null, agent: null, reason: '自做' }
+        }
+      }
+      service = await createService(judge)
+      for (const item of [
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '方案已定：基线测试1',
+          preContext: ['plan_agreed' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'dispatch' as const,
+          expectedAgent: 'antigravity' as const,
+          split: 'train' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '仅讨论：基线测试2',
+          preContext: ['discussing_only' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'self' as const,
+          split: 'train' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '方案已定：基线测试3',
+          preContext: ['plan_agreed' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'dispatch' as const,
+          expectedAgent: 'antigravity' as const,
+          split: 'holdout' as const
+        },
+        {
+          sampleSource: 'business' as const,
+          promptSummary: '仅讨论：基线测试4',
+          preContext: ['discussing_only' as const],
+          actualAction: 'self' as const,
+          expectedAction: 'self' as const,
+          split: 'holdout' as const
+        }
+      ]) {
+        service.saveLearningCase(item)
+      }
+
+      const staleIntents = service.snapshot().config.intents
+      const staleVersion = policyVersionOf(staleIntents)
+      // 模拟用户已更新线上表，且服务重启或无 runBaseIntents 快照
+      await service.save({
+        intents: staleIntents.map((item) =>
+          item.id === 'implement' ? { ...item, note: '线上最新版本' } : item
+        )
+      })
+      const { proposal } = await service.submitProposal({
+        tag: null,
+        summary: '基于旧版本提交整表（无行级旧基线快照）',
+        basePolicyVersion: staleVersion,
+        intents: staleIntents.map((item) =>
+          item.id === 'implement' ? { ...item, note: '旧基线覆盖' } : item
+        )
+      })
+      expect(proposal.status).toBe('candidate')
+      expect(proposal.evaluation?.status).toBe('blocked')
+      expect(proposal.evaluation?.blockedReasons).toContain('rule_conflict')
+      expect(service.snapshot().config.intents.find((item) => item.id === 'implement')?.note).toBe(
+        '线上最新版本'
+      )
+
+      // deltas 路径未自带行级 base 且缺少可信旧快照时，同样不得拿当前配置伪装 base 悄悄覆盖
+      const implStale = staleIntents.find((item) => item.id === 'implement')!
+      const { proposal: deltaNoBase } = await service.submitProposal({
+        tag: null,
+        summary: '旧版本无 base 的 delta 提案',
+        basePolicyVersion: staleVersion,
+        deltas: [
+          {
+            op: 'update',
+            id: 'implement',
+            after: { ...implStale, note: '旧基线覆盖' }
+          }
+        ]
+      })
+      expect(deltaNoBase.status).toBe('candidate')
+      expect(deltaNoBase.evaluation?.status).toBe('blocked')
+      expect(deltaNoBase.evaluation?.blockedReasons).toContain('rule_conflict')
+      expect(service.snapshot().config.intents.find((item) => item.id === 'implement')?.note).toBe(
+        '线上最新版本'
+      )
+    })
+  })
 })

@@ -60,6 +60,7 @@ import {
   type IntentPolicyDelta,
   type IntentPreContextTag,
   type IntentProposal,
+  type IntentProposalBlockReason,
   type IntentRecordedAction,
   type IntentRouteEvent,
   type IntentRouteRequest,
@@ -708,7 +709,15 @@ export class IntentRouterService {
           {
             source: item.source === 'hook' ? 'hook' : 'command',
             intendedAction: item.followUpOf ? 'follow_up' : 'dispatch',
-            dispatched: item.status !== 'launch_failed',
+            dispatched:
+              item.status === 'launch_failed' || item.launchError
+                ? false
+                : item.status === 'running' ||
+                    item.status === 'succeeded' ||
+                    item.status === 'failed' ||
+                    item.status === 'stuck'
+                  ? true
+                  : undefined,
             agent: item.agent,
             model: item.model,
             taskId: item.taskId,
@@ -771,6 +780,18 @@ export class IntentRouterService {
         matchedBy = request.source === 'hook' ? 'tag' : 'explicit'
       } else if (request.source === 'command') {
         throw new IntentRouterError('建议编号不存在')
+      }
+    }
+
+    // 已归属的重复 taskId / dispatchId 回执优先按稳定身份幂等归属回原事件，防止同会话新消息抢占归属
+    if (!targetEvent && request.dispatched !== false && !request.launchError) {
+      const existingEventId = this.events.eventIdByOrcaRef(request.taskId, request.dispatchId)
+      if (existingEventId) {
+        const existingEvent = this.events.route(existingEventId)
+        if (existingEvent) {
+          targetEvent = existingEvent
+          matchedBy = request.taskId ? 'task_id' : 'dispatch_id'
+        }
       }
     }
 
@@ -866,14 +887,23 @@ export class IntentRouterService {
     matchedBy: IntentMatchBy
   ): boolean {
     const policyVersion = request.policyVersion || policyVersionOf(this.config.intents)
-    const hasDispatchRef = Boolean(request.taskId || request.dispatchId || request.followUpOf)
-    const dispatched =
+    const hasConcreteId = Boolean(request.taskId || request.dispatchId)
+    const dispatched: boolean | undefined =
       request.dispatched !== undefined
         ? request.dispatched
-        : request.intendedAction === 'self'
+        : request.intendedAction === 'self' || request.launchError
           ? false
-          : hasDispatchRef && !request.launchError
-    const decDedupe = `dec:${eventId}:${request.intendedAction}:${request.taskId ?? ''}:${request.dispatchId ?? ''}:${request.followUpOf ?? ''}:${request.launchError ? 'err' : 'ok'}`
+          : request.source === 'command' && hasConcreteId
+            ? true
+            : undefined
+    const stateTag = request.launchError
+      ? 'err'
+      : dispatched === true
+        ? 'ok'
+        : dispatched === false
+          ? 'no'
+          : 'unk'
+    const decDedupe = `dec:${eventId}:${request.intendedAction}:${request.taskId ?? ''}:${request.dispatchId ?? ''}:${request.followUpOf ?? ''}:${stateTag}`
     const decRes = this.events.addFeedbackChecked({
       type: 'feedback',
       id: eventId,
@@ -881,17 +911,17 @@ export class IntentRouterService {
       kind: 'decision',
       source: request.source,
       intendedAction: request.intendedAction,
-      dispatched,
+      ...(dispatched !== undefined ? { dispatched } : {}),
       matchedBy,
       policyVersion,
       ...(request.policyId ? { policyId: request.policyId } : {}),
       ...(request.agent ? { agent: request.agent } : {}),
       ...(request.model ? { model: request.model } : {}),
       ...(request.effort ? { effort: request.effort } : {}),
-      ...(request.taskId ? { taskId: request.taskId } : {}),
-      ...(request.dispatchId ? { dispatchId: request.dispatchId } : {}),
+      ...(dispatched !== false && request.taskId ? { taskId: request.taskId } : {}),
+      ...(dispatched !== false && request.dispatchId ? { dispatchId: request.dispatchId } : {}),
       ...(request.followUpOf ? { followUpOf: request.followUpOf } : {}),
-      ...(request.delivery ? { delivery: request.delivery } : {}),
+      ...(dispatched === true && request.delivery ? { delivery: request.delivery } : {}),
       ...(request.launchError ? { launchError: sanitizeText(request.launchError, 160) } : {}),
       ...(request.title || request.reason
         ? { note: sanitizeText(request.title || request.reason || '', 160) }
@@ -900,7 +930,9 @@ export class IntentRouterService {
     })
 
     let dispRes: 'added' | 'duplicate' | 'missing' = 'duplicate'
-    if (dispatched && hasDispatchRef) {
+    const recordDispatched =
+      dispatched === true && Boolean(request.taskId || request.dispatchId || request.followUpOf)
+    if (recordDispatched) {
       const dispDedupe = `disp:${eventId}:${request.taskId ?? ''}:${request.dispatchId ?? ''}:${request.followUpOf ?? ''}`
       dispRes = this.events.addFeedbackChecked({
         type: 'feedback',
@@ -922,10 +954,10 @@ export class IntentRouterService {
       })
     }
 
-    if (request.taskId || request.dispatchId) {
+    if (dispatched === true && (request.taskId || request.dispatchId)) {
       this.claimUnlinkedOrcaResult(eventId, request.taskId, request.dispatchId)
     }
-    return decRes === 'duplicate' && (!dispatched || !hasDispatchRef || dispRes === 'duplicate')
+    return decRes === 'duplicate' && (!recordDispatched || dispRes === 'duplicate')
   }
 
   /** 乱序恢复：如果 Orca 同步先观测到了未归属任务，收到受信任回执后认领其结果并移出未关联表 */
@@ -1014,21 +1046,37 @@ export class IntentRouterService {
     const run = request.tag
       ? this.evolveState.runs.find((item) => item.id === request.tag)
       : undefined
-    const currentVersion = policyVersionOf(this.config.intents)
-    const basePolicyVersion = request.basePolicyVersion || run?.basePolicyVersion || currentVersion
-    const baseIntents =
-      (run ? this.runBaseIntents.get(run.id) : undefined) ??
-      (basePolicyVersion === currentVersion ? this.config.intents : this.config.intents)
+    const evaluatedCurrentIntents = this.config.intents.map((item) => ({ ...item }))
+    const evaluatedCurrentVersion = policyVersionOf(evaluatedCurrentIntents)
+    const basePolicyVersion =
+      request.basePolicyVersion || run?.basePolicyVersion || evaluatedCurrentVersion
+    // 只有命中与 basePolicyVersion 一致的真实旧快照，或 basePolicyVersion 与当前线上一致时，才视为可信基线；
+    // 绝不拿已漂移的当前线上配置伪装成旧版本基线。
+    const runSnapshot = run ? (this.runBaseIntents.get(run.id) ?? run.baseIntents) : undefined
+    const trustedBaseIntents: IntentPolicy[] | null =
+      runSnapshot && policyVersionOf(runSnapshot) === basePolicyVersion
+        ? runSnapshot
+        : basePolicyVersion === evaluatedCurrentVersion
+          ? evaluatedCurrentIntents
+          : null
+    const rawDeltas =
+      Array.isArray(request.deltas) && request.deltas.length > 0 ? request.deltas : null
 
     let deltas: IntentPolicyDelta[]
     let intents: IntentPolicy[]
     try {
-      if (Array.isArray(request.deltas) && request.deltas.length > 0) {
-        deltas = parsePolicyDeltas(request.deltas, baseIntents)
-        intents = applyPolicyDeltas(baseIntents, deltas)
+      if (rawDeltas) {
+        deltas = parsePolicyDeltas(rawDeltas, trustedBaseIntents)
+        intents = applyPolicyDeltas(trustedBaseIntents ?? evaluatedCurrentIntents, deltas)
       } else if (Array.isArray(request.intents)) {
         intents = validatePolicies(request.intents)
-        deltas = diffPolicyDeltas(baseIntents, intents)
+        deltas = trustedBaseIntents
+          ? diffPolicyDeltas(trustedBaseIntents, intents)
+          : diffPolicyDeltas(evaluatedCurrentIntents, intents).map((delta) => {
+              const copy = { ...delta }
+              delete copy.base
+              return copy
+            })
       } else {
         throw new IntentRouterError('提案缺少 intents 或 deltas')
       }
@@ -1045,17 +1093,20 @@ export class IntentRouterService {
       intents,
       basePolicyVersion,
       deltas,
-      ...(run?.trainingCaseIds ? { trainingCaseIds: run.trainingCaseIds } : {}),
+      ...(run?.trainingCaseIds !== undefined ? { trainingCaseIds: run.trainingCaseIds } : {}),
+      ...(run?.holdoutCaseIds !== undefined ? { holdoutCaseIds: run.holdoutCaseIds } : {}),
+      ...(run?.exposedEventIds !== undefined ? { exposedEventIds: run.exposedEventIds } : {}),
       status: 'rejected'
     }
 
     const sameAsCurrent = (() => {
       try {
-        const applied = applyPolicyDeltas(this.config.intents, deltas)
+        const applied = applyPolicyDeltas(evaluatedCurrentIntents, deltas)
         return (
-          applied.length === this.config.intents.length &&
+          applied.length === evaluatedCurrentIntents.length &&
           applied.every(
-            (item, index) => intentPolicyKey(item) === intentPolicyKey(this.config.intents[index])
+            (item, index) =>
+              intentPolicyKey(item) === intentPolicyKey(evaluatedCurrentIntents[index])
           )
         )
       } catch {
@@ -1081,19 +1132,57 @@ export class IntentRouterService {
     }
 
     const evaluation = await evaluateCandidateProposal({
-      currentIntents: this.config.intents,
+      currentIntents: evaluatedCurrentIntents,
       basePolicyVersion,
       deltas,
       cases: this.evolveState.cases,
       trainingCaseIds: run?.trainingCaseIds,
+      holdoutCaseIds: run?.holdoutCaseIds,
+      exposedEventIds: run?.exposedEventIds,
       judge: this.resolveRouteJudge(),
       now: this.now()
     })
+
+    // 写入前同步重核：检查异步等待期间线上版本是否漂移、行基线是否冲突，以及整表是否缺少可信旧基线
+    const latestIntents = this.config.intents
+    const latestVersion = policyVersionOf(latestIntents)
+    const missingBaseForFullTable =
+      !rawDeltas && trustedBaseIntents === null && basePolicyVersion !== latestVersion
+    const postConflicts = detectDeltaConflicts({
+      deltas,
+      currentIntents: latestIntents,
+      basePolicyVersion,
+      currentPolicyVersion: latestVersion
+    })
+    if (
+      latestVersion !== evaluatedCurrentVersion ||
+      postConflicts.length > 0 ||
+      missingBaseForFullTable
+    ) {
+      evaluation.currentPolicyVersion = latestVersion
+      const extraConflicts = missingBaseForFullTable ? deltas.map((item) => item.id) : []
+      evaluation.conflictIds = [
+        ...new Set([...evaluation.conflictIds, ...postConflicts, ...extraConflicts])
+      ]
+      if (latestVersion !== evaluatedCurrentVersion) {
+        evaluation.blockedReasons = [
+          ...new Set<IntentProposalBlockReason>([...evaluation.blockedReasons, 'stale_evaluation'])
+        ]
+      }
+      if (postConflicts.length > 0 || missingBaseForFullTable) {
+        evaluation.blockedReasons = [
+          ...new Set<IntentProposalBlockReason>([...evaluation.blockedReasons, 'rule_conflict'])
+        ]
+      }
+      if (evaluation.status === 'passed') {
+        evaluation.status = 'blocked'
+      }
+    }
     proposal.evaluation = evaluation
 
     let entry: IntentLedgerEntry | null = null
     if (evaluation.status === 'passed') {
-      const merged = applyPolicyDeltas(this.config.intents, deltas)
+      const merged = applyPolicyDeltas(latestIntents, deltas)
       entry = this.changeIntents('rewrite', proposal.summary || '进化 worker 改写', merged, run?.id)
       proposal.status = 'applied'
     } else {
@@ -1124,20 +1213,55 @@ export class IntentRouterService {
     if (!proposal || (proposal.status !== 'candidate' && proposal.status !== 'pending')) {
       throw new IntentRouterError('候选提案不存在或已结束')
     }
-    const baseVersion = proposal.basePolicyVersion || policyVersionOf(this.config.intents)
+    const evaluatedCurrentIntents = this.config.intents.map((item) => ({ ...item }))
+    const evaluatedCurrentVersion = policyVersionOf(evaluatedCurrentIntents)
+    const baseVersion = proposal.basePolicyVersion || evaluatedCurrentVersion
     const deltas =
       proposal.deltas && proposal.deltas.length > 0
         ? proposal.deltas
-        : diffPolicyDeltas(this.config.intents, proposal.intents)
+        : baseVersion === evaluatedCurrentVersion
+          ? diffPolicyDeltas(evaluatedCurrentIntents, proposal.intents)
+          : diffPolicyDeltas(evaluatedCurrentIntents, proposal.intents).map((delta) => {
+              const copy = { ...delta }
+              delete copy.base
+              return copy
+            })
     const evaluation = await evaluateCandidateProposal({
-      currentIntents: this.config.intents,
+      currentIntents: evaluatedCurrentIntents,
       basePolicyVersion: baseVersion,
       deltas,
       cases: this.evolveState.cases,
       trainingCaseIds: proposal.trainingCaseIds,
+      holdoutCaseIds: proposal.holdoutCaseIds,
+      exposedEventIds: proposal.exposedEventIds,
       judge: this.resolveRouteJudge(),
       now: this.now()
     })
+    const latestIntents = this.config.intents
+    const latestVersion = policyVersionOf(latestIntents)
+    const postConflicts = detectDeltaConflicts({
+      deltas,
+      currentIntents: latestIntents,
+      basePolicyVersion: baseVersion,
+      currentPolicyVersion: latestVersion
+    })
+    if (latestVersion !== evaluatedCurrentVersion || postConflicts.length > 0) {
+      evaluation.currentPolicyVersion = latestVersion
+      evaluation.conflictIds = [...new Set([...evaluation.conflictIds, ...postConflicts])]
+      if (latestVersion !== evaluatedCurrentVersion) {
+        evaluation.blockedReasons = [
+          ...new Set<IntentProposalBlockReason>([...evaluation.blockedReasons, 'stale_evaluation'])
+        ]
+      }
+      if (postConflicts.length > 0) {
+        evaluation.blockedReasons = [
+          ...new Set<IntentProposalBlockReason>([...evaluation.blockedReasons, 'rule_conflict'])
+        ]
+      }
+      if (evaluation.status === 'passed') {
+        evaluation.status = 'blocked'
+      }
+    }
     proposal.deltas = deltas
     proposal.evaluation = evaluation
     this.saveEvolve()
@@ -1163,7 +1287,13 @@ export class IntentRouterService {
     const deltas =
       proposal.deltas && proposal.deltas.length > 0
         ? proposal.deltas
-        : diffPolicyDeltas(this.config.intents, proposal.intents)
+        : baseVersion === currentVersion
+          ? diffPolicyDeltas(this.config.intents, proposal.intents)
+          : diffPolicyDeltas(this.config.intents, proposal.intents).map((delta) => {
+              const copy = { ...delta }
+              delete copy.base
+              return copy
+            })
     if (deltas.length === 0) {
       proposal.status = 'rejected'
       this.saveEvolve()
@@ -1534,8 +1664,10 @@ export class IntentRouterService {
       status: 'started',
       trigger,
       basePolicyVersion,
-      ...(review.trainingCaseIds ? { trainingCaseIds: review.trainingCaseIds } : {}),
-      ...(review.holdoutCaseIds ? { holdoutCaseIds: review.holdoutCaseIds } : {})
+      baseIntents: baseIntentsSnapshot,
+      ...(review.trainingCaseIds !== undefined ? { trainingCaseIds: review.trainingCaseIds } : {}),
+      ...(review.holdoutCaseIds !== undefined ? { holdoutCaseIds: review.holdoutCaseIds } : {}),
+      ...(review.exposedEventIds !== undefined ? { exposedEventIds: review.exposedEventIds } : {})
     }
     this.runBaseIntents.set(run.id, baseIntentsSnapshot)
     this.evolveState.runs.push(run)
@@ -1597,12 +1729,16 @@ export class IntentRouterService {
     hints: string[]
     trainingCaseIds?: string[]
     holdoutCaseIds?: string[]
+    exposedEventIds?: string[]
   } {
     const hints = computeSuggestions(
       this.history(),
       (id) => this.events.feedbackOf(id),
       this.config.intents
     )
+    const routes = this.history()
+      .filter((event) => !event.skip && !event.explicit)
+      .slice(-EVOLVE_EVIDENCE_LIMIT)
     const evidence = this.evidence()
     return {
       spec: buildEvolveSpec({
@@ -1613,7 +1749,8 @@ export class IntentRouterService {
         hookPath: this.hookPath
       }),
       evidence: evidence.length,
-      hints: hints.map((item) => `${item.title}：${item.detail}`)
+      hints: hints.map((item) => `${item.title}：${item.detail}`),
+      exposedEventIds: routes.map((event) => event.id)
     }
   }
 
@@ -1627,6 +1764,7 @@ export class IntentRouterService {
     hints: string[]
     trainingCaseIds: string[]
     holdoutCaseIds: string[]
+    exposedEventIds: string[]
   }> {
     const allMessages = reviewMessages(this.history(), (id) => this.events.feedbackOf(id))
     const businessMessages = allMessages.filter((item) => item.sampleSource === 'business')
@@ -1644,8 +1782,13 @@ export class IntentRouterService {
     const holdoutEventIds = new Set(
       holdout.map((item) => item.eventId).filter((id): id is string => Boolean(id))
     )
-    const visibleMessages = shown.filter((item) => !holdoutEventIds.has(item.event.id))
-    const evidenceMessages = visibleMessages.length > 0 ? visibleMessages : shown
+    // 绝不把留出验证集事件回退塞进提案作者的输入证据；若非留出消息与训练案例都为空则直接拒绝
+    const evidenceMessages = shown.filter((item) => !holdoutEventIds.has(item.event.id))
+    if (evidenceMessages.length === 0 && training.length === 0) {
+      throw new IntentRouterError(
+        '当前真实业务消息均属于留出验证集，暂无独立可复盘的训练证据（已阻止留出集泄漏）'
+      )
+    }
 
     const reports = new Map<string, string>()
     try {
@@ -1659,20 +1802,26 @@ export class IntentRouterService {
       if (item.eventId) casesByEventId.set(item.eventId, item)
     }
     const handoverTemplates = buildHandoverTemplates(evidenceMessages, training)
-    const hints = [
-      `范围：${new Date(evidenceMessages[0].event.at).toISOString()} 起最近 ${evidenceMessages.length} 条真实业务用户消息`,
-      ...dispatchSummary(
-        dispatchWindow(evidenceMessages, evidenceMessages[0].event.at, this.now() + 1, {
-          businessOnly: true
-        }),
-        {
-          isolatedCount,
-          unknownSourceCount,
-          unlinkedCount: this.evolveState.unlinked.length,
-          holdoutCount: holdout.length
-        }
-      )
-    ]
+    const hints =
+      evidenceMessages.length > 0
+        ? [
+            `范围：${new Date(evidenceMessages[0].event.at).toISOString()} 起最近 ${evidenceMessages.length} 条真实业务用户消息`,
+            ...dispatchSummary(
+              dispatchWindow(evidenceMessages, evidenceMessages[0].event.at, this.now() + 1, {
+                businessOnly: true
+              }),
+              {
+                isolatedCount,
+                unknownSourceCount,
+                unlinkedCount: this.evolveState.unlinked.length,
+                holdoutCount: holdout.length
+              }
+            )
+          ]
+        : [
+            `范围：基于 ${training.length} 条独立训练案例复盘（已隔离 ${holdout.length} 条留出案例）`,
+            `已隔离：探针/维护 ${isolatedCount} 条，未知来源 ${unknownSourceCount} 条，未关联任务 ${this.evolveState.unlinked.length} 条`
+          ]
     return {
       spec: buildDispatchSpec({
         evolveId,
@@ -1693,7 +1842,8 @@ export class IntentRouterService {
       evidence: evidenceMessages.length,
       hints,
       trainingCaseIds: training.map((item) => item.id),
-      holdoutCaseIds: holdout.map((item) => item.id)
+      holdoutCaseIds: holdout.map((item) => item.id),
+      exposedEventIds: evidenceMessages.map((item) => item.event.id)
     }
   }
 
@@ -2292,8 +2442,11 @@ export function parseDecisionRequest(value: unknown): IntentDecisionRequest {
   return result
 }
 
-function parsePolicyDeltas(rawDeltas: unknown[], baseIntents: IntentPolicy[]): IntentPolicyDelta[] {
-  const baseById = new Map(baseIntents.map((item) => [item.id, item]))
+function parsePolicyDeltas(
+  rawDeltas: unknown[],
+  baseIntents: IntentPolicy[] | null
+): IntentPolicyDelta[] {
+  const baseById = baseIntents ? new Map(baseIntents.map((item) => [item.id, item])) : null
   const parsed: IntentPolicyDelta[] = []
   for (const item of rawDeltas) {
     if (!item || typeof item !== 'object' || Array.isArray(item))
@@ -2305,7 +2458,7 @@ function parsePolicyDeltas(rawDeltas: unknown[], baseIntents: IntentPolicy[]): I
     const id = typeof rec.id === 'string' ? rec.id.trim() : ''
     if (!id || !ORCA_ID.test(id)) throw new IntentRouterError('delta.id 无效')
     const base =
-      rec.base && typeof rec.base === 'object' ? validatePolicies([rec.base])[0] : baseById.get(id)
+      rec.base && typeof rec.base === 'object' ? validatePolicies([rec.base])[0] : baseById?.get(id)
     const after =
       rec.after && typeof rec.after === 'object' ? validatePolicies([rec.after])[0] : undefined
     if ((op === 'update' || op === 'add') && !after)

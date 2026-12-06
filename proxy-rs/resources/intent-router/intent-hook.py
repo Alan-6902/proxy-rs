@@ -308,12 +308,13 @@ def extract_response_text(response):
     if isinstance(response, str):
         return response
     if isinstance(response, dict):
-        parts = []
-        for key in ("stdout", "output", "stderr", "text", "content"):
-            val = response.get(key)
-            if isinstance(val, str) and val:
-                parts.append(val)
-        if parts:
+        shell_keys = ("stdout", "output", "stderr", "text", "content")
+        if any(key in response for key in shell_keys):
+            parts = [
+                response[key]
+                for key in shell_keys
+                if isinstance(response.get(key), str) and response[key]
+            ]
             return "\n".join(parts)
     try:
         return json.dumps(response, ensure_ascii=False)
@@ -321,56 +322,235 @@ def extract_response_text(response):
         return str(response or "")
 
 
-def parse_orca_receipt(response):
-    """解析 Orca CLI 输出中的真实 taskId / dispatchId / delivery / ok / error 字段。"""
-    text = extract_response_text(response)
-    receipt = {}
-    # 尝试解析最后一段 JSON 对象
-    for match in re.finditer(r"\{[\s\S]*\}", text):
+ORCA_SUCCESS_STATUSES = ("ready", "sent", "delivered", "reopened", "dispatched", "started", "ok", "succeeded")
+ORCA_ERROR_RE = re.compile(
+    r"\b(?:error|failed|failure|unconfirmed|unavailable|denied|not\s+found|refused|rejected|invalid|cannot|could\s+not|unable\s+to|timed\s*out|timeout|closed|aborted|inactive|forbidden|unauthorized|expired|exception|traceback|panic)\b",
+    re.I,
+)
+ORCA_HUMAN_SUCCESS_RE = re.compile(
+    r"\b(?:ready|dispatched|started|sent|delivered|reopened|created|queued)\b",
+    re.I,
+)
+
+
+def iter_json_objects(text):
+    """用标准 JSONDecoder 扫描文本中全部顶层 JSON 对象，避免跨对象贪婪匹配。"""
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(text)
+    found = []
+    while idx < length:
+        brace = text.find("{", idx)
+        if brace < 0:
+            break
         try:
-            obj = json.loads(match.group(0))
+            obj, end = decoder.raw_decode(text, brace)
         except ValueError:
+            idx = brace + 1
             continue
-        if not isinstance(obj, dict):
-            continue
-        if obj.get("ok") is False:
-            err = obj.get("error")
+        if isinstance(obj, dict):
+            found.append(obj)
+        idx = end
+    return found
+
+
+def has_explicit_tool_error(response):
+    if not isinstance(response, dict):
+        return False
+    if response.get("is_error") is True or response.get("ok") is False:
+        return True
+    for key in ("exit_code", "exitCode", "returncode", "code"):
+        val = response.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val != 0:
+            return True
+    return False
+
+
+def parse_orca_receipt(response, is_follow_up=False, follow_up_of=None):
+    """严格解析 Orca CLI 原生回执，区分 succeeded / failed / incomplete，绝不从错误文本伪造成功 ID。"""
+    text = extract_response_text(response)
+    explicit_error = has_explicit_tool_error(response)
+    objs = iter_json_objects(text)
+
+    # 优先取最后一个含 Orca 响应特征的 JSON 对象
+    orca_obj = None
+    for obj in reversed(objs):
+        if any(
+            key in obj
+            for key in (
+                "ok",
+                "result",
+                "error",
+                "outcome",
+                "failedStage",
+                "failed_stage",
+                "taskId",
+                "task_id",
+                "newTaskId",
+                "reopenedTaskId",
+                "followUpTaskId",
+                "dispatchId",
+                "dispatch_id",
+                "newDispatchId",
+                "reopenedDispatchId",
+                "followUpDispatchId",
+                "delivery",
+                "messageId",
+                "message_id",
+            )
+        ):
+            orca_obj = obj
+            break
+
+    if orca_obj is not None:
+        inner = orca_obj.get("result") if isinstance(orca_obj.get("result"), dict) else orca_obj
+        status = inner.get("status") if isinstance(inner, dict) and isinstance(inner.get("status"), str) else ""
+        orca_outcome = (
+            inner.get("outcome")
+            if isinstance(inner, dict) and isinstance(inner.get("outcome"), str)
+            else (orca_obj.get("outcome") if isinstance(orca_obj.get("outcome"), str) else "")
+        )
+        failed_stage = (
+            (inner.get("failedStage") or inner.get("failed_stage"))
+            if isinstance(inner, dict)
+            else None
+        ) or orca_obj.get("failedStage") or orca_obj.get("failed_stage")
+        inner_err = inner.get("error") if isinstance(inner, dict) else None
+        if (
+            orca_obj.get("ok") is False
+            or bool(orca_obj.get("error"))
+            or bool(inner_err)
+            or bool(failed_stage)
+            or explicit_error
+            or orca_outcome.lower() in ("failed", "error")
+            or (status and re.search(r"unconfirmed|failed|error|rejected|denied|inactive", status, re.I))
+        ):
+            err = orca_obj.get("error") or inner_err
             if isinstance(err, dict):
-                receipt["launchError"] = str(err.get("message") or err.get("code") or "orca_error")[:160]
+                detail = str(err.get("message") or err.get("code") or "orca_error")
             elif err:
-                receipt["launchError"] = str(err)[:160]
-        inner = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+                detail = str(err)
+            elif failed_stage:
+                detail = f"failedStage:{failed_stage}"
+            elif status:
+                detail = status
+            else:
+                detail = "orca_error"
+            return {"outcome": "failed", "launchError": detail[:160]}
+
+        if (
+            orca_outcome.lower() in ("outcome_unknown", "unknown")
+            or (status and re.search(r"outcome_unknown|unknown|pending_confirmation", status, re.I))
+        ):
+            return {"outcome": "incomplete"}
+
+        receipt = {}
         if isinstance(inner, dict):
-            for k in ("taskId", "task_id"):
-                if isinstance(inner.get(k), str) and inner[k]:
-                    receipt["taskId"] = inner[k]
-            if isinstance(inner.get("task"), dict) and isinstance(inner["task"].get("id"), str):
-                receipt["taskId"] = inner["task"]["id"]
-            for k in ("dispatchId", "dispatch_id"):
-                if isinstance(inner.get(k), str) and inner[k]:
-                    receipt["dispatchId"] = inner[k]
-            if isinstance(inner.get("dispatch"), dict) and isinstance(inner["dispatch"].get("id"), str):
-                receipt["dispatchId"] = inner["dispatch"]["id"]
+            for k in (
+                "taskId",
+                "task_id",
+                "newTaskId",
+                "new_task_id",
+                "reopenedTaskId",
+                "reopened_task_id",
+                "followUpTaskId",
+                "follow_up_task_id",
+            ):
+                if isinstance(inner.get(k), str) and inner[k].strip():
+                    receipt["taskId"] = inner[k].strip()
+                    break
+            if "taskId" not in receipt:
+                for nested in ("task", "followUp", "reopened"):
+                    sub = inner.get(nested)
+                    if isinstance(sub, dict):
+                        val = sub.get("taskId") or sub.get("task_id") or sub.get("id")
+                        if isinstance(val, str) and val.strip():
+                            receipt["taskId"] = val.strip()
+                            break
+
+            raw_dispatch_id = None
+            for k in (
+                "newDispatchId",
+                "new_dispatch_id",
+                "reopenedDispatchId",
+                "reopened_dispatch_id",
+                "followUpDispatchId",
+                "follow_up_dispatch_id",
+                "dispatchId",
+                "dispatch_id",
+            ):
+                if isinstance(inner.get(k), str) and inner[k].strip():
+                    raw_dispatch_id = inner[k].strip()
+                    break
+            if not raw_dispatch_id:
+                for nested in ("dispatch", "followUp", "reopened"):
+                    sub = inner.get(nested)
+                    if isinstance(sub, dict):
+                        val = sub.get("dispatchId") or sub.get("dispatch_id") or sub.get("id")
+                        if isinstance(val, str) and val.strip():
+                            raw_dispatch_id = val.strip()
+                            break
+            if raw_dispatch_id and (not is_follow_up or raw_dispatch_id != follow_up_of):
+                receipt["dispatchId"] = raw_dispatch_id
+
             delivery = inner.get("delivery")
             if isinstance(delivery, str) and delivery in DELIVERY_VALUES:
                 receipt["delivery"] = delivery
-            status = inner.get("status")
-            if isinstance(status, str) and "unconfirmed" in status:
-                receipt["launchError"] = status[:160]
-        break
+            message_id = inner.get("messageId") or inner.get("message_id")
+            if not message_id and isinstance(inner.get("message"), dict):
+                message_id = inner["message"].get("id")
+            has_message_id = isinstance(message_id, str) and bool(message_id.strip())
+            has_ok_status = (status.lower() in ORCA_SUCCESS_STATUSES if status else False) or (
+                orca_outcome.lower() in ORCA_SUCCESS_STATUSES if orca_outcome else False
+            )
+            has_ok_flag = orca_obj.get("ok") is True
 
-    if "taskId" not in receipt:
-        task_match = TASK_PATTERN.search(text)
+            if is_follow_up:
+                is_success = bool(
+                    receipt.get("delivery")
+                    or receipt.get("taskId")
+                    or receipt.get("dispatchId")
+                    or has_message_id
+                    or (has_ok_flag and has_ok_status)
+                    or (has_ok_flag and bool(raw_dispatch_id))
+                )
+            else:
+                is_success = bool(receipt.get("taskId") or receipt.get("dispatchId"))
+
+            if is_success:
+                receipt["outcome"] = "succeeded"
+                return receipt
+        return {"outcome": "incomplete"}
+
+    stripped = text.strip()
+    if not stripped:
+        if explicit_error:
+            return {"outcome": "failed", "launchError": "command_failed"}
+        return {"outcome": "incomplete"}
+
+    if explicit_error or ORCA_ERROR_RE.search(stripped):
+        return {"outcome": "failed", "launchError": stripped[:160]}
+
+    # 非 JSON 人类可读输出：必须有明确成功词，且不把 follow_up_of 原 ID 冒充为新 dispatchId
+    if ORCA_HUMAN_SUCCESS_RE.search(stripped):
+        receipt = {}
+        task_match = TASK_PATTERN.search(stripped)
         if task_match:
             receipt["taskId"] = task_match.group(0)
-    if "dispatchId" not in receipt:
-        dispatch_match = DISPATCH_PATTERN.search(text)
-        if dispatch_match:
-            receipt["dispatchId"] = dispatch_match.group(0)
-    if "launchError" not in receipt and not receipt.get("taskId") and not receipt.get("dispatchId"):
-        if re.search(r"start-unconfirmed|runtime_unavailable|runtime_access_denied|failed|error", text, re.I):
-            receipt["launchError"] = text.strip()[:160]
-    return receipt
+        for dm in DISPATCH_PATTERN.finditer(stripped):
+            cand = dm.group(0)
+            if not is_follow_up or cand != follow_up_of:
+                receipt["dispatchId"] = cand
+                break
+        if re.search(r"\breopened\b", stripped, re.I):
+            receipt["delivery"] = "reopened"
+        elif re.search(r"\bfollow[_-]?up\b", stripped, re.I):
+            receipt["delivery"] = "follow_up"
+        if is_follow_up or receipt.get("taskId") or receipt.get("dispatchId"):
+            receipt["outcome"] = "succeeded"
+            return receipt
+
+    return {"outcome": "incomplete"}
 
 
 def extract_command_text(tool_input):
@@ -410,24 +590,22 @@ def handle_post_tool(event, host="claude"):
 
     tag_match = TAG_PATTERN.search(command)
     flags = parse_cli_flags(command)
-    receipt = parse_orca_receipt(response)
     follow_up_of = flags.get("--retry-of") or (dispatch_target.group(1) if dispatch_target else None)
-    intended_action = "follow_up" if follow_up_of else "dispatch"
+    is_follow_up = bool(follow_up_of)
+    intended_action = "follow_up" if is_follow_up else "dispatch"
+    receipt = parse_orca_receipt(response, is_follow_up=is_follow_up, follow_up_of=follow_up_of)
+    outcome = receipt.get("outcome", "incomplete")
 
-    # 若是 send --to dispatch:<id> 且输出没产生新 dispatchId，至少保留 followUpOf；不要把命令里的 --to 误当新 taskId
-    if dispatch_target and receipt.get("dispatchId") == dispatch_target.group(1) and "taskId" not in receipt:
-        pass
-
-    has_ref = bool(receipt.get("taskId") or receipt.get("dispatchId") or follow_up_of)
-    dispatched = has_ref and not (receipt.get("launchError") and not receipt.get("taskId") and not receipt.get("dispatchId"))
-
-    # 有 [ir:id] 且非续发时保持兼容，也同时走 /v1/decision 记录完整决策意向与元数据
+    # 严格三态：只有匹配原生成功回执才记 dispatched=True；失败记 False+launchError；空或不完整回执省略 dispatched（保持未知）
     payload = {
         "source": "hook",
         "intendedAction": intended_action,
-        "dispatched": dispatched,
         "host": host if host in HOSTS else "unknown",
     }
+    if outcome == "succeeded":
+        payload["dispatched"] = True
+    elif outcome == "failed":
+        payload["dispatched"] = False
     if tag_match:
         payload["id"] = tag_match.group(1)
     session = session_of(event)
@@ -451,19 +629,19 @@ def handle_post_tool(event, host="claude"):
     title = flags.get("--task-title") or flags.get("--subject")
     if title:
         payload["title"] = title
-    if receipt.get("taskId"):
-        payload["taskId"] = receipt["taskId"]
-    if receipt.get("dispatchId"):
-        payload["dispatchId"] = receipt["dispatchId"]
+    if outcome == "succeeded":
+        if receipt.get("taskId"):
+            payload["taskId"] = receipt["taskId"]
+        if receipt.get("dispatchId"):
+            payload["dispatchId"] = receipt["dispatchId"]
+        if receipt.get("delivery"):
+            payload["delivery"] = receipt["delivery"]
     if follow_up_of:
         payload["followUpOf"] = follow_up_of
-    if receipt.get("delivery"):
-        payload["delivery"] = receipt["delivery"]
-    if receipt.get("launchError"):
+    if outcome == "failed" and receipt.get("launchError"):
         payload["launchError"] = receipt["launchError"]
 
-    if payload.get("taskId") or payload.get("dispatchId") or payload.get("followUpOf") or payload.get("launchError"):
-        post_json(DECISION_PATH, payload, COMMAND_TIMEOUT_MS)
+    post_json(DECISION_PATH, payload, COMMAND_TIMEOUT_MS)
 
 
 def option(args, name):
@@ -525,10 +703,10 @@ def command_decision(args):
     pane = orca_pane_env()
     if pane:
         payload["pane"] = pane
-    if intended == "self":
+    if intended == "self" or payload.get("launchError"):
         payload["dispatched"] = False
-    elif payload.get("taskId") or payload.get("dispatchId") or payload.get("followUpOf"):
-        payload["dispatched"] = not bool(payload.get("launchError"))
+    elif payload.get("taskId") or payload.get("dispatchId"):
+        payload["dispatched"] = True
     result = post_json(DECISION_PATH, payload, COMMAND_TIMEOUT_MS)
     print(
         f"已记录决策：{intended}（归属={result.get('attribution')}，方式={result.get('matchedBy')}"

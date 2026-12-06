@@ -147,6 +147,34 @@ export function isEligibleRoutingCase(item: IntentLearningCase): boolean {
   return Boolean(item.promptSummary.trim())
 }
 
+/** 检出改动了 model 或 effort 的策略行：现有离线裁判只评估动作/策略行/执行者，未评估模型与强度效果 */
+export function unverifiedModelOrEffortIds(
+  deltas: IntentPolicyDelta[],
+  currentIntents: IntentPolicy[]
+): string[] {
+  const currentById = new Map(currentIntents.map((item) => [item.id, item]))
+  const changed: string[] = []
+  for (const delta of deltas) {
+    if (delta.op === 'add') {
+      if (delta.after && (delta.after.model.trim() || delta.after.effort.trim())) {
+        changed.push(delta.id)
+      }
+      continue
+    }
+    if (delta.op === 'update' && delta.after) {
+      const ref = delta.base ?? currentById.get(delta.id)
+      const baseModel = (ref?.model ?? '').trim()
+      const baseEffort = (ref?.effort ?? '').trim()
+      const nextModel = delta.after.model.trim()
+      const nextEffort = delta.after.effort.trim()
+      if (baseModel !== nextModel || baseEffort !== nextEffort) {
+        changed.push(delta.id)
+      }
+    }
+  }
+  return [...new Set(changed)]
+}
+
 /** 确定性划分训练集与留出验证集：优先保留显式 split=holdout，其次按时间留出尾部约 30%（至少 2 条） */
 export function partitionLearningCases(cases: IntentLearningCase[]): {
   training: IntentLearningCase[]
@@ -194,23 +222,55 @@ interface ExpandedEvalItem {
   expectedPolicyId: string | null
 }
 
+export interface FrozenSplitContext {
+  trainingCaseIds?: string[]
+  holdoutCaseIds?: string[]
+  exposedEventIds?: string[]
+}
+
 function expandEvalCases(
   cases: IntentLearningCase[],
-  trainingCaseIds?: string[]
+  frozen?: FrozenSplitContext
 ): { items: ExpandedEvalItem[]; hasTrustedExpectations: boolean } {
   const eligible = cases.filter(isEligibleRoutingCase)
   const hasTrustedExpectations = eligible.length > 0
   if (!eligible.length) return { items: [], hasTrustedExpectations: false }
 
-  const trainingSet = trainingCaseIds?.length ? new Set(trainingCaseIds) : null
-  const partitioned = trainingSet ? null : partitionLearningCases(eligible)
-  const holdoutSet = trainingSet
-    ? new Set(
+  const hasFrozenContext = Boolean(
+    frozen &&
+    (frozen.trainingCaseIds !== undefined ||
+      frozen.holdoutCaseIds !== undefined ||
+      frozen.exposedEventIds !== undefined)
+  )
+
+  let holdoutSet: Set<string>
+  if (hasFrozenContext) {
+    // 严格以该轮冻结的训练/留出依据为准：任何交给提案作者的案例或事件绝不可被重划为该轮留出
+    const trained = new Set(frozen?.trainingCaseIds ?? [])
+    const exposedEvents = new Set(frozen?.exposedEventIds ?? [])
+    if (frozen?.holdoutCaseIds !== undefined) {
+      const frozenHoldout = new Set(frozen.holdoutCaseIds)
+      holdoutSet = new Set(
         eligible
-          .filter((item) => item.split === 'holdout' || !trainingSet.has(item.id))
+          .filter(
+            (item) =>
+              frozenHoldout.has(item.id) &&
+              !trained.has(item.id) &&
+              !(item.eventId && exposedEvents.has(item.eventId))
+          )
           .map((item) => item.id)
       )
-    : new Set((partitioned?.holdout ?? []).map((item) => item.id))
+    } else {
+      const unexposed = eligible.filter(
+        (item) => !trained.has(item.id) && !(item.eventId && exposedEvents.has(item.eventId))
+      )
+      const partitioned = partitionLearningCases(unexposed)
+      holdoutSet = new Set(partitioned.holdout.map((item) => item.id))
+    }
+  } else {
+    const partitioned = partitionLearningCases(eligible)
+    holdoutSet = new Set(partitioned.holdout.map((item) => item.id))
+  }
 
   const items: ExpandedEvalItem[] = []
   for (const item of eligible) {
@@ -386,10 +446,22 @@ export async function evaluateCandidateProposal(options: {
   deltas: IntentPolicyDelta[]
   cases: IntentLearningCase[]
   trainingCaseIds?: string[]
+  holdoutCaseIds?: string[]
+  exposedEventIds?: string[]
   judge: RouteJudge | null
   now: number
 }): Promise<IntentProposalEvaluation> {
-  const { currentIntents, basePolicyVersion, deltas, cases, trainingCaseIds, judge, now } = options
+  const {
+    currentIntents,
+    basePolicyVersion,
+    deltas,
+    cases,
+    trainingCaseIds,
+    holdoutCaseIds,
+    exposedEventIds,
+    judge,
+    now
+  } = options
   const currentPolicyVersion = policyVersionOf(currentIntents)
   const conflictIds = detectDeltaConflicts({
     deltas,
@@ -397,14 +469,20 @@ export async function evaluateCandidateProposal(options: {
     basePolicyVersion,
     currentPolicyVersion
   })
-  const { items, hasTrustedExpectations } = expandEvalCases(cases, trainingCaseIds)
+  const frozen =
+    trainingCaseIds !== undefined || holdoutCaseIds !== undefined || exposedEventIds !== undefined
+      ? { trainingCaseIds, holdoutCaseIds, exposedEventIds }
+      : undefined
+  const { items, hasTrustedExpectations } = expandEvalCases(cases, frozen)
   const holdoutItems = items.filter((item) => item.isHoldout)
   const noDispatchItems = items.filter(
     (item) => item.expectedAction === 'self' || item.isCounterExample
   )
+  const unverifiedModelEffort = unverifiedModelOrEffortIds(deltas, currentIntents)
 
   const blockedReasons: IntentProposalBlockReason[] = []
   if (conflictIds.length > 0) blockedReasons.push('rule_conflict')
+  if (unverifiedModelEffort.length > 0) blockedReasons.push('unverified_model_or_effort_change')
   if (!hasTrustedExpectations) blockedReasons.push('no_trusted_expectations')
   if (items.length < CANDIDATE_MIN_TOTAL_CASES) blockedReasons.push('insufficient_cases')
   if (holdoutItems.length < CANDIDATE_MIN_HOLDOUT_CASES) blockedReasons.push('insufficient_holdout')
@@ -475,36 +553,63 @@ export async function evaluateCandidateProposal(options: {
   let unknown = 0
   let holdoutImproved = 0
   let holdoutRegressed = 0
+  let holdoutUnknown = 0
+  let holdoutEvaluated = 0
+  let protectedUnknown = 0
+  let protectedEvaluated = 0
   let judgeFailures = 0
 
   for (const item of items) {
     let oldDecision: IntentEvalDecisionSnapshot
     let candidateDecision: IntentEvalDecisionSnapshot
+    let callFailed = false
     try {
       oldDecision = await judge.judge(currentIntents, item.sample)
       candidateDecision = await judge.judge(candidateIntents, item.sample)
     } catch {
+      callFailed = true
       judgeFailures++
       oldDecision = { action: 'unknown', policyId: null, agent: null, reason: '裁判调用失败' }
       candidateDecision = { action: 'unknown', policyId: null, agent: null, reason: '裁判调用失败' }
     }
+    const isProtected = item.expectedAction === 'self' || item.isCounterExample
     const verdict = classifyVerdict(item, oldDecision, candidateDecision)
     if (verdict === 'improved') {
       improved++
-      if (item.isHoldout) holdoutImproved++
+      if (item.isHoldout) {
+        holdoutImproved++
+        holdoutEvaluated++
+      }
+      if (isProtected) protectedEvaluated++
     } else if (verdict === 'regressed') {
       regressed++
-      if (item.isHoldout) holdoutRegressed++
+      if (item.isHoldout) {
+        holdoutRegressed++
+        holdoutEvaluated++
+      }
+      if (isProtected) protectedEvaluated++
     } else if (verdict === 'counter_example_violated') {
       counterExampleViolations++
       regressed++
-      if (item.isHoldout) holdoutRegressed++
+      if (item.isHoldout) {
+        holdoutRegressed++
+        holdoutEvaluated++
+      }
+      if (isProtected) protectedEvaluated++
     } else if (verdict === 'unchanged_pass') {
       unchangedPass++
+      if (item.isHoldout) holdoutEvaluated++
+      if (isProtected) protectedEvaluated++
     } else if (verdict === 'unchanged_fail') {
       unchangedFail++
+      if (item.isHoldout) holdoutEvaluated++
+      if (isProtected) protectedEvaluated++
     } else {
       unknown++
+      if (item.isHoldout || callFailed) {
+        if (item.isHoldout) holdoutUnknown++
+      }
+      if (isProtected) protectedUnknown++
     }
     evalCases.push({
       caseId: item.caseId,
@@ -546,9 +651,20 @@ export async function evaluateCandidateProposal(options: {
     }
   }
 
+  if (judgeFailures > 0) blockedReasons.push('judge_failed')
+  if (protectedUnknown > 0 || holdoutUnknown > 0) {
+    blockedReasons.push('unscored_holdout_or_counter')
+  }
+  if (holdoutEvaluated < CANDIDATE_MIN_HOLDOUT_CASES) {
+    blockedReasons.push('insufficient_holdout')
+  }
+  if (protectedEvaluated < CANDIDATE_MIN_NO_DISPATCH_CASES) {
+    blockedReasons.push('missing_no_dispatch_protection')
+  }
   if (counterExampleViolations > 0) blockedReasons.push('counter_example_regression')
   if (regressed > 0) blockedReasons.push('regression')
   if (improved === 0) blockedReasons.push('no_improvement')
+  else if (holdoutImproved === 0) blockedReasons.push('no_holdout_improvement')
 
   const uniqueBlocked = [...new Set(blockedReasons)]
   return {

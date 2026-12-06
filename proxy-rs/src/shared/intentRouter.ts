@@ -789,13 +789,17 @@ export type IntentProposalBlockReason =
   | 'no_judge_model'
   | 'judge_failed'
   | 'rule_conflict'
+  | 'stale_evaluation'
   | 'insufficient_cases'
   | 'insufficient_holdout'
   | 'no_trusted_expectations'
   | 'missing_no_dispatch_protection'
+  | 'unscored_holdout_or_counter'
   | 'counter_example_regression'
   | 'regression'
   | 'no_improvement'
+  | 'no_holdout_improvement'
+  | 'unverified_model_or_effort_change'
 
 export interface IntentProposalEvaluation {
   evaluatedAt: number
@@ -985,6 +989,10 @@ export interface IntentProposal {
   deltas?: IntentPolicyDelta[]
   /** 本次复盘给提案作者看过（参与改规则）的案例 id */
   trainingCaseIds?: string[]
+  /** 本次复盘冻结的独立留出验证案例 id */
+  holdoutCaseIds?: string[]
+  /** 本次复盘暴露给提案作者的消息事件 id（不得再算作该轮留出） */
+  exposedEventIds?: string[]
   /** 独立离线评估结果 */
   evaluation?: IntentProposalEvaluation
   /** candidate：保留为候选等待验证或人工确认；applied：已生效；rejected：无差异或已舍弃；pending：旧记录 */
@@ -1051,10 +1059,14 @@ export interface IntentEvolveRun {
   trigger?: IntentEvolveTrigger
   /** 复盘发起时的策略表版本指纹 */
   basePolicyVersion?: string
+  /** 复盘发起时的策略表基线快照（供重启后精确行级冲突校验） */
+  baseIntents?: IntentPolicy[]
   /** 本次复盘放进证据里的学习案例 id（留出集排除在外） */
   trainingCaseIds?: string[]
   /** 为本次复盘留出的验证集案例 id */
   holdoutCaseIds?: string[]
+  /** 本次复盘暴露给 worker 的真实业务消息事件 id（不可被重划为该轮留出） */
+  exposedEventIds?: string[]
   /** worker 的 worker_done 回报（标题 + 正文），从 Orca 同步回来 */
   report?: string
 }

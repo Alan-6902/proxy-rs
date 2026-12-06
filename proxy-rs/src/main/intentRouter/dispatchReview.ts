@@ -307,16 +307,17 @@ export function reviewMessages(
       signal = 'retry'
     }
 
+    const realDecisions = decisions.filter((item) => item.dispatched !== false && !item.launchError)
     const taskIds = [
       ...new Set(
-        [...dispatches, ...decisions]
+        [...dispatches, ...realDecisions]
           .map((item) => item.taskId)
           .filter((value): value is string => Boolean(value))
       )
     ]
     const dispatchIds = [
       ...new Set(
-        [...dispatches, ...decisions]
+        [...dispatches, ...realDecisions]
           .map((item) => item.dispatchId)
           .filter((value): value is string => Boolean(value))
       )
@@ -325,11 +326,7 @@ export function reviewMessages(
       [...decisions, ...dispatches].reverse().find((item) => item.followUpOf)?.followUpOf ?? null
 
     const hasRealDispatch =
-      dispatches.length > 0 ||
-      decisions.some(
-        (item) =>
-          item.dispatched === true && Boolean(item.taskId || item.dispatchId || item.followUpOf)
-      )
+      dispatches.length > 0 || decisions.some((item) => item.dispatched === true)
     const hasExplicitNonDispatch =
       decisions.some((item) => item.dispatched === false) ||
       (named === 'self' && !hasRealDispatch) ||

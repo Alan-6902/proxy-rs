@@ -25,6 +25,7 @@ import {
   INTENT_ROUTER_TOKEN_FILE,
   INTENT_ROUTER_TOKEN_HEADER,
   INTENT_ROUTE_CONTEXT_CHARS,
+  intentPolicyKey,
   isEvolveRunActive,
   type IntentAdvice,
   type IntentAgent,
@@ -174,12 +175,6 @@ function writePrivate(file: string, content: string, mode = 0o600): void {
 
 function newId(): string {
   return randomBytes(EVENT_ID_BYTES).toString('hex')
-}
-
-/** 比较策略是否变化用的规范化键：按键名排序，不受对象属性顺序影响 */
-function policyKey(policy: IntentPolicy | undefined): string {
-  if (!policy) return ''
-  return JSON.stringify(Object.entries(policy).sort(([a], [b]) => a.localeCompare(b)))
 }
 
 export interface IntentFeedbackRequest {
@@ -621,10 +616,10 @@ export class IntentRouterService {
       intents,
       status: 'rejected'
     }
-    const currentById = new Map(this.config.intents.map((item) => [item.id, policyKey(item)]))
+    const currentById = new Map(this.config.intents.map((item) => [item.id, intentPolicyKey(item)]))
     const differs =
       intents.length !== currentById.size ||
-      intents.some((item) => currentById.get(item.id) !== policyKey(item))
+      intents.some((item) => currentById.get(item.id) !== intentPolicyKey(item))
     const entry = differs
       ? this.changeIntents('rewrite', proposal.summary || '进化 worker 改写', intents, run?.id)
       : null
@@ -790,7 +785,7 @@ export class IntentRouterService {
     const beforeById = new Map(before.map((item) => [item.id, item]))
     const afterById = new Map(this.config.intents.map((item) => [item.id, item]))
     const ids = [...new Set([...beforeById.keys(), ...afterById.keys()])].filter(
-      (id) => policyKey(beforeById.get(id)) !== policyKey(afterById.get(id))
+      (id) => intentPolicyKey(beforeById.get(id)) !== intentPolicyKey(afterById.get(id))
     )
     const entry: IntentLedgerEntry = {
       id: newId(),

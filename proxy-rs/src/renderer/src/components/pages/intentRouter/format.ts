@@ -1,4 +1,7 @@
-import type { IntentRouterSnapshot } from '../../../../../shared/intentRouter'
+import type {
+  IntentRouterConfigView,
+  IntentRouterSnapshot
+} from '../../../../../shared/intentRouter'
 
 export type Translate = (key: string, params?: Record<string, string | number>) => string
 
@@ -12,6 +15,34 @@ export function time(at: number): string {
 
 export function dateTime(at: number): string {
   return new Date(at).toLocaleString()
+}
+
+/**
+ * 把定时刷新拿到的快照并进页面：状态和最近记录每次都换；策略表在后台改过（进化 worker 提案、回滚）才换。
+ * 其余配置不动、引用不变，各页签没保存的表单草稿不受影响。
+ */
+export function mergeRefreshedSnapshot(
+  current: IntentRouterSnapshot,
+  fresh: IntentRouterSnapshot
+): IntentRouterSnapshot {
+  const intentsChanged =
+    JSON.stringify(current.config.intents) !== JSON.stringify(fresh.config.intents)
+  return {
+    ...current,
+    status: fresh.status,
+    recent: fresh.recent,
+    ...(intentsChanged ? { config: { ...current.config, intents: fresh.config.intents } } : {})
+  }
+}
+
+/** 两版配置除了策略表以外是不是同一份（连引用都没变）：mergeRefreshedSnapshot 只换策略表时成立 */
+export function sameExceptIntents(
+  previous: IntentRouterConfigView,
+  next: IntentRouterConfigView
+): boolean {
+  return (Object.keys(next) as (keyof IntentRouterConfigView)[]).every(
+    (key) => key === 'intents' || previous[key] === next[key]
+  )
 }
 
 /** 最近识别有新记录时变化的版本号：用来触发统计刷新 */

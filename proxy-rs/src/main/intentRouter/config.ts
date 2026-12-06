@@ -22,6 +22,7 @@ import {
   type IntentRouterConfigInput,
   type IntentRouterConfigView,
   type IntentTestCase,
+  mergeIntentEdits,
   orcaCanDispatchEffort
 } from '../../shared/intentRouter'
 
@@ -223,7 +224,16 @@ export function mergeIntentConfig(
       '模型 id'
     )
   }
-  if (input.intents !== undefined) next.intents = validatePolicies(input.intents)
+  if (input.intents !== undefined) {
+    const mine = validatePolicies(input.intents)
+    // 页面带了它依据的那一版：只收它动过的行，后台（进化 worker、回滚）刚改的行不被旧表盖回去
+    next.intents =
+      input.intentsBase === undefined
+        ? mine
+        : validatePolicies(
+            mergeIntentEdits(validatePolicies(input.intentsBase), mine, current.intents)
+          )
+  }
   if (input.testCases !== undefined)
     next.testCases = list<IntentTestCase>(input.testCases, 'testCases').map(testCase)
   if (input.activeModelId !== undefined) {

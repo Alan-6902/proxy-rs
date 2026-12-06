@@ -331,8 +331,59 @@ export interface IntentRouterConfigView extends IntentRouterSettings {
 export interface IntentRouterConfigInput extends Partial<IntentRouterSettings> {
   models?: IntentModelEndpointInput[]
   intents?: IntentPolicy[]
+  /**
+   * 页面改 intents 时依据的那一版策略表。带上后只收页面相对这一版动过的行，其余保持后台现在的值：
+   * 页面手里的表可能已经旧了（进化 worker 刚改过）。不带则整表替换。
+   */
+  intentsBase?: IntentPolicy[]
   testCases?: IntentTestCase[]
   examples?: IntentExample[]
+}
+
+/** 比较两条策略是否相同用的键：不受属性顺序、首尾空白、dispatchSmall 写 false 还是不写的影响 */
+export function intentPolicyKey(policy: IntentPolicy | undefined): string {
+  if (!policy) return ''
+  return JSON.stringify(
+    Object.entries(policy)
+      .filter(([, value]) => value !== undefined && value !== false)
+      .map(([key, value]): [string, unknown] => [
+        key,
+        typeof value === 'string' ? value.trim() : value
+      ])
+      .sort(([a], [b]) => a.localeCompare(b))
+  )
+}
+
+/**
+ * 把页面上的策略表 mine 并到后台现在的 theirs 上，base 是页面动手前拿到的那一版。
+ * 页面相对 base 动过的行（含增删）用页面的，其余用后台的；顺序谁动过用谁的，都动过用页面的。
+ * 后台没变时结果就是 mine，页面没动时结果等同 theirs。
+ */
+export function mergeIntentEdits(
+  base: IntentPolicy[],
+  mine: IntentPolicy[],
+  theirs: IntentPolicy[]
+): IntentPolicy[] {
+  const byId = (items: IntentPolicy[]): Map<string, IntentPolicy> =>
+    new Map(items.map((item) => [item.id, item]))
+  const [baseById, mineById, theirsById] = [byId(base), byId(mine), byId(theirs)]
+  const pick = (id: string): IntentPolicy | undefined => {
+    const baseKey = intentPolicyKey(baseById.get(id))
+    const own = mineById.get(id)
+    if (intentPolicyKey(own) !== baseKey) return own
+    const latest = theirsById.get(id)
+    return intentPolicyKey(latest) !== baseKey ? latest : own
+  }
+  const order = (items: IntentPolicy[]): string => items.map((item) => item.id).join('\n')
+  const followTheirs = order(mine) === order(base) && order(theirs) !== order(base)
+  const [first, rest] = followTheirs ? [theirs, mine] : [mine, theirs]
+  const merged = [...new Set([...first, ...rest].map((item) => item.id))]
+    .map(pick)
+    .filter((item): item is IntentPolicy => item !== undefined)
+  // 没有变化时返回 mine 本身：页面据此知道草稿不用换
+  return merged.length === mine.length && merged.every((item, index) => item === mine[index])
+    ? mine
+    : merged
 }
 
 export interface IntentClassification {

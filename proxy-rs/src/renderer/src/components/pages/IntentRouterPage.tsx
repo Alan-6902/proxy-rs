@@ -13,6 +13,7 @@ import {
   INTENT_PROTOCOLS,
   INTENT_ROUTER_BENCH_MAX_REPEAT,
   INTENT_ROUTER_REFRESH_MS,
+  mergeIntentEdits,
   type IntentAgent,
   type IntentBenchModelResult,
   type IntentBenchProgress,
@@ -33,7 +34,13 @@ import {
 } from '../../../../shared/intentRouter'
 import { EvolveTab } from './intentRouter/IntentRouterEvolve'
 import { RecentPanel, StatsPanel } from './intentRouter/IntentRouterStats'
-import { ms, recentVersion, type Translate } from './intentRouter/format'
+import {
+  mergeRefreshedSnapshot,
+  ms,
+  recentVersion,
+  sameExceptIntents,
+  type Translate
+} from './intentRouter/format'
 import { AgentCatalogContext, useAgentCatalogs } from './intentRouter/agentCatalog'
 import { AgentCatalogRefresh, ModelPicker, Section } from './intentRouter/parts'
 
@@ -147,7 +154,13 @@ function ServiceTab({
   const { config, status } = snapshot
   const [draft, setDraft] = useState<IntentRouterSettings>(config)
   const [copied, setCopied] = useState<string | null>(null)
-  useEffect(() => setDraft(config), [config])
+  const configRef = useRef(config)
+  useEffect(() => {
+    const previous = configRef.current
+    configRef.current = config
+    // 定时刷新只换了策略表时不重置：这里还没保存的输入要留着
+    if (!sameExceptIntents(previous, config)) setDraft(config)
+  }, [config])
   const set = <K extends keyof IntentRouterSettings>(
     key: K,
     value: IntentRouterSettings[K]
@@ -948,8 +961,10 @@ function PoliciesTab({
 }): React.JSX.Element {
   const [draft, setDraft] = useState<IntentPolicy[]>(snapshot.config.intents)
   const [saveState, setSaveState] = useState<PoliciesSaveState>({ status: 'idle' })
+  // 草稿以 draftRef 为准，baseRef 是它依据的那一版后台策略表，两者只在 edit / rebase 里同步改：
+  // 保存结果和定时刷新会在两次渲染之间换草稿，保存时带出去的两份必须配套
   const draftRef = useRef(draft)
-  draftRef.current = draft
+  const baseRef = useRef(snapshot.config.intents)
   const onSaveRef = useRef(onSave)
   onSaveRef.current = onSave
 
@@ -957,9 +972,24 @@ function PoliciesTab({
   const lastServerKeyRef = useRef(initialKey)
   const lastSubmittedKeyRef = useRef(initialKey)
   const inFlightRef = useRef(false)
-  const queuedDraftRef = useRef<IntentPolicy[] | null>(null)
+  const queuedRef = useRef(false)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
+
+  const edit = useCallback((next: IntentPolicy[]): void => {
+    draftRef.current = next
+    if (mountedRef.current) setDraft(next)
+  }, [])
+
+  /** 后台策略表到了新的一版 server：草稿相对 base 动过的行留着，其余跟 server */
+  const rebase = useCallback(
+    (base: IntentPolicy[], server: IntentPolicy[]): void => {
+      edit(mergeIntentEdits(base, draftRef.current, server))
+      baseRef.current = server
+      lastServerKeyRef.current = JSON.stringify(server)
+    },
+    [edit]
+  )
 
   // 放在防抖 effect 之前：切换页签卸载时把尚未发出的防抖改动顺手落盘
   useEffect(() => {
@@ -976,23 +1006,33 @@ function PoliciesTab({
           latestKey !== lastSubmittedKeyRef.current &&
           latestKey !== lastServerKeyRef.current
         ) {
-          void onSaveRef.current({ intents: latest })
+          void onSaveRef.current({ intents: latest, intentsBase: baseRef.current })
         }
       }
     }
   }, [])
 
-  // 只在服务端值与最近一次已保存/同步的服务端值不同时回写，避免保存回写打断正在输入的内容
-  useEffect(() => {
-    const incomingKey = JSON.stringify(snapshot.config.intents)
-    if (incomingKey === lastServerKeyRef.current) return
-    lastServerKeyRef.current = incomingKey
-    lastSubmittedKeyRef.current = incomingKey
-    setDraft(snapshot.config.intents)
-    setSaveState({ status: 'idle' })
-  }, [snapshot.config.intents])
+  const serverRef = useRef(snapshot.config.intents)
+  serverRef.current = snapshot.config.intents
 
-  const persist = useCallback(async (payload: IntentPolicy[]): Promise<void> => {
+  /** 页面快照里后台的策略表到了新的一版（进化 worker 提案、回滚）就并进草稿；返回并了没有 */
+  const sync = useCallback((): boolean => {
+    // 保存在途时分不清这一版含不含刚提交的内容，先不并：存成了 persist 按保存结果并，没存成它再调一次这里
+    if (inFlightRef.current) return false
+    const incomingKey = JSON.stringify(serverRef.current)
+    if (incomingKey === lastServerKeyRef.current) return false
+    rebase(baseRef.current, serverRef.current)
+    lastSubmittedKeyRef.current = incomingKey
+    return true
+  }, [rebase])
+
+  // 只在后台的值和最近一次保存、同步到的不同时才动草稿，保存回写不打断正在输入的内容
+  useEffect(() => {
+    if (sync()) setSaveState({ status: 'idle' })
+  }, [snapshot.config.intents, sync])
+
+  const persist = useCallback(async (): Promise<void> => {
+    const payload = draftRef.current
     const sentKey = JSON.stringify(payload)
     if (sentKey === lastSubmittedKeyRef.current || sentKey === lastServerKeyRef.current) {
       if (mountedRef.current)
@@ -1000,27 +1040,34 @@ function PoliciesTab({
       return
     }
     if (inFlightRef.current) {
-      queuedDraftRef.current = payload
+      queuedRef.current = true
       return
     }
     inFlightRef.current = true
     if (mountedRef.current) setSaveState({ status: 'saving' })
+    let saved = false
     try {
-      const result = await onSaveRef.current({ intents: payload })
+      const result = await onSaveRef.current({ intents: payload, intentsBase: baseRef.current })
       if (!result.success) {
         if (mountedRef.current) setSaveState({ status: 'error', message: result.error })
         return
       }
+      saved = true
       lastSubmittedKeyRef.current = sentKey
-      lastServerKeyRef.current = JSON.stringify(result.data.config.intents)
+      // 主进程可能把后台刚改的行并了进来：这次提交之后没再动的行跟上去
+      rebase(payload, result.data.config.intents)
       if (mountedRef.current) setSaveState({ status: 'saved' })
     } finally {
       inFlightRef.current = false
-      const queued = queuedDraftRef.current
-      queuedDraftRef.current = null
-      if (queued) void persist(queued)
+      const queued = queuedRef.current
+      queuedRef.current = false
+      // 没存成：在途时到的后台新版本当时没并，这里补上
+      if (!saved) sync()
+      // 存成了按最新草稿再核一次：在途时把某行改回提交前的值不会排队（那时草稿和旧的后台一致），
+      // 可后台已经是提交的那一版。防抖还在计时说明用户还在改，等它到期，不抢着存
+      if (queued || (saved && !timerRef.current)) void persist()
     }
-  }, [])
+  }, [rebase, sync])
 
   useEffect(() => {
     const currentKey = JSON.stringify(draft)
@@ -1035,7 +1082,7 @@ function PoliciesTab({
     if (timerRef.current) clearTimeout(timerRef.current)
     timerRef.current = setTimeout(() => {
       timerRef.current = null
-      void persist(draft)
+      void persist()
     }, POLICIES_AUTOSAVE_DEBOUNCE_MS)
     return () => {
       if (timerRef.current) {
@@ -1047,7 +1094,7 @@ function PoliciesTab({
 
   // 按 id 改：拖动排序后下标会变
   const update = (id: string, patch: Partial<IntentPolicy>): void =>
-    setDraft((current) => current.map((item) => (item.id === id ? { ...item, ...patch } : item)))
+    edit(draftRef.current.map((item) => (item.id === id ? { ...item, ...patch } : item)))
   return (
     <Section
       title={s('tabPolicies')}
@@ -1058,7 +1105,7 @@ function PoliciesTab({
           <Button
             size="sm"
             variant="outline"
-            onClick={() => setDraft(DEFAULT_INTENTS.map((item) => ({ ...item })))}
+            onClick={() => edit(DEFAULT_INTENTS.map((item) => ({ ...item })))}
           >
             {s('restoreDefaults')}
           </Button>
@@ -1088,7 +1135,7 @@ function PoliciesTab({
         </span>
         <span>{s('colNote')}</span>
       </div>
-      <Reorder.Group axis="y" values={draft} onReorder={setDraft} className="space-y-3">
+      <Reorder.Group axis="y" values={draft} onReorder={edit} className="space-y-3">
         {draft.map((item, index) => (
           <PolicyCard
             key={item.id}
@@ -1358,14 +1405,12 @@ export function IntentRouterPage({
 
   useEffect(() => {
     void refresh()
-    // 只刷新状态和最近记录：表单草稿各自保留，不会被覆盖
+    // 刷新状态和最近记录，后台改过策略表时一并跟上；其余配置不动，表单草稿各自保留
     const timer = setInterval(() => {
       void api.snapshot().then((result) => {
         if (result.success)
           setSnapshot((current) =>
-            current
-              ? { ...current, status: result.data.status, recent: result.data.recent }
-              : result.data
+            current ? mergeRefreshedSnapshot(current, result.data) : result.data
           )
       })
     }, INTENT_ROUTER_REFRESH_MS)

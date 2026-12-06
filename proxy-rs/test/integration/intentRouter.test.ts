@@ -18,11 +18,14 @@ import {
   INTENT_ROUTE_CONTEXT_CHARS,
   MAGPIE_DEFAULT_ADDR,
   defaultIntentRouterConfig,
+  intentPolicyKey,
+  mergeIntentEdits,
   type IntentClassification,
   type IntentEvolveSchedule,
   type IntentFeedbackEvent,
   type IntentPolicy,
-  type IntentRouteEvent
+  type IntentRouteEvent,
+  type IntentRouterSnapshot
 } from '../../src/shared/intentRouter'
 import {
   IntentConfigError,
@@ -82,6 +85,10 @@ import {
   renderDispatchTable,
   replaceDispatchTable
 } from '../../src/main/intentRouter/dispatchRules'
+import {
+  mergeRefreshedSnapshot,
+  sameExceptIntents
+} from '../../src/renderer/src/components/pages/intentRouter/format'
 
 const run = promisify(execFile)
 const HOOK = resolve(import.meta.dirname, '../../resources/intent-router/intent-hook.py')
@@ -306,6 +313,154 @@ describe('配置校验', () => {
     saveIntentConfig(dir, config)
     expect(loadIntentConfig(dir)).toEqual(config)
     expect(statSync(join(dir, 'intent-router.json')).mode & 0o777).toBe(0o600)
+  })
+})
+
+describe('策略表合并：页面保存不盖掉后台的改动', () => {
+  const base = DEFAULT_INTENTS.map((item) => ({ ...item }))
+  const patch = (
+    items: IntentPolicy[],
+    id: string,
+    change: Partial<IntentPolicy>
+  ): IntentPolicy[] => items.map((item) => (item.id === id ? { ...item, ...change } : item))
+  const row = (items: IntentPolicy[], id: string): IntentPolicy | undefined =>
+    items.find((item) => item.id === id)
+  const ids = (items: IntentPolicy[]): string[] => items.map((item) => item.id)
+  const custom: IntentPolicy = {
+    id: 'custom',
+    label: '自定义',
+    description: '进化 worker 新增的一类',
+    agent: 'claude',
+    model: '',
+    effort: '',
+    note: ''
+  }
+  // 2026-12-06 的现场：进化 worker 改了两行，页面拿着旧表只改了「解释实现」
+  const mine = patch(base, 'explain', { model: 'gemini-4-carbon', effort: 'high' })
+  const theirs = patch(patch(base, 'runChecks', { note: '长跑才派' }), 'desktopGui', {
+    note: '有 live 的 codex worker 就复用'
+  })
+
+  it('页面改一行、后台改另外两行：三处改动都留下，顺序不变', () => {
+    const merged = mergeIntentEdits(base, mine, theirs)
+    expect(row(merged, 'explain')).toMatchObject({ model: 'gemini-4-carbon', effort: 'high' })
+    expect(row(merged, 'runChecks')?.note).toBe('长跑才派')
+    expect(row(merged, 'desktopGui')?.note).toBe('有 live 的 codex worker 就复用')
+    expect(ids(merged)).toEqual(ids(base))
+  })
+
+  it('后台没变时结果就是页面那一份：改字段、拖动排序、恢复默认都原样提交', () => {
+    expect(mergeIntentEdits(base, mine, base)).toBe(mine)
+    const reordered = [...base].reverse()
+    expect(mergeIntentEdits(base, reordered, base)).toBe(reordered)
+    // 当前表被改过（少一类、多一类、改了一类）时点「恢复默认」
+    const customized = [...patch(base, 'tidy', { note: '改过' }), custom].filter(
+      (item) => item.id !== 'review'
+    )
+    const defaults = DEFAULT_INTENTS.map((item) => ({ ...item }))
+    expect(mergeIntentEdits(customized, defaults, customized)).toBe(defaults)
+  })
+
+  it('页面没动时跟后台：改行、增删行、调整顺序', () => {
+    const changed = [...patch(base, 'explain', { note: '后台改的' }), custom]
+      .filter((item) => item.id !== 'tidy')
+      .reverse()
+    const merged = mergeIntentEdits(
+      base,
+      base.map((item) => ({ ...item })),
+      changed
+    )
+    expect(merged.map(intentPolicyKey)).toEqual(changed.map(intentPolicyKey))
+  })
+
+  it('同一行两边都改用页面的；页面拖过顺序用页面的顺序，后台新增的排在最后', () => {
+    const dragged = patch([...base].reverse(), 'explain', { note: '页面改的' })
+    const backend = [
+      ...patch(patch(base, 'explain', { note: '后台改的' }), 'tidy', { note: '后台改的' }),
+      custom
+    ]
+    const merged = mergeIntentEdits(base, dragged, backend)
+    expect(ids(merged)).toEqual([...ids(dragged), 'custom'])
+    expect(row(merged, 'explain')?.note).toBe('页面改的')
+    expect(row(merged, 'tidy')?.note).toBe('后台改的')
+  })
+
+  it('后台删掉的行不会被旧表带回来；页面正在改的行被后台删了则留着', () => {
+    const backend = base.filter((item) => item.id !== 'tidy' && item.id !== 'explain')
+    const merged = mergeIntentEdits(base, mine, backend)
+    expect(row(merged, 'tidy')).toBeUndefined()
+    expect(row(merged, 'explain')).toMatchObject({ model: 'gemini-4-carbon' })
+    expect(merged).toHaveLength(base.length - 1)
+  })
+
+  it('首尾空白、属性顺序、dispatchSmall 写 false 不算改动', () => {
+    const explain = row(base, 'explain') as IntentPolicy
+    const { id, ...rest } = explain
+    expect(intentPolicyKey({ ...rest, id, note: ` ${explain.note}\n`, dispatchSmall: false })).toBe(
+      intentPolicyKey(explain)
+    )
+    expect(intentPolicyKey({ ...explain, note: '换了' })).not.toBe(intentPolicyKey(explain))
+    expect(intentPolicyKey(undefined)).toBe('')
+    // 页面上这一行只是多了个空格：后台改了它，跟后台
+    const typed = patch(base, 'explain', { note: `${explain.note}  `, dispatchSmall: false })
+    const merged = mergeIntentEdits(base, typed, patch(base, 'explain', { note: '后台改的' }))
+    expect(row(merged, 'explain')?.note).toBe('后台改的')
+    // 后台没动它：留着页面上的原样文字，不打断输入
+    expect(mergeIntentEdits(base, typed, theirs).find((item) => item.id === 'explain')).toBe(
+      row(typed, 'explain')
+    )
+  })
+
+  it('保存时带上依据的那一版只收动过的行，不带仍整表替换；依据非法或合并后为空整次拒绝', () => {
+    const current = mergeIntentConfig(defaultIntentRouterConfig(), { intents: theirs })
+    const merged = mergeIntentConfig(current, { intents: mine, intentsBase: base })
+    expect(row(merged.intents, 'explain')).toMatchObject({ model: 'gemini-4-carbon' })
+    expect(row(merged.intents, 'runChecks')?.note).toBe('长跑才派')
+    expect(row(merged.intents, 'desktopGui')?.note).toBe('有 live 的 codex worker 就复用')
+    expect(Object.keys(merged)).not.toContain('intentsBase')
+    const replaced = mergeIntentConfig(current, { intents: mine })
+    expect(row(replaced.intents, 'runChecks')?.note).toBe(row(base, 'runChecks')?.note)
+    expect(() =>
+      mergeIntentConfig(current, {
+        intents: mine,
+        intentsBase: [{ ...base[0], id: 'other' }]
+      })
+    ).toThrow(IntentConfigError)
+    const [first, second] = base
+    expect(() =>
+      mergeIntentConfig(
+        { ...current, intents: [second] },
+        { intents: [first], intentsBase: [first, second] }
+      )
+    ).toThrow(/至少保留一类意图/)
+  })
+
+  it('定时刷新：后台改过策略表才换配置，其余配置连引用都不变', () => {
+    const view = toConfigView(defaultIntentRouterConfig())
+    const snapshot = (intents: IntentPolicy[], listening: boolean): IntentRouterSnapshot => ({
+      config: { ...structuredClone(view), intents },
+      status: { listening } as IntentRouterSnapshot['status'],
+      recent: []
+    })
+    const current = snapshot(base, false)
+    const same = mergeRefreshedSnapshot(
+      current,
+      snapshot(
+        base.map((item) => ({ ...item })),
+        true
+      )
+    )
+    expect(same.config).toBe(current.config)
+    expect(same.status.listening).toBe(true)
+    const fresh = snapshot(theirs, true)
+    const synced = mergeRefreshedSnapshot(current, fresh)
+    expect(synced.config.intents).toBe(fresh.config.intents)
+    expect(synced.config.models).toBe(current.config.models)
+    expect(synced.recent).toBe(fresh.recent)
+    // 服务页签靠这个判断要不要重置没保存的输入
+    expect(sameExceptIntents(current.config, current.config)).toBe(true)
+    expect(sameExceptIntents(current.config, synced.config)).toBe(true)
+    expect(sameExceptIntents(current.config, fresh.config)).toBe(false)
   })
 })
 
@@ -797,6 +952,44 @@ describe('服务与 hook 端到端', () => {
       headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body)
     })
+
+  it('页面拿着旧策略表保存：带上依据的那一版，不盖掉进化 worker 刚提交的行', async () => {
+    const opened = service.snapshot().config.intents
+    const noteOf = (items: IntentPolicy[], id: string): string | undefined =>
+      items.find((item) => item.id === id)?.note
+    const proposal = opened.map((item) =>
+      item.id === 'runChecks'
+        ? { ...item, note: '长跑或日志很长才派' }
+        : item.id === 'desktopGui'
+          ? { ...item, note: '有 live 的 codex worker 就复用' }
+          : item
+    )
+    expect(
+      service.submitProposal({ tag: null, summary: '收紧两类的派发条件', intents: proposal })
+    ).toMatchObject({ changed: 2 })
+    // 页面还没同步到这次提案，只改了「解释实现」，把手里的整张旧表存回来
+    const edited = opened.map((item) =>
+      item.id === 'explain' ? { ...item, model: 'gemini-4-carbon', effort: 'high' } : item
+    )
+    const saved = (await service.save({ intents: edited, intentsBase: opened })).config.intents
+    expect(saved.find((item) => item.id === 'explain')).toMatchObject({
+      model: 'gemini-4-carbon',
+      effort: 'high'
+    })
+    expect(noteOf(saved, 'runChecks')).toBe('长跑或日志很长才派')
+    expect(noteOf(saved, 'desktopGui')).toBe('有 live 的 codex worker 就复用')
+    expect(loadIntentConfig(join(home, 'userData')).intents).toEqual(saved)
+    // 台账里的提案没被悄悄撤销
+    const ledger = service.evolve().ledger
+    expect(ledger).toHaveLength(1)
+    expect(ledger[0].after.map((item) => item.note)).toEqual([
+      noteOf(saved, 'runChecks'),
+      noteOf(saved, 'desktopGui')
+    ])
+    // 不带依据的那一版仍是整表替换：其它调用方的行为不变
+    const replaced = (await service.save({ intents: edited })).config.intents
+    expect(noteOf(replaced, 'runChecks')).toBe(noteOf(opened, 'runChecks'))
+  })
 
   it('安装 hook 脚本、令牌只给本用户读', () => {
     const dir = join(home, ...INTENT_ROUTER_HOME_SEGMENTS)

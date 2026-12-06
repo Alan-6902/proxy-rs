@@ -177,7 +177,13 @@ export function toRecentItem(
     confidence: event.confidence,
     latencyMs: event.latencyMs,
     learned: event.learned,
-    feedback: [...new Set(feedback.map((item) => item.kind))],
+    feedback: [
+      ...new Set(
+        feedback
+          .map((item) => item.kind)
+          .filter((kind) => kind !== 'decision' && kind !== 'sampleSource')
+      )
+    ],
     dispatchStatus: dispatchStatusOf(feedback),
     labeled: label?.intent ?? null,
     ...(event.error ? { error: event.error } : {})

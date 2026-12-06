@@ -19,15 +19,30 @@ export interface OrcaTask {
   taskId: string
   title: string
   status: string
+  /** 所在 Orca Run ID（由 run-list / task-list 原生返回） */
+  runId?: string
+  /** 任务上直接可得的 dispatchId（上游有该字段才填，绝不伪造） */
+  dispatchId?: string
+  /** 上游有该字段才填：重试/续发的前序 dispatchId */
+  retryOf?: string
+  /** 上游有该字段才填：父任务 ID */
+  parentTaskId?: string
+  /** 上游有该字段才填：执行者与模型 */
+  agent?: IntentAgent
+  model?: string
   /** [ir:<id>] 里的识别事件 id，或 [ir-evolve:<id>] 里的进化 id；标题没有标记时没有 */
   tag?: string
   evolve?: boolean
   /** worker 的 worker_done 回报（标题 + 正文）；还没回报时没有 */
   report?: string
+  /** worker_done 结构化 outcome（succeeded / failed），上游存在才填 */
+  outcome?: string
   /** 任务说明 */
   spec?: string
-  /** 创建任务的终端（ORCA_TERMINAL_HANDLE），用来对回是哪条消息触发的派发 */
+  /** 创建任务的终端（ORCA_TERMINAL_HANDLE），结构化会话可能为 null/缺失 */
   creator?: string
+  /** 创建任务的窗格键，结构化会话可能为 null/缺失 */
+  creatorPane?: string
   createdAt?: number
   /** 任务在 Orca 里结束（完成、失败或取消）的时间；还没结束时没有 */
   completedAt?: number
@@ -65,19 +80,29 @@ export function parseTaggedTitle(title: string): { tag: string; evolve: boolean 
 
 type Json = Record<string, unknown>
 
-/** task-list --full 里的 result 是 JSON 字符串：取 worker 回报的标题与正文 */
-function reportOf(result: unknown): string | undefined {
-  if (typeof result !== 'string' || !result.trim()) return undefined
+/** task-list --full 里的 result 是 JSON 字符串：取 worker 回报的标题、正文与 outcome */
+function reportInfoOf(result: unknown): { report?: string; outcome?: string } {
+  if (typeof result !== 'string' || !result.trim()) return {}
   let parsed: Json
   try {
     parsed = JSON.parse(result) as Json
   } catch {
-    return undefined
+    return {}
   }
   const text = [parsed.subject, parsed.body]
     .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
     .join('\n\n')
-  return text || undefined
+  const outcome =
+    typeof parsed.outcome === 'string' && parsed.outcome.trim() ? parsed.outcome.trim() : undefined
+  return { ...(text ? { report: text } : {}), ...(outcome ? { outcome } : {}) }
+}
+
+function pickString(record: Json, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = record[key]
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return undefined
 }
 
 /** Orca 的 created_at 是不带时区的 UTC 时间（SQLite datetime）；带时区的 ISO 照常解析 */
@@ -179,17 +204,42 @@ export class OrcaCli implements OrcaClient {
         const title = typeof raw === 'string' ? raw : ''
         const createdAt = parseOrcaTime(task.created_at)
         const completedAt = parseOrcaTime(task.completed_at)
-        const report = reportOf(task.result)
+        const { report, outcome } = reportInfoOf(task.result)
+        const dispatchId = pickString(task, [
+          'dispatch_id',
+          'dispatchId',
+          'active_dispatch_id',
+          'latest_dispatch_id'
+        ])
+        const retryOf = pickString(task, ['retry_of', 'retryOf'])
+        const parentTaskId = pickString(task, ['parent_task_id', 'parentTaskId'])
+        const creator = pickString(task, ['created_by_terminal_handle'])
+        const creatorPane = pickString(task, ['created_by_pane_key', 'created_by_pane'])
+        const rawAgent = pickString(task, ['agent', 'worker_agent'])
+        const agent =
+          rawAgent === 'antigravity' ||
+          rawAgent === 'codex' ||
+          rawAgent === 'claude' ||
+          rawAgent === 'cursor'
+            ? rawAgent
+            : undefined
+        const model = pickString(task, ['model', 'worker_model'])
         result.push({
           taskId: task.id,
           title,
           status: typeof task.status === 'string' ? task.status : '',
+          runId: run.id,
           ...parseTaggedTitle(title),
+          ...(dispatchId ? { dispatchId } : {}),
+          ...(retryOf ? { retryOf } : {}),
+          ...(parentTaskId ? { parentTaskId } : {}),
+          ...(agent ? { agent } : {}),
+          ...(model ? { model } : {}),
           ...(report ? { report } : {}),
+          ...(outcome ? { outcome } : {}),
           ...(typeof task.spec === 'string' ? { spec: task.spec } : {}),
-          ...(typeof task.created_by_terminal_handle === 'string'
-            ? { creator: task.created_by_terminal_handle }
-            : {}),
+          ...(creator ? { creator } : {}),
+          ...(creatorPane ? { creatorPane } : {}),
           ...(createdAt !== undefined ? { createdAt } : {}),
           ...(completedAt !== undefined ? { completedAt } : {})
         })

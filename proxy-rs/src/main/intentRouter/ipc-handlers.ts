@@ -4,8 +4,10 @@ import {
   INTENT_ROUTER_CHANNEL,
   INTENT_ROUTER_EVENT,
   type IntentEvolveWorkerInput,
+  type IntentLearningCaseInput,
   type IntentModelEndpointInput,
-  type IntentRouterConfigInput
+  type IntentRouterConfigInput,
+  type IntentSampleSource
 } from '../../shared/intentRouter'
 import { isSerenaSender } from '../serena/ipc-handlers'
 import { IntentRouterError, type IntentRouterService } from './service'
@@ -78,6 +80,27 @@ export function registerIntentRouterIpcHandlers(
     service.rollback(requireString(entryId, ID_LIMIT))
   )
   handle(INTENT_ROUTER_CHANNEL.removeExample, async (at) => service.removeExample(Number(at)))
+  handle(INTENT_ROUTER_CHANNEL.saveLearningCase, async (input) =>
+    service.saveLearningCase(requireObject<IntentLearningCaseInput>(input))
+  )
+  handle(INTENT_ROUTER_CHANNEL.removeLearningCase, async (caseId) =>
+    service.removeLearningCase(requireString(caseId, ID_LIMIT))
+  )
+  handle(INTENT_ROUTER_CHANNEL.evaluateProposal, async (proposalId) =>
+    service.evaluateProposal(requireString(proposalId, ID_LIMIT))
+  )
+  handle(INTENT_ROUTER_CHANNEL.applyProposal, async (proposalId) =>
+    service.applyProposal(requireString(proposalId, ID_LIMIT))
+  )
+  handle(INTENT_ROUTER_CHANNEL.dismissProposal, async (proposalId) =>
+    service.dismissProposal(requireString(proposalId, ID_LIMIT))
+  )
+  handle(INTENT_ROUTER_CHANNEL.updateSampleSource, async (eventId, sampleSource) =>
+    service.updateSampleSource(
+      requireString(eventId, ID_LIMIT),
+      requireString(sampleSource, ID_LIMIT) as IntentSampleSource
+    )
+  )
   handle(INTENT_ROUTER_CHANNEL.listWorktrees, async () => service.listWorktrees())
   handle(INTENT_ROUTER_CHANNEL.agentModels, async (refresh) =>
     service.agentModels(refresh === true)

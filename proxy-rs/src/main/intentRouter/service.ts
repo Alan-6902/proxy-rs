@@ -15,6 +15,8 @@ import {
   INTENT_EVENT_RETENTION_DAYS,
   INTENT_ROUTER_BENCH_MAX_REPEAT,
   INTENT_ROUTER_BODY_LIMIT,
+  INTENT_ROUTER_CASE_PATH,
+  INTENT_ROUTER_DECISION_PATH,
   INTENT_ROUTER_ENDPOINT_FILE,
   INTENT_ROUTER_FEEDBACK_PATH,
   INTENT_ROUTER_HEALTH_PATH,
@@ -25,6 +27,10 @@ import {
   INTENT_ROUTER_TOKEN_FILE,
   INTENT_ROUTER_TOKEN_HEADER,
   INTENT_ROUTE_CONTEXT_CHARS,
+  INTENT_DELIVERY_OUTCOMES,
+  INTENT_PRE_CONTEXT_TAGS,
+  INTENT_RECORDED_ACTIONS,
+  INTENT_SAMPLE_SOURCES,
   intentPolicyKey,
   isEvolveRunActive,
   type IntentAdvice,
@@ -32,6 +38,8 @@ import {
   type IntentBenchProgress,
   type IntentBenchResult,
   type IntentChoice,
+  type IntentDeliveryOutcome,
+  type IntentDispatchDeliveryMode,
   type IntentDispatchRulesStatus,
   type IntentDiscoveredSource,
   type IntentEvolveRun,
@@ -41,19 +49,29 @@ import {
   type IntentExample,
   type IntentFeedbackEvent,
   type IntentHost,
+  type IntentLearningCase,
+  type IntentLearningCaseInput,
+  type IntentLearningCounterExample,
   type IntentLedgerEntry,
+  type IntentMatchBy,
   type IntentModelEndpoint,
   type IntentModelEndpointInput,
   type IntentPolicy,
+  type IntentPolicyDelta,
+  type IntentPreContextTag,
   type IntentProposal,
+  type IntentRecordedAction,
   type IntentRouteEvent,
   type IntentRouteRequest,
   type IntentRouteResponse,
   type IntentRouterConfig,
   type IntentRouterConfigInput,
   type IntentRouterSnapshot,
+  type IntentSampleSource,
   type IntentStats,
   type IntentTestResult,
+  type IntentUnlinkedGapReason,
+  type IntentUnlinkedTask,
   type IntentAgentCatalog
 } from '../../shared/intentRouter'
 import {
@@ -84,11 +102,12 @@ import { discoverSources } from './discovery'
 import { IntentEventStore } from './events'
 import {
   buildDispatchEvidence,
+  buildDispatchOverview,
   buildDispatchSpec,
   dispatchSummary,
   dispatchWindow,
   isReviewable,
-  linkTasks,
+  reconcileOrcaTasks,
   reviewMessages
 } from './dispatchReview'
 import {
@@ -105,8 +124,25 @@ import {
 } from './evolve'
 import { followUpSignal, learnedChoice, parseChoice, pickExamples } from './feedback'
 import { syncDispatchRules, type RunSync } from './dispatchRules'
+import { buildHandoverTemplates } from './handover'
 import { JEV_DIR, JevProcess, jevOptions, jevState, jevTop, type JevClient } from './jev'
 import { dispatchStatusFromTask, OrcaCli, type OrcaClient } from './orca'
+import {
+  applyPolicyDeltas,
+  createModelRouteJudge,
+  detectDeltaConflicts,
+  diffPolicyDeltas,
+  evaluateCandidateProposal,
+  partitionLearningCases,
+  type RouteJudge
+} from './proposalEval'
+import {
+  classifySampleSource,
+  policyVersionOf,
+  sanitizeCwdTag,
+  sanitizeMultiline,
+  sanitizeText
+} from './sanitize'
 import { computeStats, toRecentItem } from './stats'
 
 /** hook 在识别超时之外多等这么久，留给网络与进程开销 */
@@ -162,6 +198,8 @@ export interface IntentRouterServiceOptions {
   dispatchRulesFile?: string | null
   /** 跑规则仓库 sync.sh；测试可换成假的 */
   runRulesSync?: RunSync
+  /** 离线候选验证裁判；不传时优先使用已配置的非 agy 识别模型，null 表示显式无裁判 */
+  routeJudge?: RouteJudge | null
   now?: () => number
   log?: (message: string) => void
 }
@@ -185,12 +223,51 @@ export interface IntentFeedbackRequest {
   model?: string
   dispatchId?: string
   taskId?: string
+  followUpOf?: string
+  agent?: IntentAgent
+  policyId?: string
+}
+
+export interface IntentDecisionRequest {
+  id?: string
+  session?: string
+  host?: IntentHost
+  cwd?: string
+  terminal?: string
+  pane?: string
+  source: 'hook' | 'command'
+  intendedAction: IntentRecordedAction
+  dispatched?: boolean
+  agent?: IntentAgent
+  model?: string
+  effort?: string
+  taskId?: string
+  dispatchId?: string
+  followUpOf?: string
+  delivery?: IntentDispatchDeliveryMode
+  policyVersion?: string
+  policyId?: string
+  title?: string
+  reason?: string
+  launchError?: string
+  at?: number
+}
+
+export interface IntentDecisionResult {
+  ok: true
+  eventId: string | null
+  attribution: 'resolved' | 'observable_unattributed'
+  matchedBy: IntentMatchBy
+  gapReason?: IntentUnlinkedGapReason
+  deduplicated: boolean
 }
 
 export interface IntentProposalRequest {
   tag: string | null
   summary: string
-  intents: unknown
+  basePolicyVersion?: string | null
+  intents?: unknown
+  deltas?: unknown
 }
 
 export class IntentRouterService {
@@ -218,6 +295,8 @@ export class IntentRouterService {
   private dispatchRules: IntentDispatchRulesStatus
   /** 规则同步串行执行，避免两次保存同时改同一个文件 */
   private rulesSync: Promise<void> = Promise.resolve()
+  /** 每次复盘启动时的策略表基线快照，用于提交提案时提取按行增量与检测行级冲突 */
+  private runBaseIntents = new Map<string, IntentPolicy[]>()
 
   constructor(private readonly options: IntentRouterServiceOptions) {
     this.now = options.now ?? Date.now
@@ -233,7 +312,7 @@ export class IntentRouterService {
       this.evolveState = loadEvolveState(options.configDir)
     } catch (error) {
       this.log(`进化记录无法读取，从空记录开始：${(error as Error).message}`)
-      this.evolveState = { proposals: [], ledger: [], runs: [] }
+      this.evolveState = { proposals: [], ledger: [], runs: [], cases: [], unlinked: [] }
     }
     this.orca = options.orca === undefined ? new OrcaCli() : options.orca
     this.agentCatalog = options.agentModels ?? new AgentModelCatalog()
@@ -469,13 +548,27 @@ export class IntentRouterService {
   async route(request: IntentRouteRequest): Promise<IntentRouteResponse> {
     const id = newId()
     const at = this.now()
+    const policyVersion = policyVersionOf(this.config.intents)
+    const sessionReliable = Boolean(request.session && request.session.trim())
     const session = (request.session || `${request.host}:${request.cwd ?? ''}`).slice(
       0,
       SESSION_CHARS
     )
     const record = (response: IntentRouteResponse): IntentRouteResponse => {
-      this.remember({ id, at, session, request, response })
-      return response
+      const enriched: IntentRouteResponse = { ...response, eventId: id, policyVersion }
+      this.remember({
+        id,
+        at,
+        session,
+        sessionReliable,
+        policyVersion,
+        request,
+        response: enriched
+      })
+      if (sessionReliable && (!enriched.skip || enriched.skip === 'recordOnly')) {
+        this.claimEarlySessionReceipts(id, session, at)
+      }
+      return enriched
     }
     if (!this.config.enabled) return record({ skip: 'disabled', advice: null })
     const skip = skipReason(request.prompt, this.config.minPromptChars)
@@ -549,22 +642,41 @@ export class IntentRouterService {
     id: string
     at: number
     session: string
+    sessionReliable: boolean
+    policyVersion: string
     request: IntentRouteRequest
     response: IntentRouteResponse
   }): void {
-    const { id, at, session, request, response } = entry
+    const { id, at, session, sessionReliable, policyVersion, request, response } = entry
     const advice: IntentAdvice | null = response.advice
+    const sanitizedPrompt = sanitizeMultiline(request.prompt, INTENT_EVENT_PROMPT_CHARS)
+    const cwdTag = sanitizeCwdTag(request.cwd)
+    const sampleSource = classifySampleSource({
+      explicit: request.sampleSource,
+      cwd: request.cwd,
+      prompt: request.prompt,
+      host: request.host
+    })
+    const contextSummary = request.context ? sanitizeText(request.context, 200) : undefined
     this.events.addRoute({
       type: 'route',
       id,
       at,
       host: request.host,
       session,
+      sessionReliable,
       inOrca: request.inOrca,
       ...(request.terminal ? { terminal: request.terminal } : {}),
-      prompt: request.prompt.slice(0, INTENT_EVENT_PROMPT_CHARS),
+      ...(request.pane ? { pane: request.pane } : {}),
+      ...(request.orcaRunId ? { orcaRunId: request.orcaRunId } : {}),
+      ...(cwdTag ? { cwdTag } : {}),
+      sampleSource,
+      policyVersion,
+      ...(advice?.intent ? { policyId: advice.intent } : {}),
+      ...(contextSummary ? { contextSummary } : {}),
+      prompt: sanitizedPrompt,
       skip: response.skip,
-      ...(response.error ? { error: response.error.slice(0, 300) } : {}),
+      ...(response.error ? { error: sanitizeText(response.error, 300) } : {}),
       decision: advice?.decision ?? null,
       intent: advice?.intent ?? null,
       confidence: advice?.confidence ?? null,
@@ -580,8 +692,51 @@ export class IntentRouterService {
     })
   }
 
-  /** hook / 主 agent 的回报；识别事件不存在时报错 */
+  /** 若同原生会话的回执因并发极轻微乱序（<= 2.5s）先到，route 落盘后立刻认领 */
+  private claimEarlySessionReceipts(eventId: string, session: string, routeAt: number): void {
+    const JITTER_MS = 2_500
+    const remaining: IntentUnlinkedTask[] = []
+    let changed = false
+    for (const item of this.evolveState.unlinked) {
+      if (
+        item.source !== 'orca' &&
+        item.session === session &&
+        Math.abs(item.at - routeAt) <= JITTER_MS
+      ) {
+        this.applyResolvedDecision(
+          eventId,
+          {
+            source: item.source === 'hook' ? 'hook' : 'command',
+            intendedAction: item.followUpOf ? 'follow_up' : 'dispatch',
+            dispatched: item.status !== 'launch_failed',
+            agent: item.agent,
+            model: item.model,
+            taskId: item.taskId,
+            dispatchId: item.dispatchId,
+            followUpOf: item.followUpOf,
+            title: item.titleSummary,
+            launchError: item.launchError,
+            at: item.at
+          },
+          'session_receipt'
+        )
+        changed = true
+      } else {
+        remaining.push(item)
+      }
+    }
+    if (changed) {
+      this.evolveState.unlinked = remaining
+      this.saveEvolve()
+    }
+  }
+
+  /** hook / 主 agent 的回报；识别事件不存在时报错；相同派发回执幂等去重 */
   recordFeedback(request: IntentFeedbackRequest): void {
+    const dedupeKey =
+      request.kind === 'dispatched'
+        ? `disp:${request.id}:${request.taskId ?? ''}:${request.dispatchId ?? ''}:${request.followUpOf ?? ''}`
+        : undefined
     const event: IntentFeedbackEvent = {
       type: 'feedback',
       id: request.id,
@@ -589,55 +744,564 @@ export class IntentRouterService {
       kind: request.kind,
       source: request.source,
       ...(request.choice ? { choice: request.choice } : {}),
+      ...(request.agent ? { agent: request.agent } : {}),
       ...(request.model ? { model: request.model } : {}),
       ...(request.dispatchId ? { dispatchId: request.dispatchId } : {}),
-      ...(request.taskId ? { taskId: request.taskId } : {})
+      ...(request.taskId ? { taskId: request.taskId } : {}),
+      ...(request.followUpOf ? { followUpOf: request.followUpOf } : {}),
+      ...(request.policyId ? { policyId: request.policyId } : {}),
+      ...(request.kind === 'dispatched' ? { matchedBy: 'tag' as const } : {}),
+      ...(dedupeKey ? { dedupeKey } : {})
     }
     if (!this.events.addFeedback(event)) throw new IntentRouterError('建议编号不存在')
+    if (request.kind === 'dispatched' && (request.taskId || request.dispatchId)) {
+      this.claimUnlinkedOrcaResult(request.id, request.taskId, request.dispatchId)
+    }
   }
 
-  /** 进化 worker 提交的意图表：校验通过后直接生效并记入台账（可回滚）；与现有表无差异则舍弃 */
-  submitProposal(request: IntentProposalRequest): { proposal: IntentProposal; changed: number } {
+  /** 受信任 hook / 主代理上报决策意向、新派回执或续发回执（支持无终端结构化主会话、幂等与乱序认领） */
+  recordDecision(request: IntentDecisionRequest): IntentDecisionResult {
+    const eventAt = request.at ?? this.now()
+    let targetEvent: IntentRouteEvent | undefined
+    let matchedBy: IntentMatchBy = 'unmatched'
+
+    if (request.id) {
+      targetEvent = this.events.route(request.id)
+      if (targetEvent) {
+        matchedBy = request.source === 'hook' ? 'tag' : 'explicit'
+      } else if (request.source === 'command') {
+        throw new IntentRouterError('建议编号不存在')
+      }
+    }
+
+    if (!targetEvent && request.session) {
+      targetEvent = this.events.latestUserEventInSession(request.session, eventAt)
+      if (targetEvent) matchedBy = 'session_receipt'
+    }
+
+    let ambiguousTerminal = false
+    if (!targetEvent && !request.session && request.terminal) {
+      const candidates = this.events
+        .routesSince(eventAt - ORCA_TRACK_DAYS * DAY_MS)
+        .filter((item) => item.terminal === request.terminal && isReviewable(item))
+      let latest: IntentRouteEvent | undefined
+      for (const item of candidates) {
+        if (item.at > eventAt + 1_500) break
+        latest = item
+      }
+      if (latest) {
+        const recentSessions = new Set(
+          candidates
+            .filter(
+              (item) =>
+                item.sessionReliable && eventAt - item.at <= 30_000 && item.at <= eventAt + 1_500
+            )
+            .map((item) => item.session)
+        )
+        if (recentSessions.size > 1) {
+          ambiguousTerminal = true
+        } else {
+          targetEvent = latest
+          matchedBy = 'terminal'
+        }
+      }
+    }
+
+    if (!targetEvent) {
+      const gapReason: IntentUnlinkedGapReason = ambiguousTerminal
+        ? 'ambiguous_terminal_session'
+        : request.session
+          ? 'no_matching_session_event'
+          : request.terminal
+            ? 'unmatched_creator_terminal'
+            : 'missing_correlation_id'
+      const key = request.taskId
+        ? `orca:${request.taskId}`
+        : request.dispatchId
+          ? `dispatch:${request.dispatchId}`
+          : `receipt:${request.session ?? request.terminal ?? 'none'}:${request.followUpOf ?? ''}:${request.intendedAction}:${Math.floor(eventAt / 1000)}`
+      const existed = this.evolveState.unlinked.some((item) => item.key === key)
+      this.upsertUnlinked({
+        key,
+        at: eventAt,
+        updatedAt: this.now(),
+        source: request.source,
+        attribution: 'observable_unattributed',
+        gapReason,
+        ...(request.taskId ? { taskId: request.taskId } : {}),
+        ...(request.dispatchId ? { dispatchId: request.dispatchId } : {}),
+        ...(request.followUpOf ? { followUpOf: request.followUpOf } : {}),
+        ...(request.session ? { session: request.session } : {}),
+        ...(request.terminal ? { terminal: request.terminal } : {}),
+        ...(request.host ? { host: request.host } : {}),
+        ...(request.agent ? { agent: request.agent } : {}),
+        ...(request.model ? { model: request.model } : {}),
+        ...(request.title ? { titleSummary: sanitizeText(request.title, 120) } : {}),
+        status: request.launchError ? 'launch_failed' : request.dispatched ? 'running' : undefined,
+        ...(request.launchError ? { launchError: sanitizeText(request.launchError, 160) } : {})
+      })
+      return {
+        ok: true,
+        eventId: null,
+        attribution: 'observable_unattributed',
+        matchedBy: 'unmatched',
+        gapReason,
+        deduplicated: existed
+      }
+    }
+
+    const deduplicated = this.applyResolvedDecision(targetEvent.id, request, matchedBy)
+    return {
+      ok: true,
+      eventId: targetEvent.id,
+      attribution: 'resolved',
+      matchedBy,
+      deduplicated
+    }
+  }
+
+  private applyResolvedDecision(
+    eventId: string,
+    request: IntentDecisionRequest,
+    matchedBy: IntentMatchBy
+  ): boolean {
+    const policyVersion = request.policyVersion || policyVersionOf(this.config.intents)
+    const hasDispatchRef = Boolean(request.taskId || request.dispatchId || request.followUpOf)
+    const dispatched =
+      request.dispatched !== undefined
+        ? request.dispatched
+        : request.intendedAction === 'self'
+          ? false
+          : hasDispatchRef && !request.launchError
+    const decDedupe = `dec:${eventId}:${request.intendedAction}:${request.taskId ?? ''}:${request.dispatchId ?? ''}:${request.followUpOf ?? ''}:${request.launchError ? 'err' : 'ok'}`
+    const decRes = this.events.addFeedbackChecked({
+      type: 'feedback',
+      id: eventId,
+      at: request.at ?? this.now(),
+      kind: 'decision',
+      source: request.source,
+      intendedAction: request.intendedAction,
+      dispatched,
+      matchedBy,
+      policyVersion,
+      ...(request.policyId ? { policyId: request.policyId } : {}),
+      ...(request.agent ? { agent: request.agent } : {}),
+      ...(request.model ? { model: request.model } : {}),
+      ...(request.effort ? { effort: request.effort } : {}),
+      ...(request.taskId ? { taskId: request.taskId } : {}),
+      ...(request.dispatchId ? { dispatchId: request.dispatchId } : {}),
+      ...(request.followUpOf ? { followUpOf: request.followUpOf } : {}),
+      ...(request.delivery ? { delivery: request.delivery } : {}),
+      ...(request.launchError ? { launchError: sanitizeText(request.launchError, 160) } : {}),
+      ...(request.title || request.reason
+        ? { note: sanitizeText(request.title || request.reason || '', 160) }
+        : {}),
+      dedupeKey: decDedupe
+    })
+
+    let dispRes: 'added' | 'duplicate' | 'missing' = 'duplicate'
+    if (dispatched && hasDispatchRef) {
+      const dispDedupe = `disp:${eventId}:${request.taskId ?? ''}:${request.dispatchId ?? ''}:${request.followUpOf ?? ''}`
+      dispRes = this.events.addFeedbackChecked({
+        type: 'feedback',
+        id: eventId,
+        at: request.at ?? this.now(),
+        kind: 'dispatched',
+        source: request.source,
+        matchedBy,
+        policyVersion,
+        ...(request.policyId ? { policyId: request.policyId } : {}),
+        ...(request.agent ? { agent: request.agent } : {}),
+        ...(request.model ? { model: request.model } : {}),
+        ...(request.taskId ? { taskId: request.taskId } : {}),
+        ...(request.dispatchId ? { dispatchId: request.dispatchId } : {}),
+        ...(request.followUpOf ? { followUpOf: request.followUpOf } : {}),
+        ...(request.delivery ? { delivery: request.delivery } : {}),
+        ...(request.title ? { note: sanitizeText(request.title, 160) } : {}),
+        dedupeKey: dispDedupe
+      })
+    }
+
+    if (request.taskId || request.dispatchId) {
+      this.claimUnlinkedOrcaResult(eventId, request.taskId, request.dispatchId)
+    }
+    return decRes === 'duplicate' && (!dispatched || !hasDispatchRef || dispRes === 'duplicate')
+  }
+
+  /** 乱序恢复：如果 Orca 同步先观测到了未归属任务，收到受信任回执后认领其结果并移出未关联表 */
+  private claimUnlinkedOrcaResult(eventId: string, taskId?: string, dispatchId?: string): void {
+    const matched = this.evolveState.unlinked.filter(
+      (item) => (taskId && item.taskId === taskId) || (dispatchId && item.dispatchId === dispatchId)
+    )
+    if (!matched.length) return
+    this.evolveState.unlinked = this.evolveState.unlinked.filter((item) => !matched.includes(item))
+    for (const item of matched) {
+      if (item.status === 'succeeded' || item.status === 'failed' || item.status === 'stuck') {
+        const resKey = `res:${eventId}:${item.taskId ?? ''}:${item.status}:${item.completedAt ?? ''}`
+        this.events.addFeedbackChecked({
+          type: 'feedback',
+          id: eventId,
+          at: this.now(),
+          kind: 'dispatchResult',
+          source: 'orca',
+          ...(item.taskId ? { taskId: item.taskId } : {}),
+          ...(item.dispatchId ? { dispatchId: item.dispatchId } : {}),
+          status: item.status,
+          attempts: 1,
+          ...(item.completedAt !== undefined ? { settledAt: item.completedAt } : {}),
+          dedupeKey: resKey
+        })
+      }
+    }
+    this.saveEvolve()
+  }
+
+  private upsertUnlinked(entry: IntentUnlinkedTask): void {
+    const index = this.evolveState.unlinked.findIndex(
+      (item) =>
+        item.key === entry.key ||
+        (entry.taskId && item.taskId === entry.taskId) ||
+        (entry.dispatchId && item.dispatchId === entry.dispatchId)
+    )
+    if (index >= 0) {
+      this.evolveState.unlinked[index] = {
+        ...this.evolveState.unlinked[index],
+        ...entry,
+        at: this.evolveState.unlinked[index].at,
+        updatedAt: entry.updatedAt
+      }
+    } else {
+      this.evolveState.unlinked.push(entry)
+    }
+    this.saveEvolve()
+  }
+
+  /** 解析用于候选规则离线验证的独立裁判；未配置模型或显式关闭时返回 null */
+  private resolveRouteJudge(): RouteJudge | null {
+    if (this.options.routeJudge !== undefined) return this.options.routeJudge
+    const preferred = this.config.models.find((item) => item.id === this.config.activeModelId)
+    const candidates = preferred
+      ? [preferred, ...this.config.models.filter((item) => item.id !== preferred.id)]
+      : this.config.models
+    for (const endpoint of candidates) {
+      let apiKey: string | null
+      try {
+        apiKey = resolveApiKey(endpoint, this.options.kiroConfigPath())
+      } catch {
+        continue
+      }
+      const judge = createModelRouteJudge({
+        endpoint,
+        apiKey,
+        timeoutMs: this.config.timeoutMs,
+        maxTokens: this.config.maxTokens
+      })
+      if (judge) return judge
+    }
+    return null
+  }
+
+  /**
+   * 进化 worker 提交的候选提案：
+   * 1. 拆为按行增量，绑定依据版本，忽略作者自报的评估结论；
+   * 2. 在真实业务学习案例（含留出集与不该派反例）上用独立裁判对比旧规则与候选规则；
+   * 3. 只有无冲突、有独立裁判、样本与留出集充足、零反例破防、零退化且有净改进时才自动生效；
+   * 4. 其余一律保留为 candidate 并写明原因，不悄悄覆盖当前规则。
+   */
+  async submitProposal(
+    request: IntentProposalRequest
+  ): Promise<{ proposal: IntentProposal; changed: number }> {
+    const run = request.tag
+      ? this.evolveState.runs.find((item) => item.id === request.tag)
+      : undefined
+    const currentVersion = policyVersionOf(this.config.intents)
+    const basePolicyVersion = request.basePolicyVersion || run?.basePolicyVersion || currentVersion
+    const baseIntents =
+      (run ? this.runBaseIntents.get(run.id) : undefined) ??
+      (basePolicyVersion === currentVersion ? this.config.intents : this.config.intents)
+
+    let deltas: IntentPolicyDelta[]
     let intents: IntentPolicy[]
     try {
-      intents = validatePolicies(request.intents)
+      if (Array.isArray(request.deltas) && request.deltas.length > 0) {
+        deltas = parsePolicyDeltas(request.deltas, baseIntents)
+        intents = applyPolicyDeltas(baseIntents, deltas)
+      } else if (Array.isArray(request.intents)) {
+        intents = validatePolicies(request.intents)
+        deltas = diffPolicyDeltas(baseIntents, intents)
+      } else {
+        throw new IntentRouterError('提案缺少 intents 或 deltas')
+      }
     } catch (error) {
       if (error instanceof IntentConfigError) throw new IntentRouterError(error.message)
       throw error
     }
-    const run = request.tag
-      ? this.evolveState.runs.find((item) => item.id === request.tag)
-      : undefined
+
     const proposal: IntentProposal = {
       id: newId(),
       at: this.now(),
       runId: run?.id ?? null,
-      summary: request.summary.slice(0, PROPOSAL_SUMMARY_CHARS),
+      summary: sanitizeText(request.summary, PROPOSAL_SUMMARY_CHARS),
       intents,
+      basePolicyVersion,
+      deltas,
+      ...(run?.trainingCaseIds ? { trainingCaseIds: run.trainingCaseIds } : {}),
       status: 'rejected'
     }
-    const currentById = new Map(this.config.intents.map((item) => [item.id, intentPolicyKey(item)]))
-    const differs =
-      intents.length !== currentById.size ||
-      intents.some((item) => currentById.get(item.id) !== intentPolicyKey(item))
-    const entry = differs
-      ? this.changeIntents('rewrite', proposal.summary || '进化 worker 改写', intents, run?.id)
-      : null
-    if (entry) proposal.status = 'applied'
+
+    const sameAsCurrent = (() => {
+      try {
+        const applied = applyPolicyDeltas(this.config.intents, deltas)
+        return (
+          applied.length === this.config.intents.length &&
+          applied.every(
+            (item, index) => intentPolicyKey(item) === intentPolicyKey(this.config.intents[index])
+          )
+        )
+      } catch {
+        return false
+      }
+    })()
+
+    if (deltas.length === 0 || sameAsCurrent) {
+      this.evolveState.proposals.push(proposal)
+      this.saveEvolve()
+      this.logEvolve({
+        type: 'submit',
+        runId: proposal.runId,
+        proposalId: proposal.id,
+        outcome: 'unchanged',
+        summary: proposal.summary,
+        ledgerId: null,
+        intentIds: [],
+        before: [],
+        after: []
+      })
+      return { proposal, changed: 0 }
+    }
+
+    const evaluation = await evaluateCandidateProposal({
+      currentIntents: this.config.intents,
+      basePolicyVersion,
+      deltas,
+      cases: this.evolveState.cases,
+      trainingCaseIds: run?.trainingCaseIds,
+      judge: this.resolveRouteJudge(),
+      now: this.now()
+    })
+    proposal.evaluation = evaluation
+
+    let entry: IntentLedgerEntry | null = null
+    if (evaluation.status === 'passed') {
+      const merged = applyPolicyDeltas(this.config.intents, deltas)
+      entry = this.changeIntents('rewrite', proposal.summary || '进化 worker 改写', merged, run?.id)
+      proposal.status = 'applied'
+    } else {
+      proposal.status = 'candidate'
+    }
+
     this.evolveState.proposals.push(proposal)
     this.saveEvolve()
     this.logEvolve({
       type: 'submit',
       runId: proposal.runId,
       proposalId: proposal.id,
-      outcome: entry ? 'applied' : 'unchanged',
+      outcome: entry ? 'applied' : 'candidate',
       summary: proposal.summary,
       ledgerId: entry?.id ?? null,
-      intentIds: entry?.intentIds ?? [],
+      intentIds: entry?.intentIds ?? deltas.map((item) => item.id),
       before: entry?.before ?? [],
-      after: entry?.after ?? []
+      after: entry?.after ?? [],
+      evalStatus: evaluation.status,
+      blockedReasons: evaluation.blockedReasons
     })
     return { proposal, changed: entry?.intentIds.length ?? 0 }
+  }
+
+  /** 手动重新验证某个候选提案：更新评估结果与分歧案例，不悄悄修改当前策略表 */
+  async evaluateProposal(proposalId: string): Promise<IntentEvolveSnapshot> {
+    const proposal = this.evolveState.proposals.find((item) => item.id === proposalId)
+    if (!proposal || (proposal.status !== 'candidate' && proposal.status !== 'pending')) {
+      throw new IntentRouterError('候选提案不存在或已结束')
+    }
+    const baseVersion = proposal.basePolicyVersion || policyVersionOf(this.config.intents)
+    const deltas =
+      proposal.deltas && proposal.deltas.length > 0
+        ? proposal.deltas
+        : diffPolicyDeltas(this.config.intents, proposal.intents)
+    const evaluation = await evaluateCandidateProposal({
+      currentIntents: this.config.intents,
+      basePolicyVersion: baseVersion,
+      deltas,
+      cases: this.evolveState.cases,
+      trainingCaseIds: proposal.trainingCaseIds,
+      judge: this.resolveRouteJudge(),
+      now: this.now()
+    })
+    proposal.deltas = deltas
+    proposal.evaluation = evaluation
+    this.saveEvolve()
+    this.logEvolve({
+      type: 'evaluate',
+      proposalId: proposal.id,
+      evalStatus: evaluation.status,
+      blockedReasons: evaluation.blockedReasons,
+      improved: evaluation.improved,
+      regressed: evaluation.regressed
+    })
+    return this.evolve()
+  }
+
+  /** 用户手工确认采纳候选提案：检查行冲突后按行合并生效，并记入台账（可回滚） */
+  applyProposal(proposalId: string): IntentEvolveSnapshot {
+    const proposal = this.evolveState.proposals.find((item) => item.id === proposalId)
+    if (!proposal || (proposal.status !== 'candidate' && proposal.status !== 'pending')) {
+      throw new IntentRouterError('候选提案不存在或已结束')
+    }
+    const currentVersion = policyVersionOf(this.config.intents)
+    const baseVersion = proposal.basePolicyVersion || currentVersion
+    const deltas =
+      proposal.deltas && proposal.deltas.length > 0
+        ? proposal.deltas
+        : diffPolicyDeltas(this.config.intents, proposal.intents)
+    if (deltas.length === 0) {
+      proposal.status = 'rejected'
+      this.saveEvolve()
+      throw new IntentRouterError('该候选与当前策略表没有差异')
+    }
+    const conflicts = detectDeltaConflicts({
+      deltas,
+      currentIntents: this.config.intents,
+      basePolicyVersion: baseVersion,
+      currentPolicyVersion: currentVersion
+    })
+    if (conflicts.length > 0) {
+      throw new IntentRouterError(`候选存在版本/行冲突（${conflicts.join('、')}），请核对后再处理`)
+    }
+    const next = applyPolicyDeltas(this.config.intents, deltas)
+    const entry = this.changeIntents(
+      'rewrite',
+      proposal.summary || '采纳候选规则提案',
+      next,
+      proposal.runId
+    )
+    proposal.status = 'applied'
+    this.saveEvolve()
+    this.logEvolve({
+      type: 'applyProposal',
+      proposalId: proposal.id,
+      ledgerId: entry.id,
+      intentIds: entry.intentIds,
+      manual: true
+    })
+    return this.evolve()
+  }
+
+  /** 舍弃候选提案 */
+  dismissProposal(proposalId: string): IntentEvolveSnapshot {
+    const proposal = this.evolveState.proposals.find((item) => item.id === proposalId)
+    if (!proposal || (proposal.status !== 'candidate' && proposal.status !== 'pending')) {
+      throw new IntentRouterError('候选提案不存在或已结束')
+    }
+    proposal.status = 'rejected'
+    this.saveEvolve()
+    this.logEvolve({ type: 'dismissProposal', proposalId: proposal.id })
+    return this.evolve()
+  }
+
+  /** 轻量人工纠正/标例入口：脱敏保存学习案例（含决策前上下文、期望动作、交付分类与可选反例） */
+  saveLearningCase(input: IntentLearningCaseInput): IntentEvolveSnapshot {
+    const parsed = parseLearningCaseInput(input, this.config.intents)
+    const linkedEvent = parsed.eventId ? this.events.route(parsed.eventId) : undefined
+    if (parsed.eventId && !linkedEvent) throw new IntentRouterError('关联的事件编号不存在')
+
+    let derivedActual: IntentRecordedAction = 'unknown'
+    let derivedSampleSource: IntentSampleSource = 'business'
+    if (linkedEvent) {
+      const reviewed = reviewMessages([linkedEvent], (id) => this.events.feedbackOf(id))[0]
+      if (reviewed) {
+        derivedActual = reviewed.intendedAction
+        derivedSampleSource = reviewed.sampleSource
+      }
+    }
+
+    const promptSummary = sanitizeText(parsed.promptSummary || linkedEvent?.prompt || '', 200)
+    if (!promptSummary) throw new IntentRouterError('案例摘要不能为空')
+
+    const sampleSource = parsed.sampleSource ?? derivedSampleSource
+    const now = this.now()
+    const existingIndex = this.evolveState.cases.findIndex(
+      (item) =>
+        (parsed.id && item.id === parsed.id) || (parsed.eventId && item.eventId === parsed.eventId)
+    )
+    const id = existingIndex >= 0 ? this.evolveState.cases[existingIndex].id : parsed.id || newId()
+    const record: IntentLearningCase = {
+      id,
+      at: now,
+      ...(parsed.eventId ? { eventId: parsed.eventId } : {}),
+      sampleSource,
+      host: parsed.host ?? linkedEvent?.host ?? 'claude',
+      inOrca: parsed.inOrca ?? linkedEvent?.inOrca ?? true,
+      promptSummary,
+      preContext: parsed.preContext,
+      ...(parsed.preContextNote
+        ? { preContextNote: sanitizeText(parsed.preContextNote, 120) }
+        : {}),
+      actualAction: parsed.actualAction ?? derivedActual,
+      expectedAction: parsed.expectedAction,
+      ...(parsed.expectedPolicyId ? { expectedPolicyId: parsed.expectedPolicyId } : {}),
+      ...(parsed.expectedAgent ? { expectedAgent: parsed.expectedAgent } : {}),
+      ...(parsed.expectedModel ? { expectedModel: sanitizeText(parsed.expectedModel, 120) } : {}),
+      deliveryOutcome: parsed.deliveryOutcome,
+      ...(parsed.counterExample ? { counterExample: parsed.counterExample } : {}),
+      ...(parsed.split ? { split: parsed.split } : {}),
+      ...(parsed.note ? { note: sanitizeText(parsed.note, 160) } : {}),
+      sourcePolicyVersion: linkedEvent?.policyVersion || policyVersionOf(this.config.intents)
+    }
+
+    if (existingIndex >= 0) this.evolveState.cases[existingIndex] = record
+    else this.evolveState.cases.push(record)
+    this.saveEvolve()
+
+    // 若关联了事件且显式调整了样本来源，同时写一条样本来源覆盖记录
+    if (linkedEvent && parsed.sampleSource) {
+      this.events.addFeedback({
+        type: 'feedback',
+        id: linkedEvent.id,
+        at: now,
+        kind: 'sampleSource',
+        source: 'ui',
+        sampleSource: parsed.sampleSource
+      })
+    }
+    return this.evolve()
+  }
+
+  removeLearningCase(caseId: string): IntentEvolveSnapshot {
+    this.evolveState.cases = this.evolveState.cases.filter((item) => item.id !== caseId)
+    this.saveEvolve()
+    return this.evolve()
+  }
+
+  updateSampleSource(eventId: string, sampleSource: IntentSampleSource): IntentEvolveSnapshot {
+    if (!(INTENT_SAMPLE_SOURCES as readonly string[]).includes(sampleSource)) {
+      throw new IntentRouterError('样本来源无效')
+    }
+    const event = this.events.route(eventId)
+    if (!event) throw new IntentRouterError('识别记录不存在')
+    this.events.addFeedback({
+      type: 'feedback',
+      id: eventId,
+      at: this.now(),
+      kind: 'sampleSource',
+      source: 'ui',
+      sampleSource
+    })
+    for (const item of this.evolveState.cases) {
+      if (item.eventId === eventId) item.sampleSource = sampleSource
+    }
+    this.saveEvolve()
+    return this.evolve()
   }
 
   stats(days: number): IntentStats {
@@ -690,10 +1354,21 @@ export class IntentRouterService {
   evolve(): IntentEvolveSnapshot {
     const routes = this.history()
     const feedbackOf = (id: string): IntentFeedbackEvent[] => this.events.feedbackOf(id)
+    const messages = reviewMessages(routes, feedbackOf)
     return {
+      policyVersion: policyVersionOf(this.config.intents),
       ledger: [...this.evolveState.ledger].reverse(),
       effects: computeEffects(this.evolveState.ledger, routes, feedbackOf, this.now()),
       runs: [...this.evolveState.runs].reverse(),
+      proposals: [...this.evolveState.proposals].reverse(),
+      cases: [...this.evolveState.cases].reverse(),
+      unlinked: [...this.evolveState.unlinked].reverse(),
+      overview: buildDispatchOverview({
+        messages,
+        cases: this.evolveState.cases,
+        unlinked: this.evolveState.unlinked
+      }),
+      handoverTemplates: buildHandoverTemplates(messages, this.evolveState.cases),
       examples: [...this.config.examples].reverse(),
       orcaAvailable: Boolean(this.orca?.available()),
       nextScheduledReviewAt: this.nextScheduledReviewAt(),
@@ -817,9 +1492,11 @@ export class IntentRouterService {
     const worktree = typeof input.worktree === 'string' ? input.worktree.trim() : ''
     if (!worktree || !isAbsolute(worktree)) throw new IntentRouterError('请选择 Orca 工作区')
     const evolveId = newId()
+    const basePolicyVersion = policyVersionOf(this.config.intents)
+    const baseIntentsSnapshot = this.config.intents.map((item) => ({ ...item }))
     const review = this.config.classifyEnabled
       ? this.adviceReview(evolveId)
-      : await this.dispatchReview(evolveId)
+      : await this.dispatchReview(evolveId, basePolicyVersion)
     const specDir = join(this.options.configDir, 'intent-router-evolve')
     mkdirSync(specDir, { recursive: true, mode: 0o700 })
     const specFile = join(specDir, `${evolveId}.md`)
@@ -855,8 +1532,12 @@ export class IntentRouterService {
       taskId: started.taskId,
       dispatchId: started.dispatchId,
       status: 'started',
-      trigger
+      trigger,
+      basePolicyVersion,
+      ...(review.trainingCaseIds ? { trainingCaseIds: review.trainingCaseIds } : {}),
+      ...(review.holdoutCaseIds ? { holdoutCaseIds: review.holdoutCaseIds } : {})
     }
+    this.runBaseIntents.set(run.id, baseIntentsSnapshot)
     this.evolveState.runs.push(run)
     this.saveEvolve()
     this.logEvolve({
@@ -870,7 +1551,8 @@ export class IntentRouterService {
       taskId: run.taskId,
       specFile,
       evidence: review.evidence,
-      hints: review.hints
+      hints: review.hints,
+      basePolicyVersion
     })
     this.lastScheduledFailAt = null
     if (
@@ -890,22 +1572,32 @@ export class IntentRouterService {
   }
 
   /**
-   * 主代理自主派发时值不值得复盘：上次复盘之后有新的派发、派发结果，或用户叫停、点名、要求重来。
-   * 只有普通消息、主代理自己做了、用户也没意见时没有可调整的依据，不派 worker。
+   * 主代理自主派发时值不值得复盘：只看真实业务样本（排除探针/维护/未知来源）的派发、结果、叫停、点名、重来，或新增业务学习案例。
    */
   private hasNewDispatchSignal(since: number | null): boolean {
     const feedbackOf = (id: string): IntentFeedbackEvent[] => this.events.feedbackOf(id)
-    return reviewMessages(this.history(), feedbackOf).some(
+    const hasBusinessMessageSignal = reviewMessages(this.history(), feedbackOf).some(
       (item) =>
+        item.sampleSource === 'business' &&
         (item.dispatched || item.named || item.signal) &&
         (since === null ||
           item.event.at > since ||
           feedbackOf(item.event.id).some((feedback) => feedback.at > since))
     )
+    if (hasBusinessMessageSignal) return true
+    return this.evolveState.cases.some(
+      (item) => item.sampleSource === 'business' && (since === null || item.at > since)
+    )
   }
 
   /** 逐条识别开着：按识别记录和反馈复盘 */
-  private adviceReview(evolveId: string): { spec: string; evidence: number; hints: string[] } {
+  private adviceReview(evolveId: string): {
+    spec: string
+    evidence: number
+    hints: string[]
+    trainingCaseIds?: string[]
+    holdoutCaseIds?: string[]
+  } {
     const hints = computeSuggestions(
       this.history(),
       (id) => this.events.feedbackOf(id),
@@ -925,14 +1617,36 @@ export class IntentRouterService {
     }
   }
 
-  /** 逐条识别关着：按主代理实际的派发和用户的反应复盘 */
+  /** 逐条识别关着：按主代理实际的真实业务派发和用户反应复盘（隔离探针/维护/未知与留出集） */
   private async dispatchReview(
-    evolveId: string
-  ): Promise<{ spec: string; evidence: number; hints: string[] }> {
-    const messages = reviewMessages(this.history(), (id) => this.events.feedbackOf(id))
-    const shown = messages.slice(-EVOLVE_EVIDENCE_LIMIT)
+    evolveId: string,
+    basePolicyVersion: string
+  ): Promise<{
+    spec: string
+    evidence: number
+    hints: string[]
+    trainingCaseIds: string[]
+    holdoutCaseIds: string[]
+  }> {
+    const allMessages = reviewMessages(this.history(), (id) => this.events.feedbackOf(id))
+    const businessMessages = allMessages.filter((item) => item.sampleSource === 'business')
+    const isolatedCount = allMessages.filter(
+      (item) => item.sampleSource === 'probe' || item.sampleSource === 'maintenance'
+    ).length
+    const unknownSourceCount = allMessages.filter((item) => item.sampleSource === 'unknown').length
+    const shown = businessMessages.slice(-EVOLVE_EVIDENCE_LIMIT)
     if (!shown.length)
-      throw new IntentRouterError('还没有可复盘的记录：逐条识别关闭后，Orca 里的消息从现在开始记录')
+      throw new IntentRouterError(
+        '还没有可复盘的记录：逐条识别关闭后，仅真实业务消息进入复盘（探针、维护与来源未知记录已隔离）'
+      )
+
+    const { training, holdout } = partitionLearningCases(this.evolveState.cases)
+    const holdoutEventIds = new Set(
+      holdout.map((item) => item.eventId).filter((id): id is string => Boolean(id))
+    )
+    const visibleMessages = shown.filter((item) => !holdoutEventIds.has(item.event.id))
+    const evidenceMessages = visibleMessages.length > 0 ? visibleMessages : shown
+
     const reports = new Map<string, string>()
     try {
       for (const task of (await this.orca?.listTasks()) ?? [])
@@ -940,21 +1654,46 @@ export class IntentRouterService {
     } catch (error) {
       this.log(`读取 worker 回报失败，证据里不带回报：${(error as Error).message}`)
     }
+    const casesByEventId = new Map<string, IntentLearningCase>()
+    for (const item of training) {
+      if (item.eventId) casesByEventId.set(item.eventId, item)
+    }
+    const handoverTemplates = buildHandoverTemplates(evidenceMessages, training)
     const hints = [
-      `范围：${new Date(shown[0].event.at).toISOString()} 起最近 ${shown.length} 条用户消息`,
-      ...dispatchSummary(dispatchWindow(shown, shown[0].event.at, this.now() + 1))
+      `范围：${new Date(evidenceMessages[0].event.at).toISOString()} 起最近 ${evidenceMessages.length} 条真实业务用户消息`,
+      ...dispatchSummary(
+        dispatchWindow(evidenceMessages, evidenceMessages[0].event.at, this.now() + 1, {
+          businessOnly: true
+        }),
+        {
+          isolatedCount,
+          unknownSourceCount,
+          unlinkedCount: this.evolveState.unlinked.length,
+          holdoutCount: holdout.length
+        }
+      )
     ]
     return {
       spec: buildDispatchSpec({
         evolveId,
+        basePolicyVersion,
         summary: hints,
         intents: this.config.intents,
-        evidence: buildDispatchEvidence(shown, (taskId) => reports.get(taskId), shown.length),
+        evidence: buildDispatchEvidence(
+          evidenceMessages,
+          (taskId) => reports.get(taskId),
+          evidenceMessages.length,
+          casesByEventId
+        ),
+        trainingCases: training,
+        handoverTemplates,
         hookPath: this.hookPath,
         rulesFile: this.options.dispatchRulesFile ?? null
       }),
-      evidence: shown.length,
-      hints
+      evidence: evidenceMessages.length,
+      hints,
+      trainingCaseIds: training.map((item) => item.id),
+      holdoutCaseIds: holdout.map((item) => item.id)
     }
   }
 
@@ -1032,8 +1771,8 @@ export class IntentRouterService {
 
   /**
    * 拉 Orca 上的任务：派发结果写成反馈，进化 worker 更新状态。
-   * 带 [ir:…] 标记的按标记对回识别事件；没有标记的（主代理自主派发）按创建它的终端和时间
-   * 对回触发它的那条消息。
+   * 优先级：[ir:id] tag > 受信任回执绑定的 taskId/dispatchId（支持无终端结构化主会话）> 旧终端唯一 terminal；
+   * 无法可靠归属的 Orca 任务记入未关联表（observable_unattributed），绝不猜测归属。
    */
   async syncOrca(): Promise<void> {
     if (this.syncing || !this.orca?.available()) return
@@ -1045,81 +1784,136 @@ export class IntentRouterService {
         (event) =>
           event.decision === 'dispatch' ||
           event.decision === 'ask' ||
-          (event.at >= active && event.terminal && isReviewable(event))
-      ) || this.evolveState.runs.some(isEvolveRunActive)
+          (event.at >= active && isReviewable(event))
+      ) ||
+      this.events.hasLinkedDispatchesSince(since) ||
+      this.evolveState.runs.some(isEvolveRunActive)
     if (!tracking) return
     this.syncing = true
     try {
       const tasks = await this.orca.listTasks()
-      const byTag = new Map<string, typeof tasks>()
-      for (const task of tasks) {
-        if (!task.tag) continue
-        const key = `${task.evolve ? 'e' : 'r'}:${task.tag}`
-        byTag.set(key, [...(byTag.get(key) ?? []), task])
-      }
-      for (const [eventId, list] of linkTasks(recent, tasks)) byTag.set(`r:${eventId}`, list)
       let evolveChanged = false
-      for (const [key, list] of byTag) {
-        const [kind, tag] = [key[0], key.slice(2)]
-        const last = list[list.length - 1]
-        const status = dispatchStatusFromTask(last.status)
-        if (kind === 'e') {
-          const run = this.evolveState.runs.find((item) => item.id === tag)
-          if (!run) continue
-          const next = status ?? 'running'
-          const report = last.report ?? run.report
-          if (run.status !== next || run.taskId !== last.taskId || run.report !== report) {
-            const statusChanged = run.status !== next || run.report !== report
-            run.status = next
-            run.taskId = last.taskId
-            if (report) run.report = report
-            evolveChanged = true
-            if (statusChanged)
-              this.logEvolve({
-                type: 'status',
-                runId: run.id,
-                status: next,
-                taskId: last.taskId,
-                report: report ?? null
-              })
-          }
-          continue
+      // 1. 进化 worker 自身状态更新
+      for (const task of tasks) {
+        if (!task.evolve || !task.tag) continue
+        const run = this.evolveState.runs.find((item) => item.id === task.tag)
+        if (!run) continue
+        const status = dispatchStatusFromTask(task.status)
+        const next = status ?? 'running'
+        const report = task.report ?? run.report
+        if (run.status !== next || run.taskId !== task.taskId || run.report !== report) {
+          const statusChanged = run.status !== next || run.report !== report
+          run.status = next
+          run.taskId = task.taskId
+          if (report) run.report = report
+          evolveChanged = true
+          if (statusChanged)
+            this.logEvolve({
+              type: 'status',
+              runId: run.id,
+              status: next,
+              taskId: task.taskId,
+              report: report ?? null
+            })
         }
-        const event = this.events.route(tag)
+      }
+
+      // 2. 业务任务全量对账
+      const reconciled = reconcileOrcaTasks({
+        routes: recent,
+        tasks,
+        eventIdByOrcaRef: (taskId, dispatchId) => this.events.eventIdByOrcaRef(taskId, dispatchId),
+        now: this.now()
+      })
+
+      const resolvedTaskIds = new Set<string>()
+      const resolvedDispatchIds = new Set<string>()
+      for (const [eventId, entries] of reconciled.linked) {
+        const event = this.events.route(eventId)
         if (!event || event.at < since) continue
-        const feedback = this.events.feedbackOf(tag)
+        const feedback = this.events.feedbackOf(eventId)
         const dispatched = feedback.filter((item) => item.kind === 'dispatched')
-        // 带标记的只记一次；主代理自主派发的每个任务各记一条，标题留作复盘证据
-        const unseen = last.tag
-          ? dispatched.length
-            ? []
-            : [last]
-          : list.filter((task) => !dispatched.some((item) => item.taskId === task.taskId))
-        for (const task of unseen)
-          this.events.addFeedback({
+        const last = entries[entries.length - 1]
+        const status = dispatchStatusFromTask(last.task.status)
+        for (const entry of entries) {
+          resolvedTaskIds.add(entry.task.taskId)
+          if (entry.task.dispatchId) resolvedDispatchIds.add(entry.task.dispatchId)
+          const alreadyLogged = dispatched.some(
+            (item) =>
+              item.taskId === entry.task.taskId ||
+              (entry.task.dispatchId && item.dispatchId === entry.task.dispatchId)
+          )
+          // 带标记的保留旧语义只记一次；其余每个真实 taskId 幂等各记一条
+          if (entry.matchedBy === 'tag' && dispatched.length > 0) continue
+          if (alreadyLogged) continue
+          this.events.addFeedbackChecked({
             type: 'feedback',
-            id: tag,
+            id: eventId,
             at: this.now(),
             kind: 'dispatched',
             source: 'orca',
-            taskId: task.taskId,
-            ...(task.title ? { note: task.title.slice(0, INTENT_EVENT_PROMPT_CHARS) } : {})
+            matchedBy: entry.matchedBy,
+            taskId: entry.task.taskId,
+            ...(entry.task.dispatchId ? { dispatchId: entry.task.dispatchId } : {}),
+            ...(entry.task.retryOf ? { followUpOf: entry.task.retryOf } : {}),
+            ...(entry.task.agent ? { agent: entry.task.agent } : {}),
+            ...(entry.task.model ? { model: entry.task.model } : {}),
+            ...(event.policyVersion ? { policyVersion: event.policyVersion } : {}),
+            ...(entry.task.title
+              ? { note: sanitizeText(entry.task.title, INTENT_EVENT_PROMPT_CHARS) }
+              : {}),
+            dedupeKey: `disp:${eventId}:${entry.task.taskId}`
           })
+        }
         if (!status) continue
         const previous = [...feedback].reverse().find((item) => item.kind === 'dispatchResult')
-        if (previous?.status === status && previous.attempts === list.length) continue
-        this.events.addFeedback({
+        if (
+          previous?.status === status &&
+          previous.attempts === entries.length &&
+          previous.taskId === last.task.taskId
+        )
+          continue
+        this.events.addFeedbackChecked({
           type: 'feedback',
-          id: tag,
+          id: eventId,
           at: this.now(),
           kind: 'dispatchResult',
           source: 'orca',
-          taskId: last.taskId,
+          taskId: last.task.taskId,
+          ...(last.task.dispatchId ? { dispatchId: last.task.dispatchId } : {}),
           status,
-          attempts: list.length,
-          ...(last.completedAt !== undefined ? { settledAt: last.completedAt } : {})
+          attempts: entries.length,
+          ...(last.task.completedAt !== undefined ? { settledAt: last.task.completedAt } : {}),
+          dedupeKey: `res:${eventId}:${last.task.taskId}:${status}:${entries.length}`
         })
       }
+
+      // 3. 清理已归属的旧未关联项，并幂等记录新的可观测未归属任务
+      const beforeUnlinked = JSON.stringify(this.evolveState.unlinked)
+      this.evolveState.unlinked = this.evolveState.unlinked.filter(
+        (item) =>
+          !(item.taskId && resolvedTaskIds.has(item.taskId)) &&
+          !(item.dispatchId && resolvedDispatchIds.has(item.dispatchId))
+      )
+      for (const item of reconciled.unlinked) {
+        const index = this.evolveState.unlinked.findIndex(
+          (existing) =>
+            existing.key === item.key ||
+            (item.taskId && existing.taskId === item.taskId) ||
+            (item.dispatchId && existing.dispatchId === item.dispatchId)
+        )
+        if (index >= 0) {
+          this.evolveState.unlinked[index] = {
+            ...this.evolveState.unlinked[index],
+            ...item,
+            at: this.evolveState.unlinked[index].at,
+            updatedAt: item.updatedAt
+          }
+        } else {
+          this.evolveState.unlinked.push(item)
+        }
+      }
+      if (JSON.stringify(this.evolveState.unlinked) !== beforeUnlinked) evolveChanged = true
       if (evolveChanged) this.saveEvolve()
     } catch (error) {
       this.log(`同步 Orca 派发结果失败：${(error as Error).message}`)
@@ -1312,6 +2106,8 @@ export class IntentRouterService {
     const known = [
       INTENT_ROUTER_ROUTE_PATH,
       INTENT_ROUTER_FEEDBACK_PATH,
+      INTENT_ROUTER_DECISION_PATH,
+      INTENT_ROUTER_CASE_PATH,
       INTENT_ROUTER_PROPOSAL_PATH
     ]
     if (!known.includes(path)) return send(404, { error: 'notFound' })
@@ -1328,13 +2124,23 @@ export class IntentRouterService {
         this.recordFeedback(parseFeedbackRequest(body))
         return send(200, { ok: true })
       }
+      if (path === INTENT_ROUTER_DECISION_PATH) {
+        return send(200, this.recordDecision(parseDecisionRequest(body)))
+      }
+      if (path === INTENT_ROUTER_CASE_PATH) {
+        const snap = this.saveLearningCase(body as IntentLearningCaseInput)
+        return send(200, { ok: true, caseId: snap.cases[0]?.id ?? null })
+      }
       if (path === INTENT_ROUTER_PROPOSAL_PATH) {
-        const { proposal, changed } = this.submitProposal(parseProposalRequest(body))
+        const { proposal, changed } = await this.submitProposal(parseProposalRequest(body))
         return send(200, {
           ok: true,
           proposalId: proposal.id,
           intents: proposal.intents.length,
+          deltas: proposal.deltas?.length ?? 0,
           status: proposal.status,
+          evalStatus: proposal.evaluation?.status ?? null,
+          blockedReasons: proposal.evaluation?.blockedReasons ?? [],
           changed
         })
       }
@@ -1373,6 +2179,11 @@ export function parseRouteRequest(value: unknown): IntentRouteRequest {
   const host: IntentHost = (INTENT_HOSTS as readonly string[]).includes(raw.host as string)
     ? (raw.host as IntentHost)
     : 'unknown'
+  const sampleSource =
+    typeof raw.sampleSource === 'string' &&
+    (INTENT_SAMPLE_SOURCES as readonly string[]).includes(raw.sampleSource)
+      ? (raw.sampleSource as IntentSampleSource)
+      : undefined
   return {
     prompt: raw.prompt,
     host,
@@ -1382,6 +2193,13 @@ export function parseRouteRequest(value: unknown): IntentRouteRequest {
     ...(typeof raw.terminal === 'string' && ORCA_ID.test(raw.terminal)
       ? { terminal: raw.terminal }
       : {}),
+    ...(typeof raw.pane === 'string' && raw.pane.trim()
+      ? { pane: raw.pane.trim().slice(0, 128) }
+      : {}),
+    ...(typeof raw.orcaRunId === 'string' && ORCA_ID.test(raw.orcaRunId)
+      ? { orcaRunId: raw.orcaRunId }
+      : {}),
+    ...(sampleSource ? { sampleSource } : {}),
     ...(typeof raw.context === 'string'
       ? { context: raw.context.slice(-INTENT_ROUTE_CONTEXT_CHARS) }
       : {})
@@ -1390,6 +2208,11 @@ export function parseRouteRequest(value: unknown): IntentRouteRequest {
 
 const SHORT_ID = /^[a-z0-9]{6,16}$/
 const ORCA_ID = /^[A-Za-z0-9_-]{1,64}$/
+const DELIVERY_MODES: readonly IntentDispatchDeliveryMode[] = [
+  'follow_up',
+  'reopened',
+  'started_fresh'
+]
 
 export function parseFeedbackRequest(value: unknown): IntentFeedbackRequest {
   const raw = value as Record<string, unknown> | null
@@ -1407,20 +2230,242 @@ export function parseFeedbackRequest(value: unknown): IntentFeedbackRequest {
     if (typeof raw.model === 'string' && raw.model.trim())
       result.model = raw.model.trim().slice(0, 200)
   }
+  if (typeof raw.agent === 'string' && (INTENT_AGENTS as readonly string[]).includes(raw.agent))
+    result.agent = raw.agent as IntentAgent
   if (typeof raw.dispatchId === 'string' && ORCA_ID.test(raw.dispatchId))
     result.dispatchId = raw.dispatchId
   if (typeof raw.taskId === 'string' && ORCA_ID.test(raw.taskId)) result.taskId = raw.taskId
-  if (raw.kind === 'dispatched' && !result.dispatchId && !result.taskId)
-    throw new IntentRouterError('派发回报缺少 dispatchId 或 taskId')
+  if (typeof raw.followUpOf === 'string' && ORCA_ID.test(raw.followUpOf))
+    result.followUpOf = raw.followUpOf
+  if (typeof raw.policyId === 'string' && ORCA_ID.test(raw.policyId)) result.policyId = raw.policyId
+  if (raw.kind === 'dispatched' && !result.dispatchId && !result.taskId && !result.followUpOf)
+    throw new IntentRouterError('派发回报缺少 dispatchId、taskId 或 followUpOf')
   return result
+}
+
+export function parseDecisionRequest(value: unknown): IntentDecisionRequest {
+  const raw = value as Record<string, unknown> | null
+  if (!raw || typeof raw !== 'object') throw new IntentRouterError('决策上报参数无效')
+  const intendedAction: IntentRecordedAction =
+    typeof raw.intendedAction === 'string' &&
+    (INTENT_RECORDED_ACTIONS as readonly string[]).includes(raw.intendedAction)
+      ? (raw.intendedAction as IntentRecordedAction)
+      : 'unknown'
+  const source = raw.source === 'hook' ? 'hook' : 'command'
+  const result: IntentDecisionRequest = { source, intendedAction }
+  if (typeof raw.id === 'string' && SHORT_ID.test(raw.id)) result.id = raw.id
+  if (typeof raw.session === 'string' && raw.session.trim())
+    result.session = raw.session.trim().slice(0, SESSION_CHARS)
+  if (typeof raw.host === 'string' && (INTENT_HOSTS as readonly string[]).includes(raw.host))
+    result.host = raw.host as IntentHost
+  if (typeof raw.cwd === 'string' && raw.cwd.trim()) result.cwd = raw.cwd.trim().slice(0, 512)
+  if (typeof raw.terminal === 'string' && ORCA_ID.test(raw.terminal)) result.terminal = raw.terminal
+  if (typeof raw.pane === 'string' && raw.pane.trim()) result.pane = raw.pane.trim().slice(0, 128)
+  if (typeof raw.dispatched === 'boolean') result.dispatched = raw.dispatched
+  if (typeof raw.agent === 'string' && (INTENT_AGENTS as readonly string[]).includes(raw.agent))
+    result.agent = raw.agent as IntentAgent
+  if (typeof raw.model === 'string' && raw.model.trim())
+    result.model = raw.model.trim().slice(0, 200)
+  if (typeof raw.effort === 'string' && (INTENT_EFFORTS as readonly string[]).includes(raw.effort))
+    result.effort = raw.effort
+  if (typeof raw.taskId === 'string' && ORCA_ID.test(raw.taskId)) result.taskId = raw.taskId
+  if (typeof raw.dispatchId === 'string' && ORCA_ID.test(raw.dispatchId))
+    result.dispatchId = raw.dispatchId
+  if (typeof raw.followUpOf === 'string' && ORCA_ID.test(raw.followUpOf))
+    result.followUpOf = raw.followUpOf
+  if (
+    typeof raw.delivery === 'string' &&
+    (DELIVERY_MODES as readonly string[]).includes(raw.delivery)
+  ) {
+    result.delivery = raw.delivery as IntentDispatchDeliveryMode
+  }
+  if (typeof raw.policyVersion === 'string' && ORCA_ID.test(raw.policyVersion))
+    result.policyVersion = raw.policyVersion
+  if (typeof raw.policyId === 'string' && ORCA_ID.test(raw.policyId)) result.policyId = raw.policyId
+  if (typeof raw.title === 'string' && raw.title.trim())
+    result.title = raw.title.trim().slice(0, 200)
+  if (typeof raw.reason === 'string' && raw.reason.trim())
+    result.reason = raw.reason.trim().slice(0, 200)
+  if (typeof raw.launchError === 'string' && raw.launchError.trim())
+    result.launchError = raw.launchError.trim().slice(0, 200)
+  if (typeof raw.at === 'number' && Number.isFinite(raw.at) && raw.at > 0) result.at = raw.at
+  return result
+}
+
+function parsePolicyDeltas(rawDeltas: unknown[], baseIntents: IntentPolicy[]): IntentPolicyDelta[] {
+  const baseById = new Map(baseIntents.map((item) => [item.id, item]))
+  const parsed: IntentPolicyDelta[] = []
+  for (const item of rawDeltas) {
+    if (!item || typeof item !== 'object' || Array.isArray(item))
+      throw new IntentRouterError('deltas 条目格式无效')
+    const rec = item as Record<string, unknown>
+    const op = rec.op
+    if (op !== 'update' && op !== 'add' && op !== 'remove')
+      throw new IntentRouterError('delta.op 必须是 update、add 或 remove')
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    if (!id || !ORCA_ID.test(id)) throw new IntentRouterError('delta.id 无效')
+    const base =
+      rec.base && typeof rec.base === 'object' ? validatePolicies([rec.base])[0] : baseById.get(id)
+    const after =
+      rec.after && typeof rec.after === 'object' ? validatePolicies([rec.after])[0] : undefined
+    if ((op === 'update' || op === 'add') && !after)
+      throw new IntentRouterError(`delta(${id}) 缺少 after`)
+    if (after && after.id !== id) throw new IntentRouterError(`delta(${id}) 的 id 不一致`)
+    parsed.push({
+      op,
+      id,
+      ...(base ? { base } : {}),
+      ...(after ? { after } : {}),
+      ...(typeof rec.reason === 'string' && rec.reason.trim()
+        ? { reason: sanitizeText(rec.reason, 160) }
+        : {})
+    })
+  }
+  return parsed
+}
+
+function parseLearningCaseInput(
+  value: unknown,
+  intents: IntentPolicy[]
+): {
+  id?: string
+  eventId?: string
+  sampleSource?: IntentSampleSource
+  host?: IntentHost
+  inOrca?: boolean
+  promptSummary?: string
+  preContext: IntentPreContextTag[]
+  preContextNote?: string
+  actualAction?: IntentRecordedAction
+  expectedAction: IntentRecordedAction
+  expectedPolicyId?: string | null
+  expectedAgent?: IntentAgent | null
+  expectedModel?: string
+  deliveryOutcome: IntentDeliveryOutcome
+  counterExample?: IntentLearningCounterExample
+  split?: 'train' | 'holdout'
+  note?: string
+} {
+  const raw = value as Record<string, unknown> | null
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new IntentRouterError('学习案例参数无效')
+  if (
+    typeof raw.expectedAction !== 'string' ||
+    !(INTENT_RECORDED_ACTIONS as readonly string[]).includes(raw.expectedAction)
+  ) {
+    throw new IntentRouterError('期望动作无效')
+  }
+  const deliveryOutcome: IntentDeliveryOutcome =
+    typeof raw.deliveryOutcome === 'string' &&
+    (INTENT_DELIVERY_OUTCOMES as readonly string[]).includes(raw.deliveryOutcome)
+      ? (raw.deliveryOutcome as IntentDeliveryOutcome)
+      : 'unknown'
+  const preContext: IntentPreContextTag[] = Array.isArray(raw.preContext)
+    ? [
+        ...new Set(
+          raw.preContext.filter(
+            (tag): tag is IntentPreContextTag =>
+              typeof tag === 'string' &&
+              (INTENT_PRE_CONTEXT_TAGS as readonly string[]).includes(tag)
+          )
+        )
+      ]
+    : []
+  const knownPolicies = new Set(intents.map((item) => item.id))
+  const expectedPolicyId =
+    typeof raw.expectedPolicyId === 'string' && knownPolicies.has(raw.expectedPolicyId)
+      ? raw.expectedPolicyId
+      : null
+  const expectedAgent =
+    typeof raw.expectedAgent === 'string' &&
+    (INTENT_AGENTS as readonly string[]).includes(raw.expectedAgent)
+      ? (raw.expectedAgent as IntentAgent)
+      : null
+  let counterExample: IntentLearningCounterExample | undefined
+  if (
+    raw.counterExample &&
+    typeof raw.counterExample === 'object' &&
+    !Array.isArray(raw.counterExample)
+  ) {
+    const ce = raw.counterExample as Record<string, unknown>
+    const cePrompt = typeof ce.promptSummary === 'string' ? sanitizeText(ce.promptSummary, 200) : ''
+    const ceAction =
+      typeof ce.expectedAction === 'string' &&
+      (INTENT_RECORDED_ACTIONS as readonly string[]).includes(ce.expectedAction)
+        ? (ce.expectedAction as IntentRecordedAction)
+        : 'self'
+    if (cePrompt) {
+      counterExample = {
+        promptSummary: cePrompt,
+        preContext: Array.isArray(ce.preContext)
+          ? ce.preContext.filter(
+              (tag): tag is IntentPreContextTag =>
+                typeof tag === 'string' &&
+                (INTENT_PRE_CONTEXT_TAGS as readonly string[]).includes(tag)
+            )
+          : [],
+        ...(typeof ce.preContextNote === 'string' && ce.preContextNote.trim()
+          ? { preContextNote: sanitizeText(ce.preContextNote, 120) }
+          : {}),
+        expectedAction: ceAction,
+        ...(typeof ce.expectedAgent === 'string' &&
+        (INTENT_AGENTS as readonly string[]).includes(ce.expectedAgent)
+          ? { expectedAgent: ce.expectedAgent as IntentAgent }
+          : {}),
+        ...(typeof ce.note === 'string' && ce.note.trim()
+          ? { note: sanitizeText(ce.note, 120) }
+          : {})
+      }
+    }
+  }
+  return {
+    ...(typeof raw.id === 'string' && ORCA_ID.test(raw.id) ? { id: raw.id } : {}),
+    ...(typeof raw.eventId === 'string' && SHORT_ID.test(raw.eventId)
+      ? { eventId: raw.eventId }
+      : {}),
+    ...(typeof raw.sampleSource === 'string' &&
+    (INTENT_SAMPLE_SOURCES as readonly string[]).includes(raw.sampleSource)
+      ? { sampleSource: raw.sampleSource as IntentSampleSource }
+      : {}),
+    ...(typeof raw.host === 'string' && (INTENT_HOSTS as readonly string[]).includes(raw.host)
+      ? { host: raw.host as IntentHost }
+      : {}),
+    ...(typeof raw.inOrca === 'boolean' ? { inOrca: raw.inOrca } : {}),
+    ...(typeof raw.promptSummary === 'string' ? { promptSummary: raw.promptSummary } : {}),
+    preContext,
+    ...(typeof raw.preContextNote === 'string' && raw.preContextNote.trim()
+      ? { preContextNote: raw.preContextNote }
+      : {}),
+    ...(typeof raw.actualAction === 'string' &&
+    (INTENT_RECORDED_ACTIONS as readonly string[]).includes(raw.actualAction)
+      ? { actualAction: raw.actualAction as IntentRecordedAction }
+      : {}),
+    expectedAction: raw.expectedAction as IntentRecordedAction,
+    expectedPolicyId,
+    expectedAgent,
+    ...(typeof raw.expectedModel === 'string' && raw.expectedModel.trim()
+      ? { expectedModel: raw.expectedModel }
+      : {}),
+    deliveryOutcome,
+    ...(counterExample ? { counterExample } : {}),
+    ...(raw.split === 'train' || raw.split === 'holdout' ? { split: raw.split } : {}),
+    ...(typeof raw.note === 'string' && raw.note.trim() ? { note: raw.note } : {})
+  }
 }
 
 export function parseProposalRequest(value: unknown): IntentProposalRequest {
   const raw = value as Record<string, unknown> | null
-  if (!raw || !Array.isArray(raw.intents)) throw new IntentRouterError('提案缺少 intents')
+  if (!raw || (!Array.isArray(raw.intents) && !Array.isArray(raw.deltas)))
+    throw new IntentRouterError('提案缺少 intents 或 deltas')
+  // 有意忽略任何作者自报的 evaluation / approved / verdict 字段
   return {
     tag: typeof raw.tag === 'string' && SHORT_ID.test(raw.tag) ? raw.tag : null,
     summary: typeof raw.summary === 'string' ? raw.summary.trim() : '',
-    intents: raw.intents
+    basePolicyVersion:
+      typeof raw.basePolicyVersion === 'string' && ORCA_ID.test(raw.basePolicyVersion)
+        ? raw.basePolicyVersion
+        : null,
+    ...(Array.isArray(raw.intents) ? { intents: raw.intents } : {}),
+    ...(Array.isArray(raw.deltas) ? { deltas: raw.deltas } : {})
   }
 }

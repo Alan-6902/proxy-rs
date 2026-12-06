@@ -75,6 +75,17 @@ const api: KiroApi = {
       ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.startEvolveWorker, input),
     rollback: (entryId) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.rollback, entryId),
     removeExample: (at) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.removeExample, at),
+    saveLearningCase: (input) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.saveLearningCase, input),
+    removeLearningCase: (caseId) =>
+      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.removeLearningCase, caseId),
+    evaluateProposal: (proposalId) =>
+      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.evaluateProposal, proposalId),
+    applyProposal: (proposalId) =>
+      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.applyProposal, proposalId),
+    dismissProposal: (proposalId) =>
+      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.dismissProposal, proposalId),
+    updateSampleSource: (eventId, sampleSource) =>
+      ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.updateSampleSource, eventId, sampleSource),
     listWorktrees: () => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.listWorktrees),
     agentModels: (refresh) => ipcRenderer.invoke(INTENT_ROUTER_CHANNEL.agentModels, refresh),
     onBenchmarkProgress: (listener) => {

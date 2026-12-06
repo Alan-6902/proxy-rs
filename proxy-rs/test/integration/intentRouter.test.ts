@@ -964,9 +964,13 @@ describe('服务与 hook 端到端', () => {
           ? { ...item, note: '有 live 的 codex worker 就复用' }
           : item
     )
-    expect(
-      service.submitProposal({ tag: null, summary: '收紧两类的派发条件', intents: proposal })
-    ).toMatchObject({ changed: 2 })
+    const submitted = await service.submitProposal({
+      tag: null,
+      summary: '收紧两类的派发条件',
+      intents: proposal
+    })
+    expect(submitted.proposal.status).toBe('candidate')
+    service.applyProposal(submitted.proposal.id)
     // 页面还没同步到这次提案，只改了「解释实现」，把手里的整张旧表存回来
     const edited = opened.map((item) =>
       item.id === 'explain' ? { ...item, model: 'gemini-4-carbon', effort: 'high' } : item
@@ -1291,10 +1295,16 @@ describe('服务与 hook 端到端', () => {
       const proposalFile = join(home, 'proposal.json')
       writeFileSync(proposalFile, JSON.stringify({ summary: '收窄轻量整理', intents }))
       const { stdout } = await run_('propose', proposalFile, '--tag', run.id)
-      expect(stdout).toContain('已直接生效，改动 1 类')
+      expect(stdout).toContain('已提交候选提案')
+      expect(stdout).toContain('未自动覆盖线上规则')
       const bad = join(home, 'bad.json')
       writeFileSync(bad, JSON.stringify({ intents: [{ id: 'other' }] }))
       await expect(run_('propose', bad)).rejects.toThrow()
+      const candidateId = service.evolve().proposals[0].id
+      expect(
+        service.snapshot().config.intents.find((item) => item.id === 'tidy')?.description
+      ).not.toBe('只写摘要')
+      service.applyProposal(candidateId)
       expect(service.evolve().ledger[0]).toMatchObject({
         kind: 'rewrite',
         intentIds: ['tidy'],
@@ -1336,7 +1346,8 @@ describe('服务与 hook 端到端', () => {
         .map((line) => JSON.parse(line) as Record<string, unknown>)
       expect(logged.map((item) => [item.type, item.outcome ?? item.status ?? null])).toEqual([
         ['start', null],
-        ['submit', 'applied'],
+        ['submit', 'candidate'],
+        ['applyProposal', null],
         ['submit', 'unchanged'],
         ['status', 'succeeded'],
         ['rollback', null]
@@ -1347,8 +1358,7 @@ describe('服务与 hook 端到端', () => {
         specFile: started.specFile
       })
       expect(logged[1]).toMatchObject({ runId: run.id, intentIds: ['tidy'] })
-      expect((logged[1].after as IntentPolicy[])[0].description).toBe('只写摘要')
-      expect(logged[3]).toMatchObject({ report: '收窄轻量整理\n\n理由：证据里两次误判' })
+      expect(logged[4]).toMatchObject({ report: '收窄轻量整理\n\n理由：证据里两次误判' })
     })
 
     it('hook 子命令与 Claude PostToolUse 自动回报', async () => {
@@ -1652,7 +1662,14 @@ describe('自进化定时复盘调度', () => {
   it('逐条识别关着：按主代理实际的派发和用户反应复盘，效果对比带上派发前后', async () => {
     await service.save({ classifyEnabled: false, evolveSchedule: '6h' })
     const send = (prompt: string): ReturnType<IntentRouterService['route']> =>
-      service.route({ prompt, host: 'claude', inOrca: true, session: 's1', terminal: 'term_main' })
+      service.route({
+        prompt,
+        host: 'claude',
+        inOrca: true,
+        session: 's1',
+        terminal: 'term_main',
+        cwd: '/work/textkit'
+      })
     // 只有系统消息和 worker 提示词时不复盘
     await send('You have 1 orchestration message. Run `orca orchestration check --run run_zz9`.')
     await send('You are a dispatched worker. 任务：梳理号池调度的全部细节')
@@ -1673,7 +1690,7 @@ describe('自进化定时复盘调度', () => {
     expect(logs.some((line) => line.includes('没有新的派发或用户反馈'))).toBe(true)
 
     const hits = model.requests.length
-    expect(await send('给 textkit 加 wordcount 和 dedupe 两个命令，带测试和文档')).toEqual({
+    expect(await send('给 textkit 加 wordcount 和 dedupe 两个命令，带测试和文档')).toMatchObject({
       skip: 'recordOnly',
       advice: null
     })
@@ -1696,7 +1713,7 @@ describe('自进化定时复盘调度', () => {
     })
     now += 60_000
     // 任务还没交回时叫停；短消息在只记录模式下也照记
-    expect(await send('别派')).toEqual({ skip: 'recordOnly', advice: null })
+    expect(await send('别派')).toMatchObject({ skip: 'recordOnly', advice: null })
     now += 10 * 60_000
     orca.tasks = [
       {
@@ -1716,8 +1733,8 @@ describe('自进化定时复盘调度', () => {
     expect(orca.started).toHaveLength(1)
     const spec = readFileSync(orca.started[0].specFile, 'utf8')
     expect(spec).toContain('# 派发策略复盘')
-    expect(spec).toContain('起最近 3 条用户消息')
-    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0）')
+    expect(spec).toContain('起最近 3 条真实业务用户消息')
+    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0')
     expect(spec).toContain('任务还没交回就被用户叫停 1 次')
     expect(spec).toContain('"action": "dispatch"')
     expect(spec).toContain('textkit 新增 wordcount 与 dedupe 命令')
@@ -1736,7 +1753,13 @@ describe('自进化定时复盘调度', () => {
         item.id === 'implement' ? { ...item, note: '用户叫停过的同类任务自己做' } : item
       )
     now += 60_000
-    service.submitProposal({ summary: '收紧实现类的派发条件', intents, tag: run.id })
+    const submitted = await service.submitProposal({
+      summary: '收紧实现类的派发条件',
+      intents,
+      tag: run.id
+    })
+    expect(submitted.proposal.status).toBe('candidate')
+    service.applyProposal(submitted.proposal.id)
     const effect = service.evolve().effects[0]
     expect(effect.dispatch?.before).toMatchObject({
       messages: 3,
@@ -1767,7 +1790,14 @@ describe('自进化定时复盘调度', () => {
   it('任务已经交回、结果还没同步到：这时说「你自己做」不算叫停', async () => {
     await service.save({ classifyEnabled: false })
     const send = (prompt: string): ReturnType<IntentRouterService['route']> =>
-      service.route({ prompt, host: 'claude', inOrca: true, session: 's1', terminal: 'term_main' })
+      service.route({
+        prompt,
+        host: 'claude',
+        inOrca: true,
+        session: 's1',
+        terminal: 'term_main',
+        cwd: '/work/textkit'
+      })
     await send('给 textkit 加 wordcount 和 dedupe 两个命令，带测试和文档')
     now += 60_000
     const dispatchedTask = {
@@ -1795,7 +1825,7 @@ describe('自进化定时复盘调度', () => {
       worktree: '/tmp/worktree-a'
     })
     const spec = readFileSync(orca.started[0].specFile, 'utf8')
-    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0）')
+    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0')
     expect(spec).toContain('任务还没交回就被用户叫停 0 次')
     expect(spec).not.toContain('"signal": "stopped"')
   })
@@ -2462,7 +2492,7 @@ describe('主代理自主派发的复盘材料', () => {
       hookPath: '/tmp/intent-hook.py',
       rulesFile: '/tmp/rules/auto-subagents.md'
     })
-    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0）')
+    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0')
     expect(spec).toContain('用户点名派给某个执行者 1 次；要求重来或重发 1 次')
     expect(spec).toContain('/tmp/rules/auto-subagents.md')
     expect(spec).toContain(

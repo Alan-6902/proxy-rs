@@ -178,7 +178,7 @@ export const intentRouterZh = {
   jevState_starting: '加载中',
   jevState_ready: '就绪',
   jevState_failed: '异常',
-  postHookRow: 'Claude Code（自动回收反馈）',
+  postHookRow: 'Claude Code（自动回收先问与自主派发/续发回执）',
   statsTitle: '识别统计',
   statsHelp:
     '按每条识别归类；「兜底」指本想派发却被降级，或没识别成任何一类，最后由主 agent 自己做。',
@@ -231,7 +231,9 @@ export const intentRouterZh = {
     retry: '重来',
     dispatched: '已派',
     dispatchResult: '有结果',
-    label: '已标注'
+    label: '已标注',
+    decision: '已记决策',
+    sampleSource: '已标来源'
   },
   dispatchStatus: {
     succeeded: '成功',
@@ -245,7 +247,7 @@ export const intentRouterZh = {
   effortLabel: '强度',
   workerTitle: 'Orca 进化 worker',
   workerHelp:
-    'worker 读取反馈证据，自己判断改动是否有价值：有价值就提交并直接生效（记入下方台账，可回滚），没价值就舍弃。',
+    'worker 读取脱敏真实业务证据后提交按行候选增量，系统在独立留出集与不该派反例上验证通过才生效，其余保留为候选待审。',
   worktreeLabel: 'Orca 工作区',
   worktreeLoading: '读取工作区…',
   worktreeNone: '请选择工作区',
@@ -293,7 +295,130 @@ export const intentRouterZh = {
     '主代理派发，前 {days} 天 → 后 {days} 天：消息 {beforeMessages}→{afterMessages}，派发 {beforeDispatched}→{afterDispatched}，成功 {beforeOk}→{afterOk}，失败 {beforeFail}→{afterFail}，被叫停 {beforeStopped}→{afterStopped}，点名派发 {beforeNamed}→{afterNamed}，重来 {beforeRetries}→{afterRetries}',
   examplesTitle: '示例记忆',
   examplesHelp: '你标注过的样本；识别时取最相似的 3 条拼进提示词。批量对比不使用它们。',
-  examplesEmpty: '还没有示例。在服务页的最近识别里给记录标注意图即可加入。'
+  examplesEmpty: '还没有示例。在服务页的最近识别里给记录标注意图即可加入。',
+  overviewTitle: '派发复盘概览',
+  overviewHelp:
+    '区分真实业务、探针/维护、未知来源与未关联任务；「路由偏好」与「交付一次通过」分轨统计，worker 成功退出不等于用户验收。',
+  policyVersionLabel: '策略版本 {version}',
+  sampleTotal: '总记录 {count}',
+  sampleBusiness: '真实业务 {count}',
+  sampleIsolated: '已隔离（探针 {probe} · 维护 {maintenance}）',
+  sampleUnknown: '未知来源 {count}',
+  unlinkedCount: '未关联任务 {count}',
+  unknownDecisionCount: '决策未知 {count}',
+  routingTrackTitle: '路由是否符合偏好',
+  routingTrackLine: '已标 {labeled} · 符合偏好 {matched} · 纠正 {corrected} · 未知 {unknown}',
+  deliveryTrackTitle: '交付是否一次通过',
+  deliveryTrackLine:
+    '已退出待验收 {pending} · 一次通过 {accepted} · 质量返工 {rework} · 换需求 {scope} · 环境/启动故障 {env}',
+  reviewSamplesTitle: '近期需核对 / 已纠正样本（{count}）',
+  reviewSamplesEmpty: '暂无可核对的自主派发记录。',
+  unlinkedTitle: '未关联任务（可观测但未归属，{count}）',
+  unlinkedHelp: '缺少稳定关联 ID 或存在歧义的观测记录；既不计为自己做，也不学习为失败。',
+  correctAction: '纠正 / 标例',
+  closeForm: '收起',
+  saveCase: '保存案例',
+  caseSaved: '已保存学习案例',
+  preContextLabel: '决策前上下文',
+  preContextNotePlaceholder: '简短补充上下文（自动脱敏，≤120字）',
+  expectedActionLabel: '期望动作',
+  expectedAgentLabel: '期望执行者（可选）',
+  deliveryOutcomeLabel: '交付验收 / 返因',
+  counterExamplePlaceholder: '可选相邻反例摘要（如：仅在讨论时不要派）',
+  counterActionLabel: '反例期望',
+  caseNotePlaceholder: '简短备注（自动脱敏）',
+  sampleSourceLabel: '样本来源',
+  sampleSource: {
+    business: '真实业务',
+    probe: '探针实测',
+    maintenance: '规则维护',
+    unknown: '未知来源'
+  },
+  recordedAction: {
+    self: '明确自己做',
+    dispatch: '打算新派',
+    follow_up: '续发原 worker',
+    unknown: '未知'
+  },
+  deliveryOutcome: {
+    accepted_first_pass: '一次通过',
+    rework_quality: '不合格返工',
+    scope_change: '用户换需求',
+    env_failure: '环境/启动故障',
+    unknown: '未表态/未知'
+  },
+  preContext: {
+    plan_agreed: '方案已定',
+    worker_just_delivered: '原 worker 刚交付',
+    discussing_only: '仅在讨论',
+    small_local_edit: '局部小改动',
+    cross_module_work: '跨模块/多文件',
+    gui_required: '必须桌面界面',
+    other: '其他'
+  },
+  gapReason: {
+    missing_creator_and_receipt: '无创建终端且未收到受信任回执',
+    no_matching_session_event: '同会话未找到对应用户消息',
+    missing_correlation_id: '回执缺少可靠关联标识',
+    ambiguous_terminal_session: '同终端多会话存在歧义',
+    unmatched_creator_terminal: '创建终端无对应用户消息'
+  },
+  candidatesTitle: '候选规则提案',
+  candidatesHelp:
+    '系统提案先以按行增量保留为候选，在真实业务案例（含留出集与不该派反例）上做离线路由对比，不悄悄覆盖线上规则。',
+  candidatesEmpty: '当前没有待处理的候选规则提案。',
+  evalStatus: {
+    unevaluated: '未评估',
+    passed: '验证通过',
+    blocked: '已拦截保留'
+  },
+  blockReason: {
+    no_judge_model: '无可用裁判模型',
+    judge_failed: '裁判调用失败',
+    rule_conflict: '存在版本/行冲突',
+    insufficient_cases: '有效业务案例不足',
+    insufficient_holdout: '留出验证案例不足',
+    no_trusted_expectations: '缺少可信预期',
+    missing_no_dispatch_protection: '缺少不该派反例保护',
+    counter_example_regression: '破坏不该派反例',
+    regression: '存在验证退化',
+    no_improvement: '未产生正向纠正'
+  },
+  verdict: {
+    improved: '新增纠正',
+    regressed: '退化',
+    counter_example_violated: '反例破防',
+    unchanged_pass: '保持正确',
+    unchanged_fail: '仍未纠正',
+    unknown: '未知'
+  },
+  evalSummaryLine:
+    '案例 {total}（留出 {holdout} · 反例保护 {noDispatch}）· 新增纠正 {improved} · 退化 {regressed} · 反例破防 {violations} · 未知 {unknown}',
+  evalDivergenceTitle: '候选与当前规则分歧案例（{diff}/{total}）',
+  evalRevalidate: '重新验证',
+  evalApply: '手工采纳',
+  evalDismiss: '舍弃',
+  evalHoldoutBadge: '留出集',
+  evalCounterBadge: '反例',
+  evalAppliedNotice: '已手工采纳候选提案并写入台账',
+  evalValidatedNotice: '已完成候选规则离线验证',
+  evalDismissedNotice: '已舍弃该候选提案',
+  evalBaseVersion: '依据版本 {version}',
+  evalConflictWarning: '行冲突：{ids}',
+  casesTitle: '纠正学习案例（{count}）',
+  casesHelp:
+    '仅真实业务且非环境故障/非换需求的案例参与候选规则验证，系统自动留出一组案例防止过拟合。',
+  casesEmpty: '还没有人工纠正案例。可在上方「近期需核对样本」里快速标例。',
+  handoverTitle: '可复用任务单建议（只读）',
+  handoverHelp:
+    '从重复出现的真实业务任务提炼，仅供复制参考；不会自动修改全局规则、安装技能或执行。',
+  handoverEmpty: '重复真实业务任务不足 2 次，暂未生成任务单建议。',
+  handoverMeta: '出现 {occurrences} 次 · 返工/续发 {rework} 次',
+  handoverCopy: '复制任务单',
+  handoverCommands: '建议命令',
+  handoverAcceptance: '验收标准',
+  handoverBoundaries: '边界约束',
+  handoverSources: '脱敏证据来源'
 }
 
 export type IntentRouterStrings = typeof intentRouterZh
@@ -482,7 +607,7 @@ export const intentRouterEn: IntentRouterStrings = {
   jevState_starting: 'Loading',
   jevState_ready: 'Ready',
   jevState_failed: 'Error',
-  postHookRow: 'Claude Code (collects feedback)',
+  postHookRow: 'Claude Code (collects answers, dispatches & follow-ups)',
   statsTitle: 'Routing stats',
   statsHelp:
     'Each request falls into one bucket. Fallback means a dispatch was downgraded or nothing matched, so the agent did it itself.',
@@ -536,7 +661,9 @@ export const intentRouterEn: IntentRouterStrings = {
     retry: 'Redo',
     dispatched: 'Dispatched',
     dispatchResult: 'Result',
-    label: 'Labelled'
+    label: 'Labelled',
+    decision: 'Decision',
+    sampleSource: 'Source'
   },
   dispatchStatus: {
     succeeded: 'Succeeded',
@@ -550,7 +677,7 @@ export const intentRouterEn: IntentRouterStrings = {
   effortLabel: 'Effort',
   workerTitle: 'Orca evolve worker',
   workerHelp:
-    'The worker reads the evidence and decides whether a change is worth it: worthwhile changes are applied right away (logged in the ledger below, revertible), the rest are dropped.',
+    'The worker submits per-row candidate deltas from redacted business evidence; proposals are kept as candidates until independent holdout validation passes or you apply them manually.',
   worktreeLabel: 'Orca workspace',
   worktreeLoading: 'Loading workspaces…',
   worktreeNone: 'Pick a workspace',
@@ -601,5 +728,131 @@ export const intentRouterEn: IntentRouterStrings = {
   examplesTitle: 'Example memory',
   examplesHelp:
     'Samples you labelled; the 3 most similar go into the classifier prompt. Benchmarks do not use them.',
-  examplesEmpty: 'No examples yet. Label a recent request on the Service tab to add one.'
+  examplesEmpty: 'No examples yet. Label a recent request on the Service tab to add one.',
+  overviewTitle: 'Dispatch review overview',
+  overviewHelp:
+    'Separates real business samples, probes/maintenance, unknown sources and unlinked tasks; tracks routing preference separately from first-pass delivery acceptance.',
+  policyVersionLabel: 'Policy {version}',
+  sampleTotal: 'Total {count}',
+  sampleBusiness: 'Business {count}',
+  sampleIsolated: 'Isolated (probe {probe} · maint {maintenance})',
+  sampleUnknown: 'Unknown source {count}',
+  unlinkedCount: 'Unlinked {count}',
+  unknownDecisionCount: 'Unknown decision {count}',
+  routingTrackTitle: 'Routing matches preference',
+  routingTrackLine:
+    'Labelled {labeled} · Matched {matched} · Corrected {corrected} · Unknown {unknown}',
+  deliveryTrackTitle: 'First-pass delivery acceptance',
+  deliveryTrackLine:
+    'Exited pending review {pending} · First-pass ok {accepted} · Quality rework {rework} · Scope change {scope} · Env/launch fail {env}',
+  reviewSamplesTitle: 'Recent samples to review / corrected ({count})',
+  reviewSamplesEmpty: 'No autonomous dispatch records to review yet.',
+  unlinkedTitle: 'Unlinked tasks (observable, unattributed, {count})',
+  unlinkedHelp:
+    'Observed without a reliable correlation ID or with ambiguity; never counted as self or learned as failure.',
+  correctAction: 'Correct / Label',
+  closeForm: 'Close',
+  saveCase: 'Save case',
+  caseSaved: 'Learning case saved',
+  preContextLabel: 'Pre-decision context',
+  preContextNotePlaceholder: 'Brief context note (redacted, ≤120 chars)',
+  expectedActionLabel: 'Expected action',
+  expectedAgentLabel: 'Expected agent (optional)',
+  deliveryOutcomeLabel: 'Delivery outcome',
+  counterExamplePlaceholder:
+    'Optional adjacent counter-example summary (e.g. do not dispatch when discussing)',
+  counterActionLabel: 'Counter-example action',
+  caseNotePlaceholder: 'Brief note (redacted)',
+  sampleSourceLabel: 'Sample source',
+  sampleSource: {
+    business: 'Business',
+    probe: 'Probe',
+    maintenance: 'Maintenance',
+    unknown: 'Unknown'
+  },
+  recordedAction: {
+    self: 'Explicit self',
+    dispatch: 'New dispatch',
+    follow_up: 'Follow-up worker',
+    unknown: 'Unknown'
+  },
+  deliveryOutcome: {
+    accepted_first_pass: 'Accepted first pass',
+    rework_quality: 'Quality rework',
+    scope_change: 'Scope change',
+    env_failure: 'Env / launch failure',
+    unknown: 'Unstated / unknown'
+  },
+  preContext: {
+    plan_agreed: 'Plan agreed',
+    worker_just_delivered: 'Worker just delivered',
+    discussing_only: 'Discussing only',
+    small_local_edit: 'Small local edit',
+    cross_module_work: 'Cross-module work',
+    gui_required: 'Desktop GUI required',
+    other: 'Other'
+  },
+  gapReason: {
+    missing_creator_and_receipt: 'Missing creator terminal and trusted receipt',
+    no_matching_session_event: 'No matching user prompt in same session',
+    missing_correlation_id: 'Receipt lacks reliable correlation ID',
+    ambiguous_terminal_session: 'Multiple sessions on same terminal',
+    unmatched_creator_terminal: 'Creator terminal has no matching prompt'
+  },
+  candidatesTitle: 'Candidate rule proposals',
+  candidatesHelp:
+    'System proposals are kept as per-row deltas and evaluated offline against real business cases (with holdout & no-dispatch counter-examples) before applying.',
+  candidatesEmpty: 'No pending candidate proposals.',
+  evalStatus: {
+    unevaluated: 'Unevaluated',
+    passed: 'Passed',
+    blocked: 'Blocked (kept as candidate)'
+  },
+  blockReason: {
+    no_judge_model: 'No judge model available',
+    judge_failed: 'Judge call failed',
+    rule_conflict: 'Policy version / row conflict',
+    insufficient_cases: 'Not enough business cases',
+    insufficient_holdout: 'Not enough holdout cases',
+    no_trusted_expectations: 'No trusted expectations',
+    missing_no_dispatch_protection: 'Missing no-dispatch counter-example',
+    counter_example_regression: 'No-dispatch counter-example violated',
+    regression: 'Regression detected',
+    no_improvement: 'No net improvement'
+  },
+  verdict: {
+    improved: 'Improved',
+    regressed: 'Regressed',
+    counter_example_violated: 'Counter-example violated',
+    unchanged_pass: 'Unchanged pass',
+    unchanged_fail: 'Unchanged fail',
+    unknown: 'Unknown'
+  },
+  evalSummaryLine:
+    'Cases {total} (holdout {holdout} · no-dispatch {noDispatch}) · Improved {improved} · Regressed {regressed} · Counter violated {violations} · Unknown {unknown}',
+  evalDivergenceTitle: 'Divergent cases vs current rules ({diff}/{total})',
+  evalRevalidate: 'Re-evaluate',
+  evalApply: 'Apply manually',
+  evalDismiss: 'Dismiss',
+  evalHoldoutBadge: 'Holdout',
+  evalCounterBadge: 'Counter',
+  evalAppliedNotice: 'Candidate proposal applied manually and recorded in ledger',
+  evalValidatedNotice: 'Offline candidate validation finished',
+  evalDismissedNotice: 'Candidate proposal dismissed',
+  evalBaseVersion: 'Base {version}',
+  evalConflictWarning: 'Row conflicts: {ids}',
+  casesTitle: 'Learning cases ({count})',
+  casesHelp:
+    'Only real business cases (excluding env failures and scope changes) validate candidate rules; a holdout subset is reserved automatically.',
+  casesEmpty: 'No labelled learning cases yet. Label a sample in the overview above.',
+  handoverTitle: 'Reusable handover task suggestions (read-only)',
+  handoverHelp:
+    'Distilled from repeated real business tasks for copying; never modifies global rules, installs skills, or executes automatically.',
+  handoverEmpty: 'Need at least 2 repeated business tasks to suggest a handover template.',
+  handoverMeta: '{occurrences} occurrences · {rework} rework/follow-up',
+  handoverCopy: 'Copy template',
+  handoverCommands: 'Commands',
+  handoverAcceptance: 'Acceptance',
+  handoverBoundaries: 'Boundaries',
+  handoverSources: 'Redacted evidence'
 }

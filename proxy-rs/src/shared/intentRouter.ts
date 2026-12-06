@@ -20,7 +20,13 @@ export const INTENT_ROUTER_CHANNEL = {
   rollback: 'intent-router:rollback',
   removeExample: 'intent-router:remove-example',
   listWorktrees: 'intent-router:list-worktrees',
-  agentModels: 'intent-router:agent-models'
+  agentModels: 'intent-router:agent-models',
+  saveLearningCase: 'intent-router:save-learning-case',
+  removeLearningCase: 'intent-router:remove-learning-case',
+  evaluateProposal: 'intent-router:evaluate-proposal',
+  applyProposal: 'intent-router:apply-proposal',
+  dismissProposal: 'intent-router:dismiss-proposal',
+  updateSampleSource: 'intent-router:update-sample-source'
 } as const
 
 export const INTENT_ROUTER_EVENT = {
@@ -43,7 +49,11 @@ export const INTENT_ROUTER_TOKEN_HEADER = 'x-intent-token'
 export const INTENT_ROUTER_ROUTE_PATH = '/v1/route'
 /** hook / 主 agent 回报反馈（先问的选择、派发的 dispatch） */
 export const INTENT_ROUTER_FEEDBACK_PATH = '/v1/feedback'
-/** 进化 worker 提交改写后的意图表 */
+/** 受信任 hook / 主代理回报决策意向、新派/续发回执 */
+export const INTENT_ROUTER_DECISION_PATH = '/v1/decision'
+/** 轻量人工纠正与学习案例入口 */
+export const INTENT_ROUTER_CASE_PATH = '/v1/case'
+/** 进化 worker 提交改写后的意图表（按行候选增量或整表转增量） */
 export const INTENT_ROUTER_PROPOSAL_PATH = '/v1/proposal'
 /** 建议 id 写进派发标题与询问文本的标记：[ir:<id>]；进化 worker 用 [ir-evolve:<id>] */
 export const INTENT_TAG_PATTERN = /\[ir:([a-z0-9]{6,16})\]/
@@ -418,17 +428,86 @@ export interface IntentAdvice {
   text: string
 }
 
+/** 自主派发四态决策意向：明确自己做 / 打算新派 / 续发原 worker / 未知 */
+export const INTENT_RECORDED_ACTIONS = ['self', 'dispatch', 'follow_up', 'unknown'] as const
+export type IntentRecordedAction = (typeof INTENT_RECORDED_ACTIONS)[number]
+
+/** 样本来源隔离：真实业务 / 探针实测 / 规则维护 / 未知来源 */
+export const INTENT_SAMPLE_SOURCES = ['business', 'probe', 'maintenance', 'unknown'] as const
+export type IntentSampleSource = (typeof INTENT_SAMPLE_SOURCES)[number]
+
+/** 任务归属状态：已可靠关联 / 可观测但未归属 / 未观测到任务 */
+export const INTENT_ATTRIBUTION_STATES = [
+  'resolved',
+  'observable_unattributed',
+  'unobserved'
+] as const
+export type IntentAttributionStatus = (typeof INTENT_ATTRIBUTION_STATES)[number]
+
+/** 任务或回执的匹配依据 */
+export const INTENT_MATCH_BY = [
+  'tag',
+  'explicit',
+  'session_receipt',
+  'task_id',
+  'dispatch_id',
+  'terminal',
+  'unmatched'
+] as const
+export type IntentMatchBy = (typeof INTENT_MATCH_BY)[number]
+
+/** 无法可靠归属时的精确缺口原因 */
+export const INTENT_UNLINKED_GAP_REASONS = [
+  'missing_creator_and_receipt',
+  'no_matching_session_event',
+  'missing_correlation_id',
+  'ambiguous_terminal_session',
+  'unmatched_creator_terminal'
+] as const
+export type IntentUnlinkedGapReason = (typeof INTENT_UNLINKED_GAP_REASONS)[number]
+
+/** 决策前上下文标签 */
+export const INTENT_PRE_CONTEXT_TAGS = [
+  'plan_agreed',
+  'worker_just_delivered',
+  'discussing_only',
+  'small_local_edit',
+  'cross_module_work',
+  'gui_required',
+  'other'
+] as const
+export type IntentPreContextTag = (typeof INTENT_PRE_CONTEXT_TAGS)[number]
+
+/** 交付验收与返工原因（与路由偏好、worker 退出状态严格分开） */
+export const INTENT_DELIVERY_OUTCOMES = [
+  'accepted_first_pass',
+  'rework_quality',
+  'scope_change',
+  'env_failure',
+  'unknown'
+] as const
+export type IntentDeliveryOutcome = (typeof INTENT_DELIVERY_OUTCOMES)[number]
+
+export type IntentCaseSplit = 'train' | 'holdout'
+export type IntentDispatchDeliveryMode = 'follow_up' | 'reopened' | 'started_fresh'
+
 export interface IntentRouteRequest {
   prompt: string
   host: IntentHost
   inOrca: boolean
   cwd?: string
-  /** 宿主的会话 id；没有时按宿主 + cwd 归并 */
+  /** 宿主的会话 id；没有时按宿主 + cwd 归并，但不视为可靠原生会话 id */
   session?: string
   /** 上一轮助手回复的末尾；空串表示会话第一条消息，缺省表示 hook 读不到 */
   context?: string
-  /** 发消息的 Orca 终端（ORCA_TERMINAL_HANDLE）；用来对回这条消息之后派出的 Orca 任务 */
+  /** 发消息的 Orca 终端（ORCA_TERMINAL_HANDLE）；结构化会话可能为空 */
   terminal?: string
+  /** 发消息的 Orca 窗格键（ORCA_PANE_KEY / ORCA_AGENT_PANE）；结构化会话可能为空 */
+  pane?: string
+  /** 当前环境变量中可得的 Orca Run ID */
+  orcaRunId?: string
+  /** 显式标注样本来源（探针/维护/业务） */
+  sampleSource?: IntentSampleSource
 }
 
 export type IntentSkipReason =
@@ -445,6 +524,10 @@ export type IntentSkipReason =
 export interface IntentRouteResponse {
   skip: IntentSkipReason | null
   advice: IntentAdvice | null
+  /** 本条记录对应的事件 id，供受信任回执精确关联 */
+  eventId?: string
+  /** 记录发生时生效的策略表版本指纹 */
+  policyVersion?: string
   error?: string
 }
 
@@ -477,9 +560,25 @@ export interface IntentRouteEvent {
   at: number
   host: IntentHost
   session: string
+  /** session 是否来自宿主原生 session_id（而非 host:cwd 退化拼接） */
+  sessionReliable?: boolean
   inOrca: boolean
-  /** 发消息的 Orca 终端；老记录和不在 Orca 里的没有 */
+  /** 发消息的 Orca 终端；结构化主会话和不在 Orca 里的没有 */
   terminal?: string
+  /** 发消息的 Orca 窗格键；结构化主会话可能没有 */
+  pane?: string
+  /** 发消息时环境变量中的 Orca Run ID */
+  orcaRunId?: string
+  /** 脱敏后的工作区末端标识，用于样本来源与复盘核对 */
+  cwdTag?: string
+  /** 样本来源分级；历史老记录缺省，读出时按 unknown 隔离 */
+  sampleSource?: IntentSampleSource
+  /** 当时生效的策略表版本指纹 */
+  policyVersion?: string
+  /** 决策所依据的策略行 id（如有明确依据） */
+  policyId?: string | null
+  /** 脱敏后的上下文短摘要（最多 200 字，无隐藏推理） */
+  contextSummary?: string
   prompt: string
   skip: IntentSkipReason | null
   error?: string
@@ -508,12 +607,16 @@ export type IntentFeedbackKind =
   | 'correction'
   /** 建议之后用户要求重来，或重发了相似的消息 */
   | 'retry'
-  /** 主 agent 按建议派发了（带 dispatch） */
+  /** 主 agent 按建议或自主派发了（带 taskId / dispatchId） */
   | 'dispatched'
   /** Orca 上派发任务的结果 */
   | 'dispatchResult'
   /** 用户在页面上标注了真实意图 */
   | 'label'
+  /** 受信任入口显式记录的决策意向（明确自己做 / 打算新派 / 续发原 worker / 未知） */
+  | 'decision'
+  /** 人工修改样本来源分级 */
+  | 'sampleSource'
 
 export type IntentFeedbackSource = 'hook' | 'command' | 'message' | 'orca' | 'ui'
 export type IntentDispatchStatus = 'succeeded' | 'failed' | 'stuck'
@@ -526,9 +629,30 @@ export interface IntentFeedbackEvent {
   kind: IntentFeedbackKind
   source: IntentFeedbackSource
   choice?: IntentChoice
+  agent?: IntentAgent
   model?: string
+  effort?: string
   dispatchId?: string
   taskId?: string
+  /** 续发原 worker 时指向的前序 dispatchId */
+  followUpOf?: string
+  /** 续发/重开投递形态 */
+  delivery?: IntentDispatchDeliveryMode
+  /** 明确记录的决策意向 */
+  intendedAction?: IntentRecordedAction
+  /** 是否真的发起了 Orca 派发/续发 */
+  dispatched?: boolean
+  /** 派发启动阶段环境/模型失败原因（不扣成派发偏好） */
+  launchError?: string
+  /** 归属匹配方式 */
+  matchedBy?: IntentMatchBy
+  /** 当时策略版本与策略行 */
+  policyVersion?: string
+  policyId?: string
+  /** 样本来源覆盖 */
+  sampleSource?: IntentSampleSource
+  /** 幂等去重键 */
+  dedupeKey?: string
   status?: IntentDispatchStatus
   /** 同一建议在 Orca 上派过几次（含重试） */
   attempts?: number
@@ -619,6 +743,235 @@ export interface IntentSuggestion {
   target?: IntentTarget
 }
 
+export type IntentPolicyDeltaOp = 'update' | 'add' | 'remove'
+
+/** 按行的候选策略增量 */
+export interface IntentPolicyDelta {
+  op: IntentPolicyDeltaOp
+  id: string
+  base?: IntentPolicy
+  after?: IntentPolicy
+  reason?: string
+}
+
+export type IntentEvalCaseVerdict =
+  | 'improved'
+  | 'regressed'
+  | 'counter_example_violated'
+  | 'unchanged_pass'
+  | 'unchanged_fail'
+  | 'unknown'
+
+export interface IntentEvalDecisionSnapshot {
+  action: IntentRecordedAction
+  policyId: string | null
+  agent: IntentAgent | null
+  reason: string
+}
+
+export interface IntentProposalEvalCase {
+  caseId: string
+  promptSummary: string
+  preContext: IntentPreContextTag[]
+  isHoldout: boolean
+  isCounterExample: boolean
+  expectedAction: IntentRecordedAction
+  expectedAgent: IntentAgent | null
+  expectedPolicyId: string | null
+  oldDecision: IntentEvalDecisionSnapshot
+  candidateDecision: IntentEvalDecisionSnapshot
+  verdict: IntentEvalCaseVerdict
+}
+
+export type IntentProposalEvalStatus = 'unevaluated' | 'passed' | 'blocked'
+
+export type IntentProposalBlockReason =
+  | 'no_judge_model'
+  | 'judge_failed'
+  | 'rule_conflict'
+  | 'insufficient_cases'
+  | 'insufficient_holdout'
+  | 'no_trusted_expectations'
+  | 'missing_no_dispatch_protection'
+  | 'counter_example_regression'
+  | 'regression'
+  | 'no_improvement'
+
+export interface IntentProposalEvaluation {
+  evaluatedAt: number
+  status: IntentProposalEvalStatus
+  judgeLabel: string | null
+  basePolicyVersion: string
+  currentPolicyVersion: string
+  conflictIds: string[]
+  totalCases: number
+  holdoutCases: number
+  noDispatchCases: number
+  improved: number
+  regressed: number
+  counterExampleViolations: number
+  unchangedPass: number
+  unchangedFail: number
+  unknown: number
+  holdoutImproved: number
+  holdoutRegressed: number
+  blockedReasons: IntentProposalBlockReason[]
+  cases: IntentProposalEvalCase[]
+}
+
+export interface IntentLearningCounterExample {
+  promptSummary: string
+  preContext: IntentPreContextTag[]
+  preContextNote?: string
+  expectedAction: IntentRecordedAction
+  expectedAgent?: IntentAgent | null
+  note?: string
+}
+
+/** 轻量人工纠正/标例形成的学习案例（脱敏、最小必要字段） */
+export interface IntentLearningCase {
+  id: string
+  at: number
+  eventId?: string
+  sampleSource: IntentSampleSource
+  host: IntentHost
+  inOrca: boolean
+  promptSummary: string
+  preContext: IntentPreContextTag[]
+  preContextNote?: string
+  actualAction: IntentRecordedAction
+  expectedAction: IntentRecordedAction
+  expectedPolicyId?: string | null
+  expectedAgent?: IntentAgent | null
+  expectedModel?: string
+  deliveryOutcome: IntentDeliveryOutcome
+  counterExample?: IntentLearningCounterExample
+  split?: IntentCaseSplit
+  note?: string
+  sourcePolicyVersion?: string
+}
+
+export interface IntentLearningCaseInput {
+  id?: string
+  eventId?: string
+  sampleSource?: IntentSampleSource
+  host?: IntentHost
+  inOrca?: boolean
+  promptSummary?: string
+  preContext?: IntentPreContextTag[]
+  preContextNote?: string
+  actualAction?: IntentRecordedAction
+  expectedAction: IntentRecordedAction
+  expectedPolicyId?: string | null
+  expectedAgent?: IntentAgent | null
+  expectedModel?: string
+  deliveryOutcome?: IntentDeliveryOutcome
+  counterExample?: IntentLearningCounterExample | null
+  split?: IntentCaseSplit
+  note?: string
+}
+
+/** 可观测但尚未可靠归属到具体用户消息的任务/回执 */
+export interface IntentUnlinkedTask {
+  key: string
+  at: number
+  updatedAt: number
+  source: 'orca' | 'hook' | 'command'
+  attribution: 'observable_unattributed'
+  gapReason: IntentUnlinkedGapReason
+  taskId?: string
+  dispatchId?: string
+  followUpOf?: string
+  runId?: string
+  session?: string
+  terminal?: string
+  host?: IntentHost
+  agent?: IntentAgent
+  model?: string
+  titleSummary?: string
+  status?: IntentDispatchStatus | 'running' | 'launch_failed'
+  createdAt?: number
+  completedAt?: number
+  launchError?: string
+}
+
+export interface IntentHandoverEvidenceSource {
+  eventId: string
+  taskId?: string
+  summary: string
+  outcome: string
+}
+
+/** 重复任务沉淀的可复用简短任务单建议（只读参考，不自动改规则或执行） */
+export interface IntentHandoverTemplate {
+  id: string
+  title: string
+  category: string
+  occurrences: number
+  reworkCount: number
+  commands: string[]
+  acceptance: string[]
+  boundaries: string[]
+  evidenceSources: IntentHandoverEvidenceSource[]
+  markdown: string
+}
+
+export interface IntentReviewSampleItem {
+  eventId: string
+  at: number
+  host: IntentHost
+  sessionLabel: string
+  promptSummary: string
+  sampleSource: IntentSampleSource
+  intendedAction: IntentRecordedAction
+  actuallyDispatched: boolean | null
+  taskOutcome: IntentDispatchStatus | 'running' | 'launch_failed' | null
+  attribution: IntentAttributionStatus
+  matchedBy: IntentMatchBy
+  policyVersion: string | null
+  policyId: string | null
+  taskIds: string[]
+  dispatchIds: string[]
+  followUpOf: string | null
+  named: IntentChoice | null
+  signal: 'stopped' | 'retry' | null
+  caseId: string | null
+  expectedAction: IntentRecordedAction
+  deliveryOutcome: IntentDeliveryOutcome
+  preContext: IntentPreContextTag[]
+  needsReview: boolean
+}
+
+export interface IntentDispatchOverview {
+  samples: {
+    total: number
+    business: number
+    probe: number
+    maintenance: number
+    unknown: number
+  }
+  attribution: {
+    resolved: number
+    unlinkedTasks: number
+    unknownDecision: number
+  }
+  routing: {
+    labeledCases: number
+    matchedPreference: number
+    corrected: number
+    unknown: number
+  }
+  delivery: {
+    succeededExitPendingReview: number
+    acceptedFirstPass: number
+    reworkQuality: number
+    scopeChange: number
+    envFailure: number
+    unknown: number
+  }
+  reviewSamples: IntentReviewSampleItem[]
+}
+
 export interface IntentProposal {
   id: string
   at: number
@@ -626,8 +979,16 @@ export interface IntentProposal {
   runId: string | null
   summary: string
   intents: IntentPolicy[]
-  /** applied：与现有表有差异并已生效；rejected：没有差异被舍弃；pending 只出现在旧记录里 */
-  status: 'pending' | 'applied' | 'rejected'
+  /** 依据的策略表版本指纹 */
+  basePolicyVersion?: string
+  /** 按行候选增量 */
+  deltas?: IntentPolicyDelta[]
+  /** 本次复盘给提案作者看过（参与改规则）的案例 id */
+  trainingCaseIds?: string[]
+  /** 独立离线评估结果 */
+  evaluation?: IntentProposalEvaluation
+  /** candidate：保留为候选等待验证或人工确认；applied：已生效；rejected：无差异或已舍弃；pending：旧记录 */
+  status: 'candidate' | 'pending' | 'applied' | 'rejected'
 }
 
 export interface IntentLedgerEntry {
@@ -688,6 +1049,12 @@ export interface IntentEvolveRun {
   status: 'started' | 'running' | 'succeeded' | 'failed' | 'stuck'
   /** 手动点「立即复盘」还是定时触发；旧记录没有 */
   trigger?: IntentEvolveTrigger
+  /** 复盘发起时的策略表版本指纹 */
+  basePolicyVersion?: string
+  /** 本次复盘放进证据里的学习案例 id（留出集排除在外） */
+  trainingCaseIds?: string[]
+  /** 为本次复盘留出的验证集案例 id */
+  holdoutCaseIds?: string[]
   /** worker 的 worker_done 回报（标题 + 正文），从 Orca 同步回来 */
   report?: string
 }
@@ -700,9 +1067,16 @@ export function isEvolveRunActive(run: Pick<IntentEvolveRun, 'status'>): boolean
 export type IntentEvolveTrigger = 'manual' | 'schedule'
 
 export interface IntentEvolveSnapshot {
+  /** 当前策略表版本指纹 */
+  policyVersion: string
   ledger: IntentLedgerEntry[]
   effects: IntentEffect[]
   runs: IntentEvolveRun[]
+  proposals: IntentProposal[]
+  cases: IntentLearningCase[]
+  unlinked: IntentUnlinkedTask[]
+  overview: IntentDispatchOverview
+  handoverTemplates: IntentHandoverTemplate[]
   examples: IntentExample[]
   orcaAvailable: boolean
   /** 下一次定时复盘的预计时间戳（毫秒）；未开启、未配工作区或 Orca 不可用时为 null */
@@ -814,6 +1188,15 @@ export interface IntentRouterApi {
   startEvolveWorker(input: IntentEvolveWorkerInput): Promise<IpcResult<IntentEvolveSnapshot>>
   rollback(entryId: string): Promise<IpcResult<IntentEvolveSnapshot>>
   removeExample(at: number): Promise<IpcResult<IntentEvolveSnapshot>>
+  saveLearningCase(input: IntentLearningCaseInput): Promise<IpcResult<IntentEvolveSnapshot>>
+  removeLearningCase(caseId: string): Promise<IpcResult<IntentEvolveSnapshot>>
+  evaluateProposal(proposalId: string): Promise<IpcResult<IntentEvolveSnapshot>>
+  applyProposal(proposalId: string): Promise<IpcResult<IntentEvolveSnapshot>>
+  dismissProposal(proposalId: string): Promise<IpcResult<IntentEvolveSnapshot>>
+  updateSampleSource(
+    eventId: string,
+    sampleSource: IntentSampleSource
+  ): Promise<IpcResult<IntentEvolveSnapshot>>
   listWorktrees(): Promise<IpcResult<string[]>>
   /** 各执行者本机可用的模型与强度；refresh 为 true 时跳过缓存重新探测 */
   agentModels(refresh: boolean): Promise<IpcResult<IntentAgentCatalog[]>>

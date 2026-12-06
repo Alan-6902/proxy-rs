@@ -206,10 +206,21 @@ export interface ClassifyOutcome {
   rawText: string
 }
 
-export async function classifyIntent(options: ClassifyOptions): Promise<ClassifyOutcome> {
-  const { endpoint, apiKey, intents, prompt, timeoutMs, maxTokens, examples, signal } = options
-  const system = buildSystemPrompt(intents, examples)
-  const content = userContent(prompt)
+export interface TextCompletionOptions {
+  endpoint: IntentModelEndpoint
+  apiKey: string | null
+  system: string
+  user: string
+  timeoutMs: number
+  maxTokens: number
+  signal?: AbortSignal
+}
+
+/** 复用双协议（Anthropic / OpenAI）模型调用，供分类器与离线路由裁判共用 */
+export async function completeModelText(
+  options: TextCompletionOptions
+): Promise<{ rawText: string; latencyMs: number }> {
+  const { endpoint, apiKey, system, user, timeoutMs, maxTokens, signal } = options
   const url =
     endpoint.protocol === 'anthropic'
       ? `${endpoint.baseUrl}/v1/messages`
@@ -222,7 +233,7 @@ export async function classifyIntent(options: ClassifyOptions): Promise<Classify
           temperature: 0,
           stream: false,
           system,
-          messages: [{ role: 'user', content }]
+          messages: [{ role: 'user', content: user }]
         }
       : {
           model: endpoint.model,
@@ -231,14 +242,30 @@ export async function classifyIntent(options: ClassifyOptions): Promise<Classify
           stream: false,
           messages: [
             { role: 'system', content: system },
-            { role: 'user', content }
+            { role: 'user', content: user }
           ]
         }
   const started = performance.now()
   const response = await postJson(url, headersFor(endpoint, apiKey), body, timeoutMs, signal)
   const rawText = replyText(endpoint.protocol, response)
+  return { rawText, latencyMs: Math.round(performance.now() - started) }
+}
+
+export async function classifyIntent(options: ClassifyOptions): Promise<ClassifyOutcome> {
+  const { endpoint, apiKey, intents, prompt, timeoutMs, maxTokens, examples, signal } = options
+  const system = buildSystemPrompt(intents, examples)
+  const user = userContent(prompt)
+  const { rawText, latencyMs } = await completeModelText({
+    endpoint,
+    apiKey,
+    system,
+    user,
+    timeoutMs,
+    maxTokens,
+    signal
+  })
   const classification = parseClassification(rawText, intents)
-  return { classification, latencyMs: Math.round(performance.now() - started), rawText }
+  return { classification, latencyMs, rawText }
 }
 
 export interface ModelEntry {

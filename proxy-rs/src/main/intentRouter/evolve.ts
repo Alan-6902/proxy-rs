@@ -17,12 +17,16 @@ import {
   type IntentEvolveRun,
   type IntentFeedbackEvent,
   type IntentHost,
+  type IntentLearningCase,
   type IntentLedgerEntry,
   type IntentPolicy,
   type IntentProposal,
+  type IntentProposalBlockReason,
+  type IntentProposalEvalStatus,
   type IntentRouteEvent,
   type IntentSuggestion,
-  type IntentTarget
+  type IntentTarget,
+  type IntentUnlinkedTask
 } from '../../shared/intentRouter'
 import { dispatchWindow, reviewMessages } from './dispatchReview'
 import { userChoiceOf } from './feedback'
@@ -47,21 +51,26 @@ const SAMPLE_LIMIT = 5
 /** 效果对比最多看前后各这么多天 */
 const EFFECT_MAX_DAYS = 14
 const LIST_LIMIT = 100
+const CASE_LIST_LIMIT = 300
 
 export interface IntentEvolveState {
   proposals: IntentProposal[]
   ledger: IntentLedgerEntry[]
   runs: IntentEvolveRun[]
+  cases: IntentLearningCase[]
+  unlinked: IntentUnlinkedTask[]
 }
 
 export function loadEvolveState(dir: string): IntentEvolveState {
   const file = join(dir, INTENT_EVOLVE_FILE)
-  if (!existsSync(file)) return { proposals: [], ledger: [], runs: [] }
+  if (!existsSync(file)) return { proposals: [], ledger: [], runs: [], cases: [], unlinked: [] }
   const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<IntentEvolveState>
   return {
     proposals: Array.isArray(parsed.proposals) ? parsed.proposals : [],
     ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
-    runs: Array.isArray(parsed.runs) ? parsed.runs : []
+    runs: Array.isArray(parsed.runs) ? parsed.runs : [],
+    cases: Array.isArray(parsed.cases) ? parsed.cases : [],
+    unlinked: Array.isArray(parsed.unlinked) ? parsed.unlinked : []
   }
 }
 
@@ -78,19 +87,38 @@ export type IntentEvolveLogEvent =
       specFile: string
       evidence: number
       hints: string[]
+      basePolicyVersion?: string
     }
   | { type: 'startFailed'; trigger: string; agent: string; worktree: string; error: string }
   | {
       type: 'submit'
       runId: string | null
       proposalId: string
-      outcome: 'applied' | 'unchanged'
+      outcome: 'applied' | 'candidate' | 'unchanged'
       summary: string
       ledgerId: string | null
       intentIds: string[]
       before: IntentPolicy[]
       after: IntentPolicy[]
+      evalStatus?: IntentProposalEvalStatus
+      blockedReasons?: IntentProposalBlockReason[]
     }
+  | {
+      type: 'evaluate'
+      proposalId: string
+      evalStatus: IntentProposalEvalStatus
+      blockedReasons: IntentProposalBlockReason[]
+      improved: number
+      regressed: number
+    }
+  | {
+      type: 'applyProposal'
+      proposalId: string
+      ledgerId: string
+      intentIds: string[]
+      manual: boolean
+    }
+  | { type: 'dismissProposal'; proposalId: string }
   | { type: 'status'; runId: string; status: string; taskId: string | null; report: string | null }
   | {
       type: 'rollback'
@@ -112,7 +140,9 @@ export function saveEvolveState(dir: string, state: IntentEvolveState): void {
   const trimmed: IntentEvolveState = {
     proposals: state.proposals.slice(-LIST_LIMIT),
     ledger: state.ledger.slice(-LIST_LIMIT),
-    runs: state.runs.slice(-LIST_LIMIT)
+    runs: state.runs.slice(-LIST_LIMIT),
+    cases: state.cases.slice(-CASE_LIST_LIMIT),
+    unlinked: state.unlinked.slice(-LIST_LIMIT)
   }
   const temp = `${file}.tmp`
   writeFileSync(temp, `${JSON.stringify(trimmed, null, 2)}\n`, { mode: 0o600 })

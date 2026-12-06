@@ -24,6 +24,9 @@ const DAY_MS = 86_400_000
 export class IntentEventStore {
   private routes: IntentRouteEvent[] = []
   private feedback = new Map<string, IntentFeedbackEvent[]>()
+  private dedupeKeys = new Set<string>()
+  private taskToEvent = new Map<string, string>()
+  private dispatchToEvent = new Map<string, string>()
   private readonly file: string
 
   constructor(
@@ -86,6 +89,9 @@ export class IntentEventStore {
     const list = this.feedback.get(record.id)
     if (list) list.push(record)
     else this.feedback.set(record.id, [record])
+    if (record.dedupeKey) this.dedupeKeys.add(record.dedupeKey)
+    if (record.taskId) this.taskToEvent.set(record.taskId, record.id)
+    if (record.dispatchId) this.dispatchToEvent.set(record.dispatchId, record.id)
   }
 
   addRoute(event: IntentRouteEvent): void {
@@ -93,12 +99,65 @@ export class IntentEventStore {
     this.append(event)
   }
 
-  /** 识别事件不存在时忽略并返回 false */
+  /** 识别事件不存在时忽略并返回 false；带相同 dedupeKey 时幂等跳过并返回 true */
   addFeedback(event: IntentFeedbackEvent): boolean {
     if (!this.route(event.id)) return false
+    if (event.dedupeKey && this.dedupeKeys.has(event.dedupeKey)) return true
     this.pushFeedback(event)
     this.append(event)
     return true
+  }
+
+  /** 幂等写入反馈：区分新增、重复、目标事件不存在 */
+  addFeedbackChecked(event: IntentFeedbackEvent): 'added' | 'duplicate' | 'missing' {
+    if (!this.route(event.id)) return 'missing'
+    if (event.dedupeKey && this.dedupeKeys.has(event.dedupeKey)) return 'duplicate'
+    this.pushFeedback(event)
+    this.append(event)
+    return 'added'
+  }
+
+  /** 通过已绑定的 taskId 或 dispatchId 反查事件 id */
+  eventIdByOrcaRef(taskId?: string, dispatchId?: string): string | undefined {
+    if (taskId && this.taskToEvent.has(taskId)) return this.taskToEvent.get(taskId)
+    if (dispatchId && this.dispatchToEvent.has(dispatchId))
+      return this.dispatchToEvent.get(dispatchId)
+    return undefined
+  }
+
+  /** 查找同一原生 session 内不晚于 at + slackMs 的最近一条用户可复盘消息 */
+  latestUserEventInSession(
+    session: string,
+    at: number,
+    slackMs = 1_500
+  ): IntentRouteEvent | undefined {
+    for (let i = this.routes.length - 1; i >= 0; i--) {
+      const item = this.routes[i]
+      if (item.session !== session) continue
+      if (item.sessionReliable === false) continue
+      if (
+        item.skip &&
+        item.skip !== 'recordOnly' &&
+        item.skip !== 'noModel' &&
+        item.skip !== 'classifyFailed'
+      ) {
+        continue
+      }
+      if (item.at <= at + slackMs) return item
+    }
+    return undefined
+  }
+
+  /** 查找是否已有任意已派发或未结案的 Orca 回执绑定（用于无终端结构化会话触发 syncOrca） */
+  hasLinkedDispatchesSince(since: number): boolean {
+    for (let i = this.routes.length - 1; i >= 0; i--) {
+      const item = this.routes[i]
+      if (item.at < since) break
+      const fb = this.feedback.get(item.id)
+      if (fb?.some((entry) => entry.kind === 'dispatched' || entry.taskId || entry.dispatchId))
+        return true
+    }
+    return false
   }
 
   route(id: string): IntentRouteEvent | undefined {

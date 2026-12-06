@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Proxy RS 意图路由 hook：用户提交消息时向本机服务要一条执行建议，注入给主 agent。
+"""Proxy RS 意图路由 hook：用户提交消息时向本机服务要一条执行建议，并回收决策与 Orca 派发回执。
 
 用法：
-  intent-hook.py <claude|codex|cursor|kiro>     提交消息前要建议（各宿主的提交前 hook）
+  intent-hook.py <claude|codex|cursor|kiro>     提交消息前要建议/记录（各宿主的提交前 hook）
     - claude / codex：UserPromptSubmit，输出 hookSpecificOutput.additionalContext
     - cursor：beforeSubmitPrompt，输出 {"continue": true, "additional_context": ...}
     - kiro：userPromptSubmit，stdout 纯文本即追加的上下文
-  intent-hook.py post claude                   Claude Code PostToolUse：自动记下先问的选择和派发的 dispatch
+  intent-hook.py post [claude|codex|cursor|kiro] PostToolUse：自动回收先问选择与 Orca worker-start / send 续发回执（无需 [ir:id] 也可经原生 session 关联）
   intent-hook.py feedback <建议编号> <self|agent> [--model <模型>]   主 agent 回报用户的选择
-  intent-hook.py propose <提案文件> [--tag <进化编号>]               进化 worker 提交改写后的意图表
+  intent-hook.py decision <self|dispatch|follow_up|unknown> [--id <事件>] [--session <会话>] [--agent <执行者>] [--model <模型>] [--policy <策略id>] [--task <taskId>] [--dispatch <dispatchId>] [--follow-up-of <dispatchId>] [--reason <简短理由>]
+  intent-hook.py correct <事件编号> <self|dispatch|follow_up|unknown> [--delivery <结果>] [--context <标签1,标签2>] [--context-note <说明>] [--sample-source <business|probe|maintenance|unknown>] [--agent <执行者>] [--counter-prompt <反例摘要>] [--counter-action <self|dispatch|follow_up>] [--note <备注>]
+  intent-hook.py propose <提案文件> [--tag <进化编号>] [--base-version <策略版本>]  进化 worker 提交候选增量/意图表
 
 提交前与 PostToolUse 两种 hook 的任何故障都静默放行，绝不挡住会话。
 设置环境变量 PROXY_RS_INTENT_ROUTER=0 可临时关闭；PROXY_RS_INTENT_DEBUG=1 把故障写到 stderr。
@@ -17,6 +19,7 @@
 import json
 import os
 import re
+import shlex
 import sys
 import urllib.error
 import urllib.request
@@ -27,6 +30,8 @@ ENDPOINT_FILE = os.path.join(HOME_DIR, "endpoint.json")
 TOKEN_HEADER = "x-intent-token"
 ROUTE_PATH = "/v1/route"
 FEEDBACK_PATH = "/v1/feedback"
+DECISION_PATH = "/v1/decision"
+CASE_PATH = "/v1/case"
 PROPOSAL_PATH = "/v1/proposal"
 COMMAND_TIMEOUT_MS = 5000
 DEFAULT_PORT = 12895
@@ -35,16 +40,24 @@ DEFAULT_TIMEOUT_MS = 7500
 PROMPT_CHARS = 16000
 # 随消息带上的上一轮助手回复末尾字数（与服务端 INTENT_ROUTE_CONTEXT_CHARS 一致）
 CONTEXT_CHARS = 500
-# 只读会话记录的末尾这么多字节，长会话也不拖慢提交
+# 只读会话记录的末尾这么多字节，长会话也不拖慢提交（不扫描家目录，不读 thinking 块）
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
 HOSTS = ("claude", "codex", "cursor", "kiro")
 PROMPT_KEYS = ("prompt", "user_prompt", "userPrompt", "message")
 ORCA_TERMINAL_KEY = "ORCA_TERMINAL_HANDLE"
-ORCA_ENV_KEYS = (ORCA_TERMINAL_KEY, "ORCA_PANE_KEY", "ORCA_AGENT_PANE")
+ORCA_PANE_KEYS = ("ORCA_PANE_KEY", "ORCA_AGENT_PANE")
+ORCA_RUN_KEY = "ORCA_RUN_ID"
+ORCA_ENV_KEYS = (ORCA_TERMINAL_KEY, *ORCA_PANE_KEYS, ORCA_RUN_KEY, "ORCA_SESSION_ID")
 SESSION_KEYS = ("session_id", "sessionId", "conversation_id", "conversationId")
+SHELL_TOOLS = ("Bash", "bash", "run_command", "exec_command", "shell", "Shell", "terminal")
+ASK_TOOLS = ("AskUserQuestion", "ask_question", "request_user_input")
 TAG_PATTERN = re.compile(r"\[ir:([a-z0-9]{6,16})\]")
-DISPATCH_PATTERN = re.compile(r"\bctx_[A-Za-z0-9]+\b")
-TASK_PATTERN = re.compile(r"\btask_[A-Za-z0-9]+\b")
+DISPATCH_PATTERN = re.compile(r"\bctx_[A-Za-z0-9_-]+\b")
+TASK_PATTERN = re.compile(r"\btask_[A-Za-z0-9_-]+\b")
+ORCA_WORKER_START_RE = re.compile(r"\borca(?:-[a-z]+)?\s+orchestration\s+worker-start\b")
+ORCA_SEND_DISPATCH_RE = re.compile(r"\borca(?:-[a-z]+)?\s+orchestration\s+send\b")
+DISPATCH_TARGET_RE = re.compile(r"--to(?:=|\s+)['\"]?dispatch:(ctx_[A-Za-z0-9_-]+)['\"]?")
+DELIVERY_VALUES = ("follow_up", "reopened", "started_fresh")
 
 
 def debug(message):
@@ -132,13 +145,21 @@ def post_json(path, payload, timeout_ms):
 def session_of(event):
     for key in SESSION_KEYS:
         value = event.get(key) if isinstance(event, dict) else None
-        if isinstance(value, str) and value:
-            return value
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def orca_pane_env():
+    for key in ORCA_PANE_KEYS:
+        val = os.environ.get(key)
+        if val and val.strip():
+            return val.strip()
     return ""
 
 
 def assistant_text(entry):
-    """会话记录里一行助手消息的文字；Claude Code 与 Codex 两种格式，其余返回 None。"""
+    """会话记录里一行助手消息的可见文字（忽略 thinking / reasoning 块）；其余返回 None。"""
     if not isinstance(entry, dict):
         return None
     if entry.get("type") == "assistant":  # Claude Code
@@ -157,7 +178,7 @@ def assistant_text(entry):
 
 
 def previous_reply(event):
-    """上一轮助手回复的末尾；读不到会话记录返回 None，会话还没有助手回复返回空串。"""
+    """上一轮助手回复的末尾；只读宿主事件里明确传入的当前 transcript_path 末尾，绝不扫描家目录。"""
     path = event.get("transcript_path") if isinstance(event, dict) else None
     if not isinstance(path, str) or not path:
         return None
@@ -198,10 +219,18 @@ def request_advice(host, event):
     session = session_of(event)
     if session:
         payload["session"] = session
-    # Orca 终端：服务端靠它把之后派出的 Orca 任务对回这条消息
     terminal = os.environ.get(ORCA_TERMINAL_KEY)
     if terminal:
         payload["terminal"] = terminal
+    pane = orca_pane_env()
+    if pane:
+        payload["pane"] = pane
+    orca_run = os.environ.get(ORCA_RUN_KEY)
+    if orca_run:
+        payload["orcaRunId"] = orca_run
+    sample_source = os.environ.get("PROXY_RS_INTENT_SAMPLE_SOURCE", "").strip()
+    if sample_source in ("business", "probe", "maintenance", "unknown"):
+        payload["sampleSource"] = sample_source
     context = previous_reply(event)
     if context is not None:
         payload["context"] = context
@@ -252,12 +281,112 @@ def find_answers(value):
     return {}
 
 
-def handle_post_tool(event):
-    """PostToolUse：只处理带 [ir:<编号>] 的询问和派发，其余工具调用原样放过。"""
+def parse_cli_flags(command):
+    """从 shell 命令中安全提取常见 Orca 参数，只取实际存在的字段。"""
+    flags = {}
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    wanted = ("--agent", "--model", "--effort", "--task-title", "--retry-of", "--to", "--subject")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        for key in wanted:
+            if tok == key and i + 1 < len(tokens):
+                flags[key] = tokens[i + 1]
+                i += 1
+                break
+            if tok.startswith(f"{key}="):
+                flags[key] = tok[len(key) + 1 :]
+                break
+        i += 1
+    return flags
+
+
+def extract_response_text(response):
+    if isinstance(response, str):
+        return response
+    if isinstance(response, dict):
+        parts = []
+        for key in ("stdout", "output", "stderr", "text", "content"):
+            val = response.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+        if parts:
+            return "\n".join(parts)
+    try:
+        return json.dumps(response, ensure_ascii=False)
+    except TypeError:
+        return str(response or "")
+
+
+def parse_orca_receipt(response):
+    """解析 Orca CLI 输出中的真实 taskId / dispatchId / delivery / ok / error 字段。"""
+    text = extract_response_text(response)
+    receipt = {}
+    # 尝试解析最后一段 JSON 对象
+    for match in re.finditer(r"\{[\s\S]*\}", text):
+        try:
+            obj = json.loads(match.group(0))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("ok") is False:
+            err = obj.get("error")
+            if isinstance(err, dict):
+                receipt["launchError"] = str(err.get("message") or err.get("code") or "orca_error")[:160]
+            elif err:
+                receipt["launchError"] = str(err)[:160]
+        inner = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+        if isinstance(inner, dict):
+            for k in ("taskId", "task_id"):
+                if isinstance(inner.get(k), str) and inner[k]:
+                    receipt["taskId"] = inner[k]
+            if isinstance(inner.get("task"), dict) and isinstance(inner["task"].get("id"), str):
+                receipt["taskId"] = inner["task"]["id"]
+            for k in ("dispatchId", "dispatch_id"):
+                if isinstance(inner.get(k), str) and inner[k]:
+                    receipt["dispatchId"] = inner[k]
+            if isinstance(inner.get("dispatch"), dict) and isinstance(inner["dispatch"].get("id"), str):
+                receipt["dispatchId"] = inner["dispatch"]["id"]
+            delivery = inner.get("delivery")
+            if isinstance(delivery, str) and delivery in DELIVERY_VALUES:
+                receipt["delivery"] = delivery
+            status = inner.get("status")
+            if isinstance(status, str) and "unconfirmed" in status:
+                receipt["launchError"] = status[:160]
+        break
+
+    if "taskId" not in receipt:
+        task_match = TASK_PATTERN.search(text)
+        if task_match:
+            receipt["taskId"] = task_match.group(0)
+    if "dispatchId" not in receipt:
+        dispatch_match = DISPATCH_PATTERN.search(text)
+        if dispatch_match:
+            receipt["dispatchId"] = dispatch_match.group(0)
+    if "launchError" not in receipt and not receipt.get("taskId") and not receipt.get("dispatchId"):
+        if re.search(r"start-unconfirmed|runtime_unavailable|runtime_access_denied|failed|error", text, re.I):
+            receipt["launchError"] = text.strip()[:160]
+    return receipt
+
+
+def extract_command_text(tool_input):
+    for key in ("command", "CommandLine", "cmd"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
+def handle_post_tool(event, host="claude"):
+    """PostToolUse：回收先问选择，以及所有 Orca worker-start / send --to dispatch 真实回执（无论是否带 [ir:id]）。"""
     tool = event.get("tool_name")
     tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
     response = event.get("tool_response")
-    if tool == "AskUserQuestion":
+    if tool in ASK_TOOLS:
         answers = find_answers(response)
         for question in tool_input.get("questions") or []:
             text = question.get("question") if isinstance(question, dict) else ""
@@ -268,21 +397,73 @@ def handle_post_tool(event):
             if choice:
                 post_json(FEEDBACK_PATH, {"id": match.group(1), "kind": "answer", "choice": choice, "source": "hook"}, COMMAND_TIMEOUT_MS)
         return
-    if tool == "Bash":
-        command = tool_input.get("command") or ""
-        match = TAG_PATTERN.search(command)
-        if "worker-start" not in command or not match:
-            return
-        output = json.dumps(response, ensure_ascii=False) if not isinstance(response, str) else response
-        payload = {"id": match.group(1), "kind": "dispatched", "source": "hook"}
-        dispatch = DISPATCH_PATTERN.search(output)
-        task = TASK_PATTERN.search(output)
-        if dispatch:
-            payload["dispatchId"] = dispatch.group(0)
-        if task:
-            payload["taskId"] = task.group(0)
-        if dispatch or task:
-            post_json(FEEDBACK_PATH, payload, COMMAND_TIMEOUT_MS)
+    if tool not in SHELL_TOOLS:
+        return
+    command = extract_command_text(tool_input)
+    if not command:
+        return
+
+    is_worker_start = bool(ORCA_WORKER_START_RE.search(command))
+    dispatch_target = DISPATCH_TARGET_RE.search(command) if ORCA_SEND_DISPATCH_RE.search(command) else None
+    if not is_worker_start and not dispatch_target:
+        return
+
+    tag_match = TAG_PATTERN.search(command)
+    flags = parse_cli_flags(command)
+    receipt = parse_orca_receipt(response)
+    follow_up_of = flags.get("--retry-of") or (dispatch_target.group(1) if dispatch_target else None)
+    intended_action = "follow_up" if follow_up_of else "dispatch"
+
+    # 若是 send --to dispatch:<id> 且输出没产生新 dispatchId，至少保留 followUpOf；不要把命令里的 --to 误当新 taskId
+    if dispatch_target and receipt.get("dispatchId") == dispatch_target.group(1) and "taskId" not in receipt:
+        pass
+
+    has_ref = bool(receipt.get("taskId") or receipt.get("dispatchId") or follow_up_of)
+    dispatched = has_ref and not (receipt.get("launchError") and not receipt.get("taskId") and not receipt.get("dispatchId"))
+
+    # 有 [ir:id] 且非续发时保持兼容，也同时走 /v1/decision 记录完整决策意向与元数据
+    payload = {
+        "source": "hook",
+        "intendedAction": intended_action,
+        "dispatched": dispatched,
+        "host": host if host in HOSTS else "unknown",
+    }
+    if tag_match:
+        payload["id"] = tag_match.group(1)
+    session = session_of(event)
+    if session:
+        payload["session"] = session
+    cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else os.getcwd()
+    if cwd:
+        payload["cwd"] = cwd
+    terminal = os.environ.get(ORCA_TERMINAL_KEY)
+    if terminal:
+        payload["terminal"] = terminal
+    pane = orca_pane_env()
+    if pane:
+        payload["pane"] = pane
+    if flags.get("--agent"):
+        payload["agent"] = flags["--agent"]
+    if flags.get("--model"):
+        payload["model"] = flags["--model"]
+    if flags.get("--effort"):
+        payload["effort"] = flags["--effort"]
+    title = flags.get("--task-title") or flags.get("--subject")
+    if title:
+        payload["title"] = title
+    if receipt.get("taskId"):
+        payload["taskId"] = receipt["taskId"]
+    if receipt.get("dispatchId"):
+        payload["dispatchId"] = receipt["dispatchId"]
+    if follow_up_of:
+        payload["followUpOf"] = follow_up_of
+    if receipt.get("delivery"):
+        payload["delivery"] = receipt["delivery"]
+    if receipt.get("launchError"):
+        payload["launchError"] = receipt["launchError"]
+
+    if payload.get("taskId") or payload.get("dispatchId") or payload.get("followUpOf") or payload.get("launchError"):
+        post_json(DECISION_PATH, payload, COMMAND_TIMEOUT_MS)
 
 
 def option(args, name):
@@ -306,22 +487,135 @@ def command_feedback(args):
     return 0
 
 
+def command_decision(args):
+    if not args:
+        print(
+            "用法：intent-hook.py decision <self|dispatch|follow_up|unknown> [--id <事件编号>] [--session <会话>] "
+            "[--agent <执行者>] [--model <模型>] [--policy <策略id>] [--task <taskId>] [--dispatch <dispatchId>] "
+            "[--follow-up-of <dispatchId>] [--reason <理由>]",
+            file=sys.stderr,
+        )
+        return 2
+    intended = args[0]
+    payload = {"source": "command", "intendedAction": intended}
+    mapping = (
+        ("--id", "id"),
+        ("--session", "session"),
+        ("--host", "host"),
+        ("--agent", "agent"),
+        ("--model", "model"),
+        ("--effort", "effort"),
+        ("--policy", "policyId"),
+        ("--policy-version", "policyVersion"),
+        ("--task", "taskId"),
+        ("--dispatch", "dispatchId"),
+        ("--follow-up-of", "followUpOf"),
+        ("--delivery", "delivery"),
+        ("--title", "title"),
+        ("--reason", "reason"),
+        ("--launch-error", "launchError"),
+    )
+    for flag, key in mapping:
+        val = option(args, flag)
+        if val:
+            payload[key] = val
+    terminal = os.environ.get(ORCA_TERMINAL_KEY)
+    if terminal:
+        payload["terminal"] = terminal
+    pane = orca_pane_env()
+    if pane:
+        payload["pane"] = pane
+    if intended == "self":
+        payload["dispatched"] = False
+    elif payload.get("taskId") or payload.get("dispatchId") or payload.get("followUpOf"):
+        payload["dispatched"] = not bool(payload.get("launchError"))
+    result = post_json(DECISION_PATH, payload, COMMAND_TIMEOUT_MS)
+    print(
+        f"已记录决策：{intended}（归属={result.get('attribution')}，方式={result.get('matchedBy')}"
+        + (f"，事件={result.get('eventId')}" if result.get("eventId") else "")
+        + (f"，缺口={result.get('gapReason')}" if result.get("gapReason") else "")
+        + "）"
+    )
+    return 0
+
+
+def command_correct(args):
+    if len(args) < 2:
+        print(
+            "用法：intent-hook.py correct <事件编号> <self|dispatch|follow_up|unknown> "
+            "[--delivery <accepted_first_pass|rework_quality|scope_change|env_failure|unknown>] "
+            "[--context <标签1,标签2>] [--context-note <说明>] [--sample-source <business|probe|maintenance|unknown>] "
+            "[--agent <执行者>] [--policy <策略id>] [--counter-prompt <反例摘要>] [--counter-action <动作>] [--note <备注>]",
+            file=sys.stderr,
+        )
+        return 2
+    payload = {"eventId": args[0], "expectedAction": args[1]}
+    delivery = option(args, "--delivery")
+    if delivery:
+        payload["deliveryOutcome"] = delivery
+    ctx = option(args, "--context")
+    if ctx:
+        payload["preContext"] = [item.strip() for item in ctx.split(",") if item.strip()]
+    ctx_note = option(args, "--context-note")
+    if ctx_note:
+        payload["preContextNote"] = ctx_note
+    sample_source = option(args, "--sample-source")
+    if sample_source:
+        payload["sampleSource"] = sample_source
+    agent = option(args, "--agent")
+    if agent:
+        payload["expectedAgent"] = agent
+    policy_id = option(args, "--policy")
+    if policy_id:
+        payload["expectedPolicyId"] = policy_id
+    note = option(args, "--note")
+    if note:
+        payload["note"] = note
+    counter_prompt = option(args, "--counter-prompt")
+    if counter_prompt:
+        payload["counterExample"] = {
+            "promptSummary": counter_prompt,
+            "expectedAction": option(args, "--counter-action") or "self",
+            "preContext": [],
+        }
+    result = post_json(CASE_PATH, payload, COMMAND_TIMEOUT_MS)
+    print(f"已保存纠正案例 {result.get('caseId')}（事件 {args[0]} → 期望 {args[1]}）")
+    return 0
+
+
 def command_propose(args):
     if not args:
-        print("用法：intent-hook.py propose <提案文件> [--tag <进化编号>]", file=sys.stderr)
+        print("用法：intent-hook.py propose <提案文件> [--tag <进化编号>] [--base-version <策略版本>]", file=sys.stderr)
         return 2
     with open(args[0], encoding="utf-8") as handle:
         proposal = json.load(handle)
     if not isinstance(proposal, dict):
-        print("提案文件必须是 JSON 对象：{\"summary\": ..., \"intents\": [...]}", file=sys.stderr)
+        print("提案文件必须是 JSON 对象：{\"summary\": ..., \"intents\" 或 \"deltas\": [...]}", file=sys.stderr)
         return 2
-    payload = {"summary": proposal.get("summary", ""), "intents": proposal.get("intents")}
+    payload = {"summary": proposal.get("summary", "")}
+    if "deltas" in proposal:
+        payload["deltas"] = proposal.get("deltas")
+    if "intents" in proposal:
+        payload["intents"] = proposal.get("intents")
+    base_version = option(args, "--base-version") or proposal.get("basePolicyVersion")
+    if isinstance(base_version, str) and base_version.strip():
+        payload["basePolicyVersion"] = base_version.strip()
     tag = option(args, "--tag")
     if tag:
         payload["tag"] = tag
     result = post_json(PROPOSAL_PATH, payload, COMMAND_TIMEOUT_MS)
-    if result.get("status") == "applied":
-        print(f"已提交提案 {result.get('proposalId')}（{result.get('intents')} 类意图），已直接生效，改动 {result.get('changed')} 类；可在 Proxy RS 进化台账回滚")
+    status = result.get("status")
+    if status == "applied":
+        print(
+            f"已提交提案 {result.get('proposalId')}（{result.get('intents')} 类意图），"
+            f"已通过独立验证并生效，改动 {result.get('changed')} 类；可在 Proxy RS 进化台账回滚"
+        )
+    elif status == "candidate":
+        reasons = "、".join(result.get("blockedReasons") or []) or "待评估"
+        print(
+            f"已提交候选提案 {result.get('proposalId')}（增量 {result.get('deltas')} 行，"
+            f"评估状态={result.get('evalStatus')}，未自动覆盖线上规则；原因：{reasons}）"
+        )
     else:
         print(f"已提交提案 {result.get('proposalId')}，与现有意图表没有差异，已舍弃")
     return 0
@@ -330,7 +624,13 @@ def command_propose(args):
 def run_command(name, args):
     """主 agent / worker 主动调用的子命令：失败要明确报错，便于对方修正后重试。"""
     try:
-        return command_feedback(args) if name == "feedback" else command_propose(args)
+        if name == "feedback":
+            return command_feedback(args)
+        if name == "decision":
+            return command_decision(args)
+        if name == "correct":
+            return command_correct(args)
+        return command_propose(args)
     except (OSError, ValueError, urllib.error.URLError) as error:
         print(f"失败：{error}", file=sys.stderr)
         return 1
@@ -338,13 +638,14 @@ def run_command(name, args):
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    if mode in ("feedback", "propose"):
+    if mode in ("feedback", "decision", "correct", "propose"):
         sys.exit(run_command(mode, sys.argv[2:]))
     if mode == "post":
+        host = sys.argv[2] if len(sys.argv) > 2 else "claude"
         event = read_event()
         if os.environ.get("PROXY_RS_INTENT_ROUTER") != "0" and isinstance(event, dict):
             try:
-                handle_post_tool(event)
+                handle_post_tool(event, host)
             except Exception as error:  # noqa: BLE001 — hook 自身故障永远不能挡住会话
                 debug(f"PostToolUse 处理失败：{error}")
         return

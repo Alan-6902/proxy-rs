@@ -19,14 +19,16 @@ const WORKER_MARKERS = [
 ]
 
 /**
- * 宿主或 Orca 自动发出的消息：编排唤醒、后台任务通知、系统通知。
+ * 宿主或 Orca 自动发出的消息：编排唤醒、后台任务通知、系统通知，
+ * 以及 Codex 会话结束后自己起的记忆整理代理的提示词（同样会走 UserPromptSubmit hook）。
  * 只认开头，用户在正文里贴了一段通知不受影响。
  */
 const SYSTEM_MESSAGE_PATTERNS = [
   /^You have \d+ orchestration messages?\b/,
   /^<task-notification>/,
   /^\[SYSTEM NOTIFICATION/,
-  /^<system-reminder>/
+  /^<system-reminder>/,
+  /^## Memory Writing Agent\b/
 ]
 
 /** 点名里的叫法 → Orca agent id */

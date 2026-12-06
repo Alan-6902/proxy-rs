@@ -361,11 +361,14 @@ describe('跳过与点名', () => {
       'You have 1 orchestration message. Run `orca orchestration check --run run_1 --terminal term_1`.',
       '\nYou have 3 orchestration messages. Run `orca orchestration check`.',
       '<task-notification>\n<task-id>bk4a0c5l2</task-id>\n<status>completed</status>',
-      '[SYSTEM NOTIFICATION - NOT USER INPUT] background task done'
+      '[SYSTEM NOTIFICATION - NOT USER INPUT] background task done',
+      // Codex 会话结束后自己起的记忆整理代理，提示词也会走 UserPromptSubmit hook
+      '## Memory Writing Agent: Phase 2 (Consolidation)\n\nYou are a Memory Writing Agent.'
     ])
       expect(skipReason(message, 8)).toBe('systemMessage')
     // 用户在正文里贴了一段通知，照常识别
     expect(skipReason('这条 <task-notification> 为什么总是重复出现？帮我查一下', 8)).toBeNull()
+    expect(skipReason('codex 的 ## Memory Writing Agent 提示词是做什么用的', 8)).toBeNull()
     expect(skipReason('You have 2 failing tests, fix them please', 8)).toBeNull()
   })
 

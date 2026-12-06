@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { appDigest, installCurrentMac } from './install-current-mac.mjs'
+import { PACKAGE_OUTPUT, appDigest, installCurrentMac } from './install-current-mac.mjs'
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-install-test-')))
@@ -12,7 +12,7 @@ function fixture(t) {
   const applicationsRoot = path.join(root, 'Applications')
   fs.mkdirSync(path.join(projectRoot, 'build'), { recursive: true })
   fs.mkdirSync(applicationsRoot)
-  const source = path.join(projectRoot, 'dist/mac-arm64/Proxy RS.app')
+  const source = path.join(projectRoot, PACKAGE_OUTPUT, 'mac-arm64/Proxy RS.app')
   const destination = path.join(applicationsRoot, 'Proxy RS.app')
   function app(dir, content) {
     for (const file of [
@@ -65,6 +65,14 @@ function fixture(t) {
     cleaned: () => cleaned
   }
 }
+
+test('安装包路径与 electron-builder.yml 的输出目录一致，放在 dist 下的 .noindex 目录里', () => {
+  const config = fs.readFileSync(new URL('../electron-builder.yml', import.meta.url), 'utf8')
+  const output = config.match(/^directories:\n(?:[ \t]+.*\n)*?[ \t]+output:[ \t]*(\S+)/m)?.[1]
+  assert.equal(output, PACKAGE_OUTPUT)
+  // 打包前整个 dist 会被清掉；.noindex 让聚焦不收录这份包
+  assert.match(PACKAGE_OUTPUT, /^dist\/[^/]+\.noindex$/)
+})
 
 test('安装完整校验和启动请求成功后才清理，暂存与锁释放', (t) => {
   const f = fixture(t)

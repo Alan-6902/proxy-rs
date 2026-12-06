@@ -12,6 +12,9 @@ import {
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const APP_NAME = 'Proxy RS.app'
+// 与 electron-builder.yml 的 directories.output 一致。目录名以 .noindex 结尾，聚焦不收录这份包：
+// 它和 Applications 里的同 bundle id，被收录的话从聚焦打开可能拉起它。
+export const PACKAGE_OUTPUT = 'dist/app.noindex'
 const QUIT_TIMEOUT_MS = 30_000
 const POLL_MS = 250
 const LSREGISTER =
@@ -99,7 +102,7 @@ export function installCurrentMac({
     withInstallLock(applicationsRoot, (apps) => {
       const source = directory(
         project,
-        `dist/${arch === 'arm64' ? 'mac-arm64' : 'mac'}/${APP_NAME}`
+        `${PACKAGE_OUTPUT}/${arch === 'arm64' ? 'mac-arm64' : 'mac'}/${APP_NAME}`
       )
       if (!source) throw new Error('缺少当前架构的安装包，请先运行 npm run dist:current')
       const expected = appDigest(source)

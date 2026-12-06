@@ -122,11 +122,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
+          # 输出目录见 electron-builder.yml 的 directories.output
           path: |
-            ${{ env.WORKING_DIR }}/dist/*.dmg
-            ${{ env.WORKING_DIR }}/dist/*.zip
-            ${{ env.WORKING_DIR }}/dist/*.yml
-            ${{ env.WORKING_DIR }}/dist/*.blockmap
+            ${{ env.WORKING_DIR }}/dist/app.noindex/*.dmg
+            ${{ env.WORKING_DIR }}/dist/app.noindex/*.zip
+            ${{ env.WORKING_DIR }}/dist/app.noindex/*.yml
+            ${{ env.WORKING_DIR }}/dist/app.noindex/*.blockmap
           if-no-files-found: error
 
   release:

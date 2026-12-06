@@ -67,7 +67,8 @@ npm run deploy:current
 等待命令真正结束，记录退出码与关键输出。脚本会依次执行：
 
 1. 检查旧 `proxy-rs/dist` 占用，空闲时永久删除旧输出。
-2. 构建 Rust 内嵌的 Admin 前端、Rust Release 二进制与 Electron 应用，生成本机架构的 `.app`。
+2. 构建 Rust 内嵌的 Admin 前端、Rust Release 二进制与 Electron 应用，生成本机架构的 `.app`
+   （在 `proxy-rs/dist/app.noindex/mac-arm64/`，目录名让聚焦不收录这份）。
 3. 校验新包，并复制到 Applications 内的暂存目录。核对全包内容、执行权限、软链和签名。
 4. 正常退出旧应用，等待释放占用，替换 `/Applications/Proxy RS.app`，再次校验并请求启动。
 5. 安装通过后，注销 dist 里的打包副本和本次安装暂存在系统里的登记，同一应用只留 Applications 这一份登记。
@@ -135,7 +136,7 @@ target 仍存在是预期行为：第三方依赖和最近一天的测试目录�
 | 情况 | Agent 应如何处理 |
 |---|---|
 | 打包失败 | 保留 target 与已安装应用，报告失败阶段；不拿旧 dist 冒充新包安装 |
-| 旧 dist 或应用被占用 | 等正常任务结束，必要时按已获授权正常退出确切的 Proxy RS；不强制杀进程 |
+| 旧 dist 或应用被占用 | 等正常任务结束，必要时按已获授权正常退出确切的 Proxy RS；不强制杀进程。Proxy RS 正从仓库 dist 运行时也会这样，退出后用完整路径打开 `/Applications/Proxy RS.app` 再打包 |
 | 应用拒绝退出、权限不足 | 保留旧应用和 target，报告阻塞；不要自行提权或改系统权限 |
 | 暂存副本校验失败 | 不替换旧应用，保留 target；检查复制、磁盘和签名错误 |
 | 替换后包校验失败 | 脚本尝试恢复旧应用；确认恢复结果，必要时重新打开旧应用；恢复失败则保留暂存并报告路径 |

@@ -29,6 +29,8 @@ export interface OrcaTask {
   /** 创建任务的终端（ORCA_TERMINAL_HANDLE），用来对回是哪条消息触发的派发 */
   creator?: string
   createdAt?: number
+  /** 任务在 Orca 里结束（完成、失败或取消）的时间；还没结束时没有 */
+  completedAt?: number
 }
 
 export interface OrcaClient {
@@ -176,6 +178,7 @@ export class OrcaCli implements OrcaClient {
         const raw = task.task_title ?? task.title
         const title = typeof raw === 'string' ? raw : ''
         const createdAt = parseOrcaTime(task.created_at)
+        const completedAt = parseOrcaTime(task.completed_at)
         const report = reportOf(task.result)
         result.push({
           taskId: task.id,
@@ -187,7 +190,8 @@ export class OrcaCli implements OrcaClient {
           ...(typeof task.created_by_terminal_handle === 'string'
             ? { creator: task.created_by_terminal_handle }
             : {}),
-          ...(createdAt !== undefined ? { createdAt } : {})
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          ...(completedAt !== undefined ? { completedAt } : {})
         })
       }
     }

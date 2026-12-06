@@ -1121,7 +1121,8 @@ export class IntentRouterService {
           source: 'orca',
           taskId: last.taskId,
           status,
-          attempts: list.length
+          attempts: list.length,
+          ...(last.completedAt !== undefined ? { settledAt: last.completedAt } : {})
         })
       }
       if (evolveChanged) this.saveEvolve()

@@ -91,6 +91,10 @@ export function reviewMessages(
     if (!isReviewable(event)) continue
     const feedback = feedbackOf(event.id)
     const dispatches = feedback.filter((item) => item.kind === 'dispatched')
+    const settled = feedback.find(
+      (item) =>
+        item.kind === 'dispatchResult' && (item.status === 'succeeded' || item.status === 'failed')
+    )
     const explicit = explicitChoice(event.prompt)
     const named = explicit ? choiceOfExplicit(explicit) : null
     const previous = lastInSession.get(event.session)
@@ -102,9 +106,11 @@ export function reviewMessages(
       lastDispatch &&
       (lastDispatch.settledAt === null || lastDispatch.settledAt > event.at) &&
       event.at - lastDispatch.event.at <= STOP_WINDOW_MS
-    )
+    ) {
       signal = 'stopped'
-    else if (
+      // 一次派发只算一次叫停：接着再说「你自己做」是在交代别的事
+      lastDispatchInSession.delete(event.session)
+    } else if (
       !explicit &&
       previous &&
       event.at - previous.event.at <= INTENT_FOLLOWUP_WINDOW_MS &&
@@ -119,12 +125,8 @@ export function reviewMessages(
       ],
       taskId: dispatches.at(-1)?.taskId ?? null,
       status: dispatchStatusOf(feedback),
-      settledAt:
-        feedback.find(
-          (item) =>
-            item.kind === 'dispatchResult' &&
-            (item.status === 'succeeded' || item.status === 'failed')
-        )?.at ?? null,
+      // 结果是定时同步来的：优先用任务实际结束的时间，旧记录没有时用同步到结果的时间
+      settledAt: settled ? (settled.settledAt ?? settled.at) : null,
       attempts: feedback.reduce((max, item) => Math.max(max, item.attempts ?? 0), 0),
       named,
       signal

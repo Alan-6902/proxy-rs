@@ -1571,6 +1571,42 @@ describe('自进化定时复盘调度', () => {
     expect(orca.started).toHaveLength(2)
   })
 
+  it('任务已经交回、结果还没同步到：这时说「你自己做」不算叫停', async () => {
+    await service.save({ classifyEnabled: false })
+    const send = (prompt: string): ReturnType<IntentRouterService['route']> =>
+      service.route({ prompt, host: 'claude', inOrca: true, session: 's1', terminal: 'term_main' })
+    await send('给 textkit 加 wordcount 和 dedupe 两个命令，带测试和文档')
+    now += 60_000
+    const dispatchedTask = {
+      taskId: 'task_w1',
+      title: 'textkit 新增 wordcount 与 dedupe 命令',
+      status: 'in_progress',
+      creator: 'term_main',
+      createdAt: now
+    }
+    orca.tasks = [dispatchedTask]
+    await service.syncOrca()
+    now += 5 * 60_000
+    // 任务在这一刻交回；同步有间隔，结果两分钟后才记下来
+    const completedAt = now
+    now += 60_000
+    await send('README 里的示例你自己做就行')
+    now += 60_000
+    orca.tasks = [{ ...dispatchedTask, status: 'completed', completedAt }]
+    await service.syncOrca()
+
+    await service.startEvolveWorker({
+      agent: 'codex',
+      model: '',
+      effort: '',
+      worktree: '/tmp/worktree-a'
+    })
+    const spec = readFileSync(orca.started[0].specFile, 'utf8')
+    expect(spec).toContain('主代理派发 1 条（成功 1，失败或卡住 0，还没结果 0）')
+    expect(spec).toContain('任务还没交回就被用户叫停 0 次')
+    expect(spec).not.toContain('"signal": "stopped"')
+  })
+
   it('派发失败只写日志，不重试，等下一个周期', async () => {
     const interval6h = INTENT_EVOLVE_INTERVAL_MS['6h']!
     await service.save({ evolveSchedule: '6h' })
@@ -2328,5 +2364,55 @@ describe('主代理自主派发的复盘材料', () => {
     expect(
       computeEffects([entry], [routes.find((item) => item.id === 'x3')!], feedbackOf, base)[0]
     ).not.toHaveProperty('dispatch')
+  })
+
+  it('叫停按任务实际结束的时间算，不按同步到结果的时间；一次派发只算一次叫停', () => {
+    // a1 的任务 5 分钟结束、7 分钟才同步到结果；b1 的任务 30 分钟结束、32 分钟同步到
+    const timing: Record<string, { settled: number; synced: number }> = {
+      a1: { settled: 5, synced: 7 },
+      b1: { settled: 30, synced: 32 }
+    }
+    const feedbackOf = (id: string): IntentFeedbackEvent[] =>
+      timing[id]
+        ? [
+            {
+              type: 'feedback',
+              id,
+              at: base + MIN,
+              kind: 'dispatched',
+              source: 'orca',
+              taskId: `task_${id}`
+            },
+            {
+              type: 'feedback',
+              id,
+              at: base + timing[id].synced * MIN,
+              kind: 'dispatchResult',
+              source: 'orca',
+              taskId: `task_${id}`,
+              status: 'succeeded',
+              attempts: 1,
+              settledAt: base + timing[id].settled * MIN
+            }
+          ]
+        : []
+    const messages = reviewMessages(
+      [
+        message('a1', 0, '给导出模块补一套单元测试', { session: 's5' }),
+        // 任务已经交回，只是结果还没同步到：不算叫停
+        message('a2', 6 * MIN, 'README 里的示例你自己做就行', { session: 's5' }),
+        message('b1', 0, '把所有模块的调用链梳理成文档', { session: 's6' }),
+        message('b2', 10 * MIN, '别派了，你自己做', { session: 's6' }),
+        // 这次派发已经叫停过：接着交代别的事不重复算
+        message('b3', 12 * MIN, '顺手把 README 也改了，你自己做', { session: 's6' })
+      ].sort((a, b) => a.at - b.at),
+      feedbackOf
+    )
+    const byId = new Map(messages.map((item) => [item.event.id, item]))
+    expect(byId.get('a1')?.settledAt).toBe(base + 5 * MIN)
+    expect(byId.get('a2')).toMatchObject({ named: 'self', signal: null })
+    expect(byId.get('b2')).toMatchObject({ named: 'self', signal: 'stopped' })
+    expect(byId.get('b3')).toMatchObject({ named: 'self', signal: null })
+    expect(dispatchWindow(messages, base, base + 60 * MIN).stopped).toBe(1)
   })
 })

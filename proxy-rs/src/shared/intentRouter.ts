@@ -481,6 +481,8 @@ export interface IntentFeedbackEvent {
   status?: IntentDispatchStatus
   /** 同一建议在 Orca 上派过几次（含重试） */
   attempts?: number
+  /** dispatchResult 专用：任务在 Orca 里实际结束的时间；结果是定时同步来的，at 会比它晚 */
+  settledAt?: number
   intent?: string
   note?: string
 }

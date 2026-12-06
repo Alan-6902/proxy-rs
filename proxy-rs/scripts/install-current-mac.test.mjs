@@ -74,7 +74,26 @@ test('安装完整校验和启动请求成功后才清理，暂存与锁释放',
   assert.equal(fs.existsSync(path.join(f.projectRoot, 'build/.mac-package.lock')), false)
 })
 
-test('已经手动安装同一包时只校验和清理，不退出、不复制、不启动', (t) => {
+test('装完后注销仓库打包副本和本次安装暂存的系统登记，不动正式应用的登记', (t) => {
+  const f = fixture(t)
+  assert.equal(installCurrentMac(f.options), 0)
+  const unregister = f.calls.filter(([c]) => c.endsWith('/lsregister'))
+  assert.equal(unregister.length, 1)
+  const [flag, ...copies] = unregister[0][1]
+  assert.equal(flag, '-u')
+  // 暂存目录这时已经删除，它的旧路径照样要注销
+  const stage = path.dirname(copies[1])
+  assert.equal(path.dirname(stage), f.applicationsRoot)
+  assert.equal(path.basename(stage).startsWith('.proxy-rs-install-'), true)
+  assert.equal(fs.existsSync(stage), false)
+  assert.deepEqual(copies, [
+    f.source,
+    path.join(stage, 'Proxy RS.app'),
+    path.join(stage, 'previous.app')
+  ])
+})
+
+test('已经手动安装同一包时只校验、注销打包副本登记和清理，不退出、不复制、不启动', (t) => {
   const f = fixture(t)
   fs.rmSync(f.destination, { recursive: true })
   fs.cpSync(f.source, f.destination, { recursive: true, verbatimSymlinks: true })
@@ -87,14 +106,14 @@ test('已经手动安装同一包时只校验和清理，不退出、不复制�
   }
   assert.equal(installCurrentMac(f.options), 0)
   assert.equal(cleaned, true)
-  assert.equal(
-    f.calls.every(([c]) => c.endsWith('/codesign')),
-    true
+  assert.deepEqual(
+    f.calls.filter(([c]) => !c.endsWith('/codesign')).map(([c, args]) => [path.basename(c), args]),
+    [['lsregister', ['-u', f.source]]]
   )
 })
 
 for (const failure of ['ditto', 'osascript', 'busy', 'corrupt', 'source-signature']) {
-  test(`${failure} 失败时保留旧应用且不清理 target`, (t) => {
+  test(`${failure} 失败时保留旧应用，不注销登记也不清理 target`, (t) => {
     const f = fixture(t)
     const original = appDigest(f.destination)
     const run = f.options.run
@@ -111,6 +130,10 @@ for (const failure of ['ditto', 'osascript', 'busy', 'corrupt', 'source-signatur
     assert.throws(() => installCurrentMac(f.options))
     assert.equal(appDigest(f.destination), original)
     assert.equal(f.cleaned(), false)
+    assert.equal(
+      f.calls.some(([c]) => c.endsWith('/lsregister')),
+      false
+    )
   })
 }
 
@@ -150,6 +173,26 @@ test('缓存被占用不撤销已验证的安装', (t) => {
   assert.equal(installCurrentMac(f.options), 0)
   assert.equal(appDigest(f.destination), appDigest(f.source))
 })
+
+for (const [name, result, reported] of [
+  ['注销登记执行不了时只记一句，不撤销已验证的安装', { error: new Error('spawn ENOENT') }, true],
+  ['打包副本本来没有登记时 lsregister 返回非 0，不当作失败', { status: 1, stderr: '-10814' }, false]
+]) {
+  test(name, (t) => {
+    const f = fixture(t)
+    const logs = []
+    const run = f.options.run
+    f.options.log = (message) => logs.push(message)
+    f.options.run = (command, args) =>
+      command.endsWith('/lsregister') ? result : run(command, args)
+    assert.equal(installCurrentMac(f.options), 0)
+    assert.equal(f.cleaned(), true)
+    assert.equal(
+      logs.some((message) => message.includes('未能注销')),
+      reported
+    )
+  })
+}
 
 test('已有打包锁时不复制、不清理', (t) => {
   const f = fixture(t)

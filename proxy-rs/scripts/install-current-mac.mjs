@@ -14,6 +14,8 @@ const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const APP_NAME = 'Proxy RS.app'
 const QUIT_TIMEOUT_MS = 30_000
 const POLL_MS = 250
+const LSREGISTER =
+  '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
 
 // 校验整个包的内容、执行权限和软链；复制时的组写权限差异不影响包一致性。
 export function appDigest(app) {
@@ -52,6 +54,16 @@ function checked(run, command, args) {
     )
   }
   return result.stdout || ''
+}
+
+// 仓库 dist 里的包和安装暂存与正式应用同 bundle id：登记留着的话，之后按名称或 bundle id
+// 重新打开应用，系统可能选中它们而不是 Applications 里这份。
+// 路径已删除的登记照样能注销；本来没有登记的路径会让 lsregister 返回非 0，不算失败，所以不看退出码。
+function unregisterCopies(run, log, copies) {
+  const result = run(LSREGISTER, ['-u', ...copies], { encoding: 'utf8', timeout: QUIT_TIMEOUT_MS })
+  if (result.error || result.signal)
+    log(`安装已校验，未能注销打包副本的系统登记：${result.error?.message || result.signal}`)
+  else log('已请求系统注销打包副本的登记。')
 }
 
 function withInstallLock(applicationsRoot, action) {
@@ -94,6 +106,7 @@ export function installCurrentMac({
       checked(run, '/usr/bin/codesign', ['--verify', '--deep', '--strict', source])
       const destination = path.join(apps, APP_NAME)
       const existing = directory(apps, APP_NAME)
+      const copies = [source]
       if (existing && appDigest(existing) === expected) {
         checked(run, '/usr/bin/codesign', ['--verify', '--deep', '--strict', destination])
         log('Applications 中已是同一安装包，校验通过，无需退出或替换。')
@@ -101,6 +114,7 @@ export function installCurrentMac({
         const stage = fs.mkdtempSync(path.join(apps, '.proxy-rs-install-'))
         const stagedApp = path.join(stage, APP_NAME)
         const backup = path.join(stage, 'previous.app')
+        copies.push(stagedApp, backup)
         let installed = false
         let completed = false
         try {
@@ -153,6 +167,7 @@ export function installCurrentMac({
           else log(`安装未完整结束，保留应用暂存和旧版备份；未清理 target。位置：${stage}`)
         }
       }
+      unregisterCopies(run, log, copies)
       try {
         clean(repo, run, log, Date.now())
       } catch (error) {

@@ -2,7 +2,7 @@
 
 适用项目：`/Users/ma/cache/AI/kiro-rs`。目标：把当前工作区打包为本机架构的应用，
 安装到 `/Applications/Proxy RS.app`，校验并启动，最后清理本包 Rust 产物。
-本文对应 2026-09-30 的部署脚本；执行前核对命令仍存在。
+本文对应 2026-12-06 的部署脚本；执行前核对命令仍存在。
 
 ## 直接复制给 Agent 的指令
 
@@ -70,10 +70,11 @@ npm run deploy:current
 2. 构建 Rust 内嵌的 Admin 前端、Rust Release 二进制与 Electron 应用，生成本机架构的 `.app`。
 3. 校验新包，并复制到 Applications 内的暂存目录。核对全包内容、执行权限、软链和签名。
 4. 正常退出旧应用，等待释放占用，替换 `/Applications/Proxy RS.app`，再次校验并请求启动。
-5. 安装通过后，由 Cargo 按 `kiro-rs` 包分别清理 Debug 和 Release 产物，保留第三方依赖缓存。
-6. 清理超过一天未活动的 `account-store-test-<UUID>`、`credential-identity-test-<UUID>` 目录。
+5. 安装通过后，注销 dist 里的打包副本和本次安装暂存在系统里的登记，同一应用只留 Applications 这一份登记。
+6. 安装通过后，由 Cargo 按 `kiro-rs` 包分别清理 Debug 和 Release 产物，保留第三方依赖缓存。
+7. 清理超过一天未活动的 `account-store-test-<UUID>`、`credential-identity-test-<UUID>` 目录。
 
-若 Applications 已是与 dist 一致的包，则跳过退出、复制和重启，直接复验并清理。
+若 Applications 已是与 dist 一致的包，则跳过退出、复制和重启，直接复验、注销打包副本登记并清理。
 纯打包命令 `npm run dist:current` 不会执行安装后的 target 清理。
 
 **已打好包，只补做安装或清理**时使用：

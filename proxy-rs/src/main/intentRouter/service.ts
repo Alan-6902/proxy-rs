@@ -97,7 +97,8 @@ import {
   mergeIntentConfig,
   saveIntentConfig,
   toConfigView,
-  validatePolicies
+  validatePolicies,
+  validatePolicy
 } from './config'
 import { discoverSources } from './discovery'
 import { IntentEventStore } from './events'
@@ -302,10 +303,10 @@ export class IntentRouterService {
   constructor(private readonly options: IntentRouterServiceOptions) {
     this.now = options.now ?? Date.now
     try {
-      this.config = loadIntentConfig(options.configDir)
+      this.config = loadIntentConfig(options.configDir, this.now)
     } catch (error) {
       this.loadError = `配置文件无法读取，暂用默认值：${(error as Error).message}`
-      this.config = loadIntentConfig(join(options.configDir, '__missing__'))
+      this.config = loadIntentConfig(join(options.configDir, '__missing__'), this.now)
     }
     mkdirSync(options.configDir, { recursive: true })
     this.events = new IntentEventStore(options.configDir, this.now)
@@ -2464,24 +2465,23 @@ function parsePolicyDeltas(
   rawDeltas: unknown[],
   baseIntents: IntentPolicy[] | null
 ): IntentPolicyDelta[] {
-  const baseById = baseIntents ? new Map(baseIntents.map((item) => [item.id, item])) : null
+  const baseById = baseIntents
+    ? new Map<string, IntentPolicy>(baseIntents.map((item) => [item.id, item]))
+    : null
   const parsed: IntentPolicyDelta[] = []
   for (const item of rawDeltas) {
     if (!item || typeof item !== 'object' || Array.isArray(item))
       throw new IntentRouterError('deltas 条目格式无效')
     const rec = item as Record<string, unknown>
     const op = rec.op
-    if (op !== 'update' && op !== 'add' && op !== 'remove')
-      throw new IntentRouterError('delta.op 必须是 update、add 或 remove')
+    if (op !== 'update') throw new IntentRouterError('策略表固定四档，delta.op 只支持 update')
     const id = typeof rec.id === 'string' ? rec.id.trim() : ''
     if (!id || !ORCA_ID.test(id)) throw new IntentRouterError('delta.id 无效')
     const base =
-      rec.base && typeof rec.base === 'object' ? validatePolicies([rec.base])[0] : baseById?.get(id)
-    const after =
-      rec.after && typeof rec.after === 'object' ? validatePolicies([rec.after])[0] : undefined
-    if ((op === 'update' || op === 'add') && !after)
-      throw new IntentRouterError(`delta(${id}) 缺少 after`)
-    if (after && after.id !== id) throw new IntentRouterError(`delta(${id}) 的 id 不一致`)
+      rec.base && typeof rec.base === 'object' ? validatePolicy(rec.base) : baseById?.get(id)
+    const after = rec.after && typeof rec.after === 'object' ? validatePolicy(rec.after) : undefined
+    if (!after) throw new IntentRouterError(`delta(${id}) 缺少 after`)
+    if (after.id !== id) throw new IntentRouterError(`delta(${id}) 的 id 不一致`)
     parsed.push({
       op,
       id,
@@ -2542,7 +2542,7 @@ function parseLearningCaseInput(
         )
       ]
     : []
-  const knownPolicies = new Set(intents.map((item) => item.id))
+  const knownPolicies = new Set<string>(intents.map((item) => item.id))
   const expectedPolicyId =
     typeof raw.expectedPolicyId === 'string' && knownPolicies.has(raw.expectedPolicyId)
       ? raw.expectedPolicyId

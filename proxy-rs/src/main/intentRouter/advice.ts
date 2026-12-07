@@ -134,12 +134,12 @@ export function decideFromClassification(
     reason: classification.reason
   }
   if (!policy || classification.intent === INTENT_OTHER)
-    return finalize({ ...base, decision: 'none' }, context, policy)
+    return finalize({ ...base, decision: 'none' }, context)
   // 用户在相似消息上一致的选择优先于策略表
   if (learned) {
     const why = `你过去 ${learned.votes} 次在类似消息上选了${learned.choice === 'self' ? '自己做' : ` ${learned.choice}`}`
     if (learned.choice === 'self')
-      return finalize({ ...base, decision: 'self', learned: true, reason: why }, context, policy)
+      return finalize({ ...base, decision: 'self', learned: true, reason: why }, context)
     const preset =
       learned.choice === policy.agent
         ? { model: policy.model, effort: policy.effort }
@@ -150,32 +150,26 @@ export function decideFromClassification(
       effort: learned.model && learned.model !== preset.model ? '' : preset.effort
     }
     if (HOST_AGENT[context.host] === learned.choice)
-      return finalize(
-        { ...base, ...target, decision: 'self', learned: true, reason: why },
-        context,
-        policy
-      )
+      return finalize({ ...base, ...target, decision: 'self', learned: true, reason: why }, context)
     const blocker = dispatchBlocker(learned.choice, context)
     return finalize(
       blocker
         ? { ...base, ...target, decision: 'self', downgrade: blocker, learned: true, reason: why }
         : { ...base, ...target, decision: 'dispatch', learned: true, reason: why },
-      context,
-      policy
+      context
     )
   }
   const target = { agent: policy.agent, model: policy.model, effort: policy.effort }
   // 执行者就是当前会话的宿主：直接在当前会话做，不算降级
   if (HOST_AGENT[context.host] === policy.agent)
-    return finalize({ ...base, ...target, decision: 'self' }, context, policy)
+    return finalize({ ...base, ...target, decision: 'self' }, context)
   let downgrade: string | null = null
   if (classification.confidence < config.minConfidence)
     downgrade = `置信度 ${classification.confidence.toFixed(2)} 低于 ${config.minConfidence}`
-  else if (classification.scale === 'small' && !policy.dispatchSmall)
+  else if (classification.scale === 'small' && policy.id !== 'gui')
     downgrade = '预计规模小，派发的冷启动开销不划算'
   else downgrade = dispatchBlocker(policy.agent, context)
-  if (downgrade)
-    return finalize({ ...base, ...target, decision: 'self', downgrade }, context, policy)
+  if (downgrade) return finalize({ ...base, ...target, decision: 'self', downgrade }, context)
   // 中间档：能派发但没把握，先问用户用哪个执行者
   const askBelow = config.askBelow ?? 0
   if (askBelow > config.minConfidence && classification.confidence < askBelow)
@@ -186,10 +180,9 @@ export function decideFromClassification(
         decision: 'ask',
         downgrade: `置信度 ${classification.confidence.toFixed(2)} 介于 ${config.minConfidence} 和 ${askBelow} 之间`
       },
-      context,
-      policy
+      context
     )
-  return finalize({ ...base, ...target, decision: 'dispatch' }, context, policy)
+  return finalize({ ...base, ...target, decision: 'dispatch' }, context)
 }
 
 export function decideFromExplicit(
@@ -266,15 +259,10 @@ function header(advice: Omit<IntentAdvice, 'text'>): string {
   return `【意图路由建议】${facts.join(' · ')}`
 }
 
-function finalize(
-  advice: Omit<IntentAdvice, 'text'>,
-  context: DecideContext,
-  policy?: IntentPolicy
-): IntentAdvice {
+function finalize(advice: Omit<IntentAdvice, 'text'>, context: DecideContext): IntentAdvice {
   if (advice.decision === 'none') return { ...advice, text: '' }
   const lines = [header(advice)]
   const reason = advice.reason ? `${advice.learned ? '依据' : '理由'}：${advice.reason}` : ''
-  const note = policy?.note ? `条件：${policy.note}` : ''
   const tag = advice.id ? ` [ir:${advice.id}]` : ''
   if (advice.decision === 'self') {
     lines.push(`建议：自己完成${advice.downgrade ? `（${advice.downgrade}）` : ''}。`)
@@ -284,7 +272,6 @@ function finalize(
       `建议：先用结构化询问问用户用哪个执行者${advice.downgrade ? `（${advice.downgrade}）` : ''}。`
     )
     if (reason) lines.push(reason)
-    if (note) lines.push(note)
     lines.push(
       `询问要求：问题文本末尾带上${tag || '建议编号'}；选项按顺序给「${askCandidates(advice, context).join('」「')}」，label 以「自己做」或「派 <agent>」开头。`
     )
@@ -308,7 +295,6 @@ function finalize(
       `建议：经 Orca 派给 ${advice.agent}${target ? `（${target}）` : ''}，回传后由你验收。`
     )
     if (reason) lines.push(reason)
-    if (note) lines.push(note)
     lines.push(
       '派发前自查：护栏（密钥、账号库、部署目录、需要 GUI 但执行者不是 codex、跨工作区、需要和用户来回确认）命中任一就自己做；先 `orca orchestration worker-list --environment local --json` 确认没有同类 worker 在跑。'
     )

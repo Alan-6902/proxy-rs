@@ -82,15 +82,7 @@ function workerFromConfig(config: IntentRouterConfigView): WorkerDraft {
 function LedgerDiff({ entry, s }: { entry: IntentLedgerEntry; s: Translate }): React.JSX.Element {
   const before = new Map(entry.before.map((item) => [item.id, item]))
   const after = new Map(entry.after.map((item) => [item.id, item]))
-  const fields: Array<keyof IntentPolicy> = [
-    'label',
-    'description',
-    'agent',
-    'model',
-    'effort',
-    'dispatchSmall',
-    'note'
-  ]
+  const fields: Array<keyof IntentPolicy> = ['label', 'description', 'agent', 'model', 'effort']
   const rows: React.JSX.Element[] = []
   for (const id of new Set([...before.keys(), ...after.keys()])) {
     const old = before.get(id)
@@ -133,15 +125,7 @@ function DeltaDiff({
   deltas: IntentPolicyDelta[]
   s: Translate
 }): React.JSX.Element {
-  const fields: Array<keyof IntentPolicy> = [
-    'label',
-    'description',
-    'agent',
-    'model',
-    'effort',
-    'dispatchSmall',
-    'note'
-  ]
+  const fields: Array<keyof IntentPolicy> = ['label', 'description', 'agent', 'model', 'effort']
   return (
     <ul className="space-y-1.5 text-xs">
       {deltas.map((delta) => {
@@ -556,7 +540,7 @@ export function EvolveTab({
   }
 
   const canDispatch = Boolean(data?.orcaAvailable && worker.worktree)
-  const labels = new Map(intents.map((item) => [item.id, item.label]))
+  const labels = new Map<string, string>(intents.map((item) => [item.id, item.label]))
   const candidates = (data?.proposals ?? []).filter(
     (item) => item.status === 'candidate' || item.status === 'pending'
   )

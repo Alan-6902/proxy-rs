@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -9,13 +9,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   DEFAULT_INTENTS,
   DEFAULT_TEST_CASES,
-  INTENT_DESCRIPTIONS_REPLACED_IN_VERSION,
   INTENT_EVOLVE_INTERVAL_MS,
   INTENT_ROUTER_BODY_LIMIT,
   INTENT_ROUTER_CONFIG_VERSION,
   INTENT_ROUTER_HOME_SEGMENTS,
   INTENT_ROUTER_TOKEN_HEADER,
   INTENT_ROUTE_CONTEXT_CHARS,
+  INTENT_TIER_IDS,
   MAGPIE_DEFAULT_ADDR,
   defaultIntentRouterConfig,
   intentPolicyKey,
@@ -95,10 +95,10 @@ const HOOK = resolve(import.meta.dirname, '../../resources/intent-router/intent-
 
 const inOrca = { host: 'claude' as const, inOrca: true, latencyMs: 1200, modelLabel: 'fake' }
 const classified = (patch: Partial<IntentClassification>): IntentClassification => ({
-  intent: 'explain',
+  intent: 'weak',
   confidence: 0.9,
   scale: 'large',
-  reason: '读码解释',
+  reason: '轻量整理',
   ...patch
 })
 
@@ -131,23 +131,38 @@ describe('配置校验', () => {
     ).toBeUndefined()
   })
 
-  it('非法输入整次拒绝', () => {
+  it('非法输入整次拒绝（含增删档位行、未知 id 与强度缺少模型）', () => {
     expect(() =>
       mergeIntentConfig(base, { models: [{ ...endpoint, baseUrl: 'file:///etc' }] })
     ).toThrow(IntentConfigError)
     expect(() => mergeIntentConfig(base, { models: [endpoint, endpoint] })).toThrow(/重复/)
     expect(() =>
-      mergeIntentConfig(base, { intents: [{ ...DEFAULT_INTENTS[0], model: '', effort: 'high' }] })
+      mergeIntentConfig(base, {
+        intents: DEFAULT_INTENTS.map((item, idx) =>
+          idx === 0 ? { ...item, model: '', effort: 'high' } : item
+        )
+      })
     ).toThrow(/必须指定模型/)
     expect(() =>
-      mergeIntentConfig(base, { intents: [{ ...DEFAULT_INTENTS[0], id: 'other' }] })
-    ).toThrow(/保留字/)
-    expect(() => mergeIntentConfig(base, { port: 80 })).toThrow(IntentConfigError)
+      mergeIntentConfig(base, {
+        intents: DEFAULT_INTENTS.map((item, idx) =>
+          idx === 0 ? { ...item, id: 'other' as unknown as IntentPolicy['id'] } : item
+        )
+      })
+    ).toThrow(IntentConfigError)
+    // 禁止删行或新增行
+    expect(() => mergeIntentConfig(base, { intents: DEFAULT_INTENTS.slice(0, 3) })).toThrow(
+      /固定四档/
+    )
     expect(() =>
       mergeIntentConfig(base, {
-        intents: [{ ...DEFAULT_INTENTS[0], dispatchSmall: 'yes' as unknown as boolean }]
+        intents: [
+          ...DEFAULT_INTENTS,
+          { ...DEFAULT_INTENTS[0], id: 'extra' as unknown as IntentPolicy['id'] }
+        ]
       })
-    ).toThrow(/dispatchSmall/)
+    ).toThrow(IntentConfigError)
+    expect(() => mergeIntentConfig(base, { port: 80 })).toThrow(IntentConfigError)
     expect(() =>
       mergeIntentConfig(base, {
         evolveSchedule: 'hourly' as unknown as IntentEvolveSchedule
@@ -159,6 +174,19 @@ describe('配置校验', () => {
         evolveModel: ''
       })
     ).toThrow(/必须指定模型/)
+  })
+
+  it('固定四档顺序与显示名锁定，不允许覆盖档名', () => {
+    const reversed = [...DEFAULT_INTENTS]
+      .reverse()
+      .map((item) => ({ ...item, label: `改名-${item.id}` }))
+    const merged = mergeIntentConfig(base, { intents: reversed })
+    expect(merged.intents.map((item) => [item.id, item.label])).toEqual([
+      ['strong', '强'],
+      ['medium', '中'],
+      ['weak', '弱'],
+      ['gui', '界面']
+    ])
   })
 
   it('老配置缺少自进化定时复盘与 worker 字段时按默认值补齐', () => {
@@ -192,118 +220,153 @@ describe('配置校验', () => {
     })
   })
 
-  it('版本 2 配置把没改过的旧默认描述换成新描述，改过的保留', () => {
+  it('旧格式多行任务类型加载时自动备份并迁移为固定四档，且迁移幂等', () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
-    const old = INTENT_DESCRIPTIONS_REPLACED_IN_VERSION[3]
-    const intents = DEFAULT_INTENTS.map((item) =>
-      item.id === 'review'
-        ? { ...item, description: '我自己写的评审说明' }
-        : old[item.id]
-          ? { ...item, description: old[item.id] }
-          : item
-    )
-    writeFileSync(
-      join(dir, 'intent-router.json'),
-      JSON.stringify({ version: 2, intents, testCases: DEFAULT_TEST_CASES, models: [] })
-    )
-    const loaded = loadIntentConfig(dir)
-    const byId = new Map(loaded.intents.map((item) => [item.id, item.description]))
-    expect(byId.get('review')).toBe('我自己写的评审说明')
-    for (const item of DEFAULT_INTENTS)
-      if (item.id !== 'review') expect(byId.get(item.id)).toBe(item.description)
-    expect(byId.get('tidy')).toContain('不属于此类')
-  })
-
-  it('版本 3 配置里「自己做」的意图迁成 claude 执行，其余去掉执行方式', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
-    const intents = DEFAULT_INTENTS.map((item) =>
-      item.id === 'diagnose'
-        ? {
-            ...item,
+    const file = join(dir, 'intent-router.json')
+    const legacyRaw = `${JSON.stringify(
+      {
+        version: 5,
+        enabled: true,
+        classifyEnabled: false,
+        port: 12999,
+        activeModelId: 'm1',
+        evolveWorktree: '/tmp/my-wt',
+        models: [endpoint],
+        intents: [
+          {
+            id: 'diagnose',
+            label: '根因诊断',
+            description: '旧的根因诊断说明',
+            agent: 'claude',
+            model: 'group/x[1m]',
+            effort: '',
+            note: '旧条件'
+          },
+          {
+            id: 'implement',
+            label: '明确范围的实现',
+            description: '旧的实现说明',
             agent: 'antigravity',
             model: 'gemini-4-neon',
-            effort: 'high',
-            executor: 'self'
+            effort: 'xhigh',
+            note: '旧实现条件'
+          },
+          {
+            id: 'desktopGui',
+            label: '桌面界面操作',
+            description: '旧的界面说明',
+            agent: 'codex',
+            model: 'gpt-6.2-sol',
+            effort: 'max',
+            dispatchSmall: true,
+            note: '旧界面条件'
           }
-        : { ...item, executor: 'dispatch' }
+        ],
+        testCases: [{ expected: 'diagnose', prompt: '旧用例' }],
+        examples: []
+      },
+      null,
+      2
+    )}\n`
+    writeFileSync(file, legacyRaw)
+
+    const fixedNow = (): number => new Date(2026, 11, 8, 9, 30, 45).getTime()
+    const migrated = loadIntentConfig(dir, fixedNow)
+
+    // 1. 策略换成四档默认值，保留其它用户设置与密钥
+    expect(migrated.version).toBe(INTENT_ROUTER_CONFIG_VERSION)
+    expect(migrated.intents).toEqual(DEFAULT_INTENTS)
+    expect(migrated.testCases).toEqual(DEFAULT_TEST_CASES)
+    expect(migrated.port).toBe(12999)
+    expect(migrated.evolveWorktree).toBe('/tmp/my-wt')
+    expect(migrated.models[0]).toMatchObject({ id: 'm1', apiKey: 'secret-1' })
+
+    // 2. 同目录生成带时间戳的原样备份，权限 0600
+    const backups = readdirSync(dir).filter((name) => name.startsWith('intent-router.bak-'))
+    expect(backups).toEqual(['intent-router.bak-20261208-093045.json'])
+    const backupFile = join(dir, backups[0])
+    expect(readFileSync(backupFile, 'utf8')).toBe(legacyRaw)
+    expect(statSync(backupFile).mode & 0o777).toBe(0o600)
+
+    // 3. 磁盘上的主配置文件已升级成新格式
+    const savedOnDisk = JSON.parse(readFileSync(file, 'utf8')) as {
+      version: number
+      intents: IntentPolicy[]
+    }
+    expect(savedOnDisk.version).toBe(INTENT_ROUTER_CONFIG_VERSION)
+    expect(savedOnDisk.intents).toEqual(DEFAULT_INTENTS)
+
+    // 4. 幂等：再次加载不产生新备份、不改动磁盘配置
+    const rawAfterFirstLoad = readFileSync(file, 'utf8')
+    const secondLoad = loadIntentConfig(dir, () => new Date(2026, 11, 8, 9, 31, 0).getTime())
+    expect(secondLoad).toEqual(migrated)
+    expect(readdirSync(dir).filter((name) => name.startsWith('intent-router.bak-'))).toEqual(
+      backups
     )
-    writeFileSync(
-      join(dir, 'intent-router.json'),
-      JSON.stringify({ version: 3, intents, testCases: DEFAULT_TEST_CASES, models: [] })
-    )
-    const loaded = loadIntentConfig(dir)
-    expect(loaded.version).toBe(INTENT_ROUTER_CONFIG_VERSION)
-    expect(loaded.intents.find((item) => item.id === 'diagnose')).toMatchObject({
-      agent: 'claude',
-      model: '',
-      effort: ''
+    expect(readFileSync(file, 'utf8')).toBe(rawAfterFirstLoad)
+  })
+
+  it('无版本号的更老格式同样备份并迁移；已是新格式的自定义配置加载时不覆盖、不备份', () => {
+    const legacyDir = mkdtempSync(join(tmpdir(), 'intent-config-'))
+    const legacyRaw = JSON.stringify({
+      intents: [
+        {
+          id: 'diagnose',
+          label: '诊断',
+          description: '查根因',
+          executor: 'self',
+          agent: 'antigravity',
+          model: 'gemini-4-neon',
+          effort: 'high',
+          note: '旧条件'
+        }
+      ],
+      models: []
     })
-    for (const item of loaded.intents) expect(item).not.toHaveProperty('executor')
-    expect(loaded.intents.find((item) => item.id === 'explain')?.agent).toBe(
-      DEFAULT_INTENTS.find((item) => item.id === 'explain')?.agent
+    writeFileSync(join(legacyDir, 'intent-router.json'), legacyRaw)
+    const migrated = loadIntentConfig(legacyDir, () => new Date(2026, 11, 8, 10, 0, 0).getTime())
+    expect(migrated.intents).toEqual(DEFAULT_INTENTS)
+    expect(readdirSync(legacyDir).filter((name) => name.startsWith('intent-router.bak-'))).toEqual([
+      'intent-router.bak-20261208-100000.json'
+    ])
+
+    // 已是新格式且用户改过其中一档：再加载原样保留且绝不生成备份
+    const modernDir = mkdtempSync(join(tmpdir(), 'intent-config-'))
+    const customConfig = mergeIntentConfig(base, {
+      intents: DEFAULT_INTENTS.map((item) =>
+        item.id === 'weak'
+          ? { ...item, description: '只写提交说明', model: 'gemini-4-neon', effort: 'low' }
+          : item
+      )
+    })
+    saveIntentConfig(modernDir, customConfig)
+    const beforeRaw = readFileSync(join(modernDir, 'intent-router.json'), 'utf8')
+    const reloaded = loadIntentConfig(modernDir)
+    expect(reloaded).toEqual(customConfig)
+    expect(readFileSync(join(modernDir, 'intent-router.json'), 'utf8')).toBe(beforeRaw)
+    expect(readdirSync(modernDir).filter((name) => name.startsWith('intent-router.bak-'))).toEqual(
+      []
     )
   })
 
-  it('版本 4 配置里 antigravity 的 xhigh 原样保留，也能再存', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
-    const intents = DEFAULT_INTENTS.map((item) =>
-      item.id === 'diagnose'
-        ? { ...item, agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' }
-        : item.id === 'desktopGui'
-          ? { ...item, model: 'gpt-6.2-sol', effort: 'max' }
-          : item
+  it('antigravity 的 xhigh 强度既可写进 model 也可通过 effort 换算派发', () => {
+    const xhigh = dispatchCommand('antigravity', 'gemini-4-neon', 'xhigh')
+    expect(xhigh).toContain('--model gemini-4-neon-xhigh')
+    expect(xhigh).not.toContain('--effort')
+    expect(dispatchCommand('antigravity', 'gemini-4-neon-xhigh', '')).toContain(
+      '--model gemini-4-neon-xhigh'
     )
-    writeFileSync(
-      join(dir, 'intent-router.json'),
-      JSON.stringify({ version: 4, intents, testCases: DEFAULT_TEST_CASES, models: [] })
+    expect(dispatchCommand('antigravity', 'gemini-4-neon', 'high')).toContain(
+      '--model gemini-4-neon --effort high'
     )
-    const loaded = loadIntentConfig(dir)
-    const byId = new Map(loaded.intents.map((item) => [item.id, item]))
-    expect(byId.get('diagnose')?.effort).toBe('xhigh')
-    expect(byId.get('desktopGui')?.effort).toBe('max')
+    expect(dispatchCommand('claude', 'opus', 'xhigh')).toContain('--model opus --effort xhigh')
     expect(() =>
-      mergeIntentConfig(loaded, {
+      mergeIntentConfig(base, {
         evolveAgent: 'antigravity',
         evolveModel: 'gemini-4-neon',
         evolveEffort: 'xhigh'
       })
     ).not.toThrow()
-  })
-
-  it('Orca --effort 不放行的 antigravity 档位写进模型 id 派发', () => {
-    const xhigh = dispatchCommand('antigravity', 'gemini-4-neon', 'xhigh')
-    expect(xhigh).toContain('--model gemini-4-neon-xhigh')
-    expect(xhigh).not.toContain('--effort')
-    expect(dispatchCommand('antigravity', 'gemini-4-neon', 'high')).toContain(
-      '--model gemini-4-neon --effort high'
-    )
-    expect(dispatchCommand('claude', 'opus', 'xhigh')).toContain('--model opus --effort xhigh')
-  })
-
-  it('老版本配置只补一次新版本的默认意图与测试用例', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'intent-config-'))
-    const file = join(dir, 'intent-router.json')
-    const legacyIntents = DEFAULT_INTENTS.filter((item) => item.id !== 'desktopGui')
-    const legacyCases = DEFAULT_TEST_CASES.filter((item) => item.expected !== 'desktopGui')
-    writeFileSync(
-      file,
-      JSON.stringify({ version: 1, intents: legacyIntents, testCases: legacyCases, models: [] })
-    )
-    const upgraded = loadIntentConfig(dir)
-    expect(upgraded.version).toBe(INTENT_ROUTER_CONFIG_VERSION)
-    expect(upgraded.intents.map((item) => item.id)).toEqual(
-      DEFAULT_INTENTS.map((item) => item.id)
-        .filter((id) => id !== 'desktopGui')
-        .concat('desktopGui')
-    )
-    expect(upgraded.intents.find((item) => item.id === 'desktopGui')).toMatchObject({
-      agent: 'codex',
-      dispatchSmall: true
-    })
-    expect(upgraded.testCases.filter((item) => item.expected === 'desktopGui')).toHaveLength(2)
-    // 升级后用户删掉并保存，再读不会被加回来
-    saveIntentConfig(dir, { ...upgraded, intents: legacyIntents })
-    expect(loadIntentConfig(dir).intents.some((item) => item.id === 'desktopGui')).toBe(false)
   })
 
   it('删掉当前模型时清空 activeModelId；落盘后能读回且权限为 0600', () => {
@@ -320,51 +383,34 @@ describe('策略表合并：页面保存不盖掉后台的改动', () => {
   const base = DEFAULT_INTENTS.map((item) => ({ ...item }))
   const patch = (
     items: IntentPolicy[],
-    id: string,
+    id: IntentPolicy['id'],
     change: Partial<IntentPolicy>
   ): IntentPolicy[] => items.map((item) => (item.id === id ? { ...item, ...change } : item))
-  const row = (items: IntentPolicy[], id: string): IntentPolicy | undefined =>
+  const row = (items: IntentPolicy[], id: IntentPolicy['id']): IntentPolicy | undefined =>
     items.find((item) => item.id === id)
   const ids = (items: IntentPolicy[]): string[] => items.map((item) => item.id)
-  const custom: IntentPolicy = {
-    id: 'custom',
-    label: '自定义',
-    description: '进化 worker 新增的一类',
-    agent: 'claude',
-    model: '',
-    effort: '',
-    note: ''
-  }
-  // 2026-12-06 的现场：进化 worker 改了两行，页面拿着旧表只改了「解释实现」
-  const mine = patch(base, 'explain', { model: 'gemini-4-carbon', effort: 'high' })
-  const theirs = patch(patch(base, 'runChecks', { note: '长跑才派' }), 'desktopGui', {
-    note: '有 live 的 codex worker 就复用'
+  const mine = patch(base, 'weak', { model: 'gemini-4-carbon', effort: 'high' })
+  const theirs = patch(patch(base, 'medium', { description: '按 plan 写代码与补测' }), 'gui', {
+    description: '必须操作桌面应用窗口'
   })
 
-  it('页面改一行、后台改另外两行：三处改动都留下，顺序不变', () => {
+  it('页面改一行、后台改另外两行：三处改动都留下，顺序固定为四档', () => {
     const merged = mergeIntentEdits(base, mine, theirs)
-    expect(row(merged, 'explain')).toMatchObject({ model: 'gemini-4-carbon', effort: 'high' })
-    expect(row(merged, 'runChecks')?.note).toBe('长跑才派')
-    expect(row(merged, 'desktopGui')?.note).toBe('有 live 的 codex worker 就复用')
-    expect(ids(merged)).toEqual(ids(base))
+    expect(row(merged, 'weak')).toMatchObject({ model: 'gemini-4-carbon', effort: 'high' })
+    expect(row(merged, 'medium')?.description).toBe('按 plan 写代码与补测')
+    expect(row(merged, 'gui')?.description).toBe('必须操作桌面应用窗口')
+    expect(ids(merged)).toEqual([...INTENT_TIER_IDS])
   })
 
-  it('后台没变时结果就是页面那一份：改字段、拖动排序、恢复默认都原样提交', () => {
+  it('后台没变时结果就是页面那一份：改字段、恢复默认都原样提交', () => {
     expect(mergeIntentEdits(base, mine, base)).toBe(mine)
-    const reordered = [...base].reverse()
-    expect(mergeIntentEdits(base, reordered, base)).toBe(reordered)
-    // 当前表被改过（少一类、多一类、改了一类）时点「恢复默认」
-    const customized = [...patch(base, 'tidy', { note: '改过' }), custom].filter(
-      (item) => item.id !== 'review'
-    )
+    const customized = patch(base, 'weak', { description: '改过' })
     const defaults = DEFAULT_INTENTS.map((item) => ({ ...item }))
     expect(mergeIntentEdits(customized, defaults, customized)).toBe(defaults)
   })
 
-  it('页面没动时跟后台：改行、增删行、调整顺序', () => {
-    const changed = [...patch(base, 'explain', { note: '后台改的' }), custom]
-      .filter((item) => item.id !== 'tidy')
-      .reverse()
+  it('页面没动时跟后台', () => {
+    const changed = patch(base, 'weak', { description: '后台改的' })
     const merged = mergeIntentEdits(
       base,
       base.map((item) => ({ ...item })),
@@ -373,66 +419,53 @@ describe('策略表合并：页面保存不盖掉后台的改动', () => {
     expect(merged.map(intentPolicyKey)).toEqual(changed.map(intentPolicyKey))
   })
 
-  it('同一行两边都改用页面的；页面拖过顺序用页面的顺序，后台新增的排在最后', () => {
-    const dragged = patch([...base].reverse(), 'explain', { note: '页面改的' })
-    const backend = [
-      ...patch(patch(base, 'explain', { note: '后台改的' }), 'tidy', { note: '后台改的' }),
-      custom
-    ]
-    const merged = mergeIntentEdits(base, dragged, backend)
-    expect(ids(merged)).toEqual([...ids(dragged), 'custom'])
-    expect(row(merged, 'explain')?.note).toBe('页面改的')
-    expect(row(merged, 'tidy')?.note).toBe('后台改的')
+  it('同一行两边都改用页面的；未动行保留后台改动', () => {
+    const pageEdit = patch(base, 'weak', { description: '页面改的' })
+    const backend = patch(patch(base, 'weak', { description: '后台改的' }), 'strong', {
+      description: '后台改的强档'
+    })
+    const merged = mergeIntentEdits(base, pageEdit, backend)
+    expect(ids(merged)).toEqual([...INTENT_TIER_IDS])
+    expect(row(merged, 'weak')?.description).toBe('页面改的')
+    expect(row(merged, 'strong')?.description).toBe('后台改的强档')
   })
 
-  it('后台删掉的行不会被旧表带回来；页面正在改的行被后台删了则留着', () => {
-    const backend = base.filter((item) => item.id !== 'tidy' && item.id !== 'explain')
-    const merged = mergeIntentEdits(base, mine, backend)
-    expect(row(merged, 'tidy')).toBeUndefined()
-    expect(row(merged, 'explain')).toMatchObject({ model: 'gemini-4-carbon' })
-    expect(merged).toHaveLength(base.length - 1)
-  })
-
-  it('首尾空白、属性顺序、dispatchSmall 写 false 不算改动', () => {
-    const explain = row(base, 'explain') as IntentPolicy
-    const { id, ...rest } = explain
-    expect(intentPolicyKey({ ...rest, id, note: ` ${explain.note}\n`, dispatchSmall: false })).toBe(
-      intentPolicyKey(explain)
+  it('首尾空白和属性顺序不算改动', () => {
+    const weak = row(base, 'weak') as IntentPolicy
+    const { id, ...rest } = weak
+    expect(intentPolicyKey({ ...rest, id, description: ` ${weak.description}\n` })).toBe(
+      intentPolicyKey(weak)
     )
-    expect(intentPolicyKey({ ...explain, note: '换了' })).not.toBe(intentPolicyKey(explain))
+    expect(intentPolicyKey({ ...weak, description: '换了' })).not.toBe(intentPolicyKey(weak))
     expect(intentPolicyKey(undefined)).toBe('')
     // 页面上这一行只是多了个空格：后台改了它，跟后台
-    const typed = patch(base, 'explain', { note: `${explain.note}  `, dispatchSmall: false })
-    const merged = mergeIntentEdits(base, typed, patch(base, 'explain', { note: '后台改的' }))
-    expect(row(merged, 'explain')?.note).toBe('后台改的')
+    const typed = patch(base, 'weak', { description: `${weak.description}  ` })
+    const merged = mergeIntentEdits(base, typed, patch(base, 'weak', { description: '后台改的' }))
+    expect(row(merged, 'weak')?.description).toBe('后台改的')
     // 后台没动它：留着页面上的原样文字，不打断输入
-    expect(mergeIntentEdits(base, typed, theirs).find((item) => item.id === 'explain')).toBe(
-      row(typed, 'explain')
+    expect(mergeIntentEdits(base, typed, theirs).find((item) => item.id === 'weak')).toBe(
+      row(typed, 'weak')
     )
   })
 
-  it('保存时带上依据的那一版只收动过的行，不带仍整表替换；依据非法或合并后为空整次拒绝', () => {
+  it('保存时带上依据的那一版只收动过的行，不带仍整表替换；依据非法整次拒绝', () => {
     const current = mergeIntentConfig(defaultIntentRouterConfig(), { intents: theirs })
     const merged = mergeIntentConfig(current, { intents: mine, intentsBase: base })
-    expect(row(merged.intents, 'explain')).toMatchObject({ model: 'gemini-4-carbon' })
-    expect(row(merged.intents, 'runChecks')?.note).toBe('长跑才派')
-    expect(row(merged.intents, 'desktopGui')?.note).toBe('有 live 的 codex worker 就复用')
+    expect(row(merged.intents, 'weak')).toMatchObject({ model: 'gemini-4-carbon' })
+    expect(row(merged.intents, 'medium')?.description).toBe('按 plan 写代码与补测')
+    expect(row(merged.intents, 'gui')?.description).toBe('必须操作桌面应用窗口')
     expect(Object.keys(merged)).not.toContain('intentsBase')
     const replaced = mergeIntentConfig(current, { intents: mine })
-    expect(row(replaced.intents, 'runChecks')?.note).toBe(row(base, 'runChecks')?.note)
+    expect(row(replaced.intents, 'medium')?.description).toBe(row(base, 'medium')?.description)
     expect(() =>
       mergeIntentConfig(current, {
         intents: mine,
-        intentsBase: [{ ...base[0], id: 'other' }]
+        intentsBase: [
+          { ...base[0], id: 'other' as unknown as IntentPolicy['id'] },
+          ...base.slice(1)
+        ]
       })
     ).toThrow(IntentConfigError)
-    const [first, second] = base
-    expect(() =>
-      mergeIntentConfig(
-        { ...current, intents: [second] },
-        { intents: [first], intentsBase: [first, second] }
-      )
-    ).toThrow(/至少保留一类意图/)
   })
 
   it('定时刷新：后台改过策略表才换配置，其余配置连引用都不变', () => {
@@ -467,9 +500,9 @@ describe('策略表合并：页面保存不盖掉后台的改动', () => {
 describe('识别结果解析', () => {
   it('容忍代码块和前后废话', () => {
     const raw =
-      '好的：\n```json\n{"intent":"review","confidence":0.83,"scale":"large","reason":"并发评审"}\n```'
+      '好的：\n```json\n{"intent":"strong","confidence":0.83,"scale":"large","reason":"并发评审"}\n```'
     expect(parseClassification(raw, DEFAULT_INTENTS)).toEqual({
-      intent: 'review',
+      intent: 'strong',
       confidence: 0.83,
       scale: 'large',
       reason: '并发评审'
@@ -551,10 +584,10 @@ describe('决策与降级', () => {
     expect(advice).toMatchObject({
       decision: 'dispatch',
       agent: 'antigravity',
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-4-neon',
       effort: 'medium'
     })
-    expect(advice.text).toContain('--agent antigravity --model gemini-4-hydrogen --effort medium')
+    expect(advice.text).toContain('--agent antigravity --model gemini-4-neon --effort medium')
     expect(advice.text).toContain('【意图路由建议】')
   })
 
@@ -575,7 +608,7 @@ describe('决策与降级', () => {
       downgrade: expect.stringContaining('不在 Orca')
     })
     const codexIntents = DEFAULT_INTENTS.map((item) =>
-      item.id === 'explain' ? { ...item, agent: 'codex' as const } : item
+      item.id === 'weak' ? { ...item, agent: 'codex' as const } : item
     )
     expect(
       decideFromClassification({ ...config, intents: codexIntents }, classified({}), {
@@ -586,20 +619,20 @@ describe('决策与降级', () => {
   })
 
   it('执行者是当前宿主时在当前会话做，换个宿主就派发', () => {
-    // diagnose 的执行者是 claude：Claude Code 里直接做，不算降级
+    // strong 的执行者是 claude：Claude Code 里直接做，不算降级
     expect(
-      decideFromClassification(config, classified({ intent: 'diagnose' }), inOrca)
+      decideFromClassification(config, classified({ intent: 'strong' }), inOrca)
     ).toMatchObject({ decision: 'self', agent: 'claude', downgrade: null })
-    // 同一类意图在 Codex 会话里派给 claude
+    // 同一档在 Codex 会话里派给 claude
     expect(
-      decideFromClassification(config, classified({ intent: 'diagnose' }), {
+      decideFromClassification(config, classified({ intent: 'strong' }), {
         ...inOrca,
         host: 'codex'
       })
     ).toMatchObject({ decision: 'dispatch', agent: 'claude' })
     // 不在 Orca 时仍降级为当前会话做
     expect(
-      decideFromClassification(config, classified({ intent: 'diagnose' }), {
+      decideFromClassification(config, classified({ intent: 'strong' }), {
         ...inOrca,
         host: 'codex',
         inOrca: false
@@ -618,8 +651,8 @@ describe('决策与降级', () => {
     expect(advice).toMatchObject({
       decision: 'dispatch',
       explicit: true,
-      model: 'gemini-4-neon',
-      effort: 'high'
+      model: 'gemini-4-neon-xhigh',
+      effort: ''
     })
     expect(advice.text).toContain('在 agy 日志里核对实际模型')
   })
@@ -646,7 +679,7 @@ describe('先问、偏好与反馈信号', () => {
     expect(ask).toMatchObject({ decision: 'ask', agent: 'antigravity', id: 'abc1234567' })
     expect(ask.text).toContain('[ir:abc1234567]')
     expect(ask.text).toContain('"/x/intent-hook.py" feedback abc1234567')
-    expect(ask.text).toContain('「自己做」「派 antigravity（gemini-4-hydrogen medium）」')
+    expect(ask.text).toContain('「自己做」「派 antigravity（gemini-4-neon medium）」')
     // 当前宿主 claude 不出现在候选里
     expect(ask.text).not.toContain('派 claude')
     const sure = decideFromClassification(config, classified({ confidence: 0.9 }), ctx)
@@ -662,16 +695,14 @@ describe('先问、偏好与反馈信号', () => {
     ).toBe('dispatch')
   })
 
-  it('桌面界面操作规模小也派 codex，其他意图规模小仍自己做', () => {
+  it('界面档规模小也派 codex，其他档规模小仍自己做', () => {
     const gui = decideFromClassification(
       config,
-      classified({ intent: 'desktopGui', scale: 'small', confidence: 0.92 }),
+      classified({ intent: 'gui', scale: 'small', confidence: 0.92 }),
       ctx
     )
     expect(gui).toMatchObject({ decision: 'dispatch', agent: 'codex', downgrade: null })
-    expect(gui.text).toContain('--agent codex')
-    expect(gui.text).not.toContain('--model')
-    expect(gui.text).toContain('不能抢焦点')
+    expect(gui.text).toContain('--agent codex --model gpt-6.2-sol --effort max')
     expect(gui.text).not.toContain('start-unconfirmed')
     expect(
       decideFromClassification(config, classified({ scale: 'small', confidence: 0.92 }), ctx)
@@ -680,7 +711,7 @@ describe('先问、偏好与反馈信号', () => {
     expect(
       decideFromClassification(
         config,
-        classified({ intent: 'desktopGui', scale: 'small', confidence: 0.92 }),
+        classified({ intent: 'gui', scale: 'small', confidence: 0.92 }),
         { ...ctx, host: 'codex' }
       )
     ).toMatchObject({ decision: 'self', agent: 'codex' })
@@ -828,7 +859,7 @@ function fakeModel(): Promise<{
       const parsed = JSON.parse(body) as { messages: Array<{ content: string }> }
       requests.push({ path: req.url, key: req.headers['x-api-key'], body: parsed })
       const text = parsed.messages[0].content
-      const intent = text.includes('解释') ? 'explain' : text.includes('评审') ? 'review' : 'other'
+      const intent = text.includes('解释') ? 'medium' : text.includes('评审') ? 'strong' : 'other'
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(
         JSON.stringify({
@@ -955,44 +986,44 @@ describe('服务与 hook 端到端', () => {
 
   it('页面拿着旧策略表保存：带上依据的那一版，不盖掉进化 worker 刚提交的行', async () => {
     const opened = service.snapshot().config.intents
-    const noteOf = (items: IntentPolicy[], id: string): string | undefined =>
-      items.find((item) => item.id === id)?.note
+    const descOf = (items: IntentPolicy[], id: IntentPolicy['id']): string | undefined =>
+      items.find((item) => item.id === id)?.description
     const proposal = opened.map((item) =>
-      item.id === 'runChecks'
-        ? { ...item, note: '长跑或日志很长才派' }
-        : item.id === 'desktopGui'
-          ? { ...item, note: '有 live 的 codex worker 就复用' }
+      item.id === 'medium'
+        ? { ...item, description: '长跑或按 plan 写代码与补测' }
+        : item.id === 'gui'
+          ? { ...item, description: '操作本机 macOS 窗口，有 live 的 codex 就复用' }
           : item
     )
     const submitted = await service.submitProposal({
       tag: null,
-      summary: '收紧两类的派发条件',
+      summary: '收紧两档的说明',
       intents: proposal
     })
     expect(submitted.proposal.status).toBe('candidate')
     service.applyProposal(submitted.proposal.id)
-    // 页面还没同步到这次提案，只改了「解释实现」，把手里的整张旧表存回来
+    // 页面还没同步到这次提案，只改了「弱」档，把手里的整张旧表存回来
     const edited = opened.map((item) =>
-      item.id === 'explain' ? { ...item, model: 'gemini-4-carbon', effort: 'high' } : item
+      item.id === 'weak' ? { ...item, model: 'gemini-4-carbon', effort: 'high' } : item
     )
     const saved = (await service.save({ intents: edited, intentsBase: opened })).config.intents
-    expect(saved.find((item) => item.id === 'explain')).toMatchObject({
+    expect(saved.find((item) => item.id === 'weak')).toMatchObject({
       model: 'gemini-4-carbon',
       effort: 'high'
     })
-    expect(noteOf(saved, 'runChecks')).toBe('长跑或日志很长才派')
-    expect(noteOf(saved, 'desktopGui')).toBe('有 live 的 codex worker 就复用')
+    expect(descOf(saved, 'medium')).toBe('长跑或按 plan 写代码与补测')
+    expect(descOf(saved, 'gui')).toBe('操作本机 macOS 窗口，有 live 的 codex 就复用')
     expect(loadIntentConfig(join(home, 'userData')).intents).toEqual(saved)
     // 台账里的提案没被悄悄撤销
     const ledger = service.evolve().ledger
     expect(ledger).toHaveLength(1)
-    expect(ledger[0].after.map((item) => item.note)).toEqual([
-      noteOf(saved, 'runChecks'),
-      noteOf(saved, 'desktopGui')
+    expect(ledger[0].after.map((item) => item.description)).toEqual([
+      descOf(saved, 'medium'),
+      descOf(saved, 'gui')
     ])
     // 不带依据的那一版仍是整表替换：其它调用方的行为不变
     const replaced = (await service.save({ intents: edited })).config.intents
-    expect(noteOf(replaced, 'runChecks')).toBe(noteOf(opened, 'runChecks'))
+    expect(descOf(replaced, 'medium')).toBe(descOf(opened, 'medium'))
   })
 
   it('安装 hook 脚本、令牌只给本用户读', () => {
@@ -1018,7 +1049,7 @@ describe('服务与 hook 端到端', () => {
       { prompt: '解释一下号池调度的实现', host: 'claude', inOrca: true }
     )
     const body = (await response.json()) as { advice: { decision: string; intent: string } }
-    expect(body.advice).toMatchObject({ decision: 'dispatch', intent: 'explain' })
+    expect(body.advice).toMatchObject({ decision: 'dispatch', intent: 'medium' })
     expect(model.requests[0]).toMatchObject({ path: '/v1/messages', key: 'kiro-client-key' })
     expect(service.snapshot().recent[0]).toMatchObject({ host: 'claude', decision: 'dispatch' })
   })
@@ -1087,9 +1118,9 @@ describe('服务与 hook 端到端', () => {
   it('批量对比逐条记录并汇总', async () => {
     await service.save({
       testCases: [
-        { expected: 'explain', prompt: '解释一下这段代码' },
-        { expected: 'review', prompt: '评审并发逻辑' },
-        { expected: 'implement', prompt: '实现一个开关' }
+        { expected: 'medium', prompt: '解释一下这段代码' },
+        { expected: 'strong', prompt: '评审并发逻辑' },
+        { expected: 'weak', prompt: '实现一个开关' }
       ]
     })
     const progress: number[] = []
@@ -1242,14 +1273,14 @@ describe('服务与 hook 端到端', () => {
       const result = await route('把告警阈值的判断逻辑讲清楚')
       const id = result.advice?.id ?? service.snapshot().recent[0].id
       const before = service.snapshot().config.testCases.length
-      const snapshot = service.labelEvent(id, 'explain', true)
-      expect(snapshot.config.examples.at(-1)).toMatchObject({ intent: 'explain' })
+      const snapshot = service.labelEvent(id, 'medium', true)
+      expect(snapshot.config.examples.at(-1)).toMatchObject({ intent: 'medium' })
       expect(snapshot.config.testCases).toHaveLength(before + 1)
-      expect(snapshot.recent.find((item) => item.id === id)?.labeled).toBe('explain')
+      expect(snapshot.recent.find((item) => item.id === id)?.labeled).toBe('medium')
       await route('把告警阈值的判断逻辑讲清楚一点', 'other-session')
       const last = model.requests.at(-1) as { body: { system: string } }
       expect(last.body.system).toContain('用户确认过的相似消息')
-      expect(last.body.system).toContain('把告警阈值的判断逻辑讲清楚」→ explain')
+      expect(last.body.system).toContain('把告警阈值的判断逻辑讲清楚」→ medium')
     })
 
     it('同步 Orca：按标题里的编号写派发结果，重试计次', async () => {
@@ -1290,28 +1321,36 @@ describe('服务与 hook 端到端', () => {
       const intents = service
         .snapshot()
         .config.intents.map((item) =>
-          item.id === 'tidy' ? { ...item, description: '只写摘要' } : item
+          item.id === 'weak' ? { ...item, description: '只写摘要' } : item
         )
       const proposalFile = join(home, 'proposal.json')
-      writeFileSync(proposalFile, JSON.stringify({ summary: '收窄轻量整理', intents }))
+      writeFileSync(proposalFile, JSON.stringify({ summary: '收窄弱档说明', intents }))
       const { stdout } = await run_('propose', proposalFile, '--tag', run.id)
       expect(stdout).toContain('已提交候选提案')
       expect(stdout).toContain('未自动覆盖线上规则')
       const bad = join(home, 'bad.json')
       writeFileSync(bad, JSON.stringify({ intents: [{ id: 'other' }] }))
       await expect(run_('propose', bad)).rejects.toThrow()
+      // 固定四档不支持新增或删除行
+      await expect(
+        service.submitProposal({
+          tag: null,
+          summary: '尝试删行',
+          deltas: [{ op: 'remove', id: 'weak' }]
+        })
+      ).rejects.toThrow(/固定四档/)
       const candidateId = service.evolve().proposals[0].id
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'tidy')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'weak')?.description
       ).not.toBe('只写摘要')
       service.applyProposal(candidateId)
       expect(service.evolve().ledger[0]).toMatchObject({
         kind: 'rewrite',
-        intentIds: ['tidy'],
+        intentIds: ['weak'],
         runId: run.id
       })
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'tidy')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'weak')?.description
       ).toBe('只写摘要')
       const same = await run_('propose', proposalFile, '--tag', run.id)
       expect(same.stdout).toContain('没有差异，已舍弃')
@@ -1323,19 +1362,19 @@ describe('服务与 hook 端到端', () => {
           status: 'completed',
           tag: run.id,
           evolve: true,
-          report: '收窄轻量整理\n\n理由：证据里两次误判'
+          report: '收窄弱档说明\n\n理由：证据里两次误判'
         }
       ]
       await service.syncOrca()
       await service.syncOrca()
       expect(service.evolve().runs[0]).toMatchObject({
         status: 'succeeded',
-        report: '收窄轻量整理\n\n理由：证据里两次误判'
+        report: '收窄弱档说明\n\n理由：证据里两次误判'
       })
       const rolled = service.rollback(service.evolve().ledger[0].id)
       expect(rolled.ledger[0]).toMatchObject({ kind: 'rollback', runId: run.id })
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'tidy')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'weak')?.description
       ).not.toBe('只写摘要')
       const logFile = service.evolve().logFile
       expect(logFile).toBe(join(home, 'userData', 'intent-router-evolve-log.jsonl'))
@@ -1357,8 +1396,8 @@ describe('服务与 hook 端到端', () => {
         trigger: 'manual',
         specFile: started.specFile
       })
-      expect(logged[1]).toMatchObject({ runId: run.id, intentIds: ['tidy'] })
-      expect(logged[4]).toMatchObject({ report: '收窄轻量整理\n\n理由：证据里两次误判' })
+      expect(logged[1]).toMatchObject({ runId: run.id, intentIds: ['weak'] })
+      expect(logged[4]).toMatchObject({ report: '收窄弱档说明\n\n理由：证据里两次误判' })
     })
 
     it('hook 子命令与 Claude PostToolUse 自动回报', async () => {
@@ -1410,7 +1449,7 @@ describe('进化建议的执行者换算', () => {
     prompt: `解释 ${id}`,
     skip: null,
     decision: 'ask',
-    intent: 'explain',
+    intent: 'medium',
     confidence: 0.7,
     scale: 'large',
     agent: 'antigravity',
@@ -1430,7 +1469,7 @@ describe('进化建议的执行者换算', () => {
     const routes = ['a', 'b', 'c'].map((id) => event(id, 'codex'))
     const suggestions = computeSuggestions(routes, answer, DEFAULT_INTENTS)
     expect(suggestions.find((item) => item.kind === 'executor')).toMatchObject({
-      id: 'executor:explain:codex',
+      id: 'executor:medium:codex',
       target: { agent: 'codex', model: '', effort: '' }
     })
   })
@@ -1750,7 +1789,7 @@ describe('自进化定时复盘调度', () => {
     const intents = service
       .snapshot()
       .config.intents.map((item) =>
-        item.id === 'implement' ? { ...item, note: '用户叫停过的同类任务自己做' } : item
+        item.id === 'medium' ? { ...item, description: '用户叫停过的同类任务自己做' } : item
       )
     now += 60_000
     const submitted = await service.submitProposal({
@@ -1864,12 +1903,15 @@ describe('本机 JEV 预判', () => {
     expect(jevTop(options.ids, probs).probability).toBeCloseTo(0.6)
     const custom: IntentPolicy = {
       ...DEFAULT_INTENTS[0],
-      id: 'deploy',
+      id: 'deploy' as unknown as IntentPolicy['id'],
       label: '部署',
       description: '把构建产物装到本机。不属于此类：只构建'
     }
     expect(jevOptions([custom])!.texts[0]).toBe('部署：把构建产物装到本机')
-    const many = Array.from({ length: JEV_MAX_OPTIONS }, (_, i) => ({ ...custom, id: `x${i}` }))
+    const many = Array.from({ length: JEV_MAX_OPTIONS }, (_, i) => ({
+      ...custom,
+      id: `x${i}` as unknown as IntentPolicy['id']
+    }))
     expect(jevOptions(many)).toBeNull()
   })
 
@@ -1919,11 +1961,11 @@ describe('本机 JEV 预判', () => {
       if (this.fail) throw new Error('JEV 挂了')
       const ids = jevOptions(DEFAULT_INTENTS)!.ids
       const target = state.includes('诊断')
-        ? 'diagnose'
+        ? 'strong'
         : state.includes('解释')
-          ? 'explain'
+          ? 'medium'
           : state.includes('含糊')
-            ? 'review'
+            ? 'weak'
             : 'other'
       const sure = state.includes('含糊') ? 0.3 : 0.9
       const count = ids.filter((id) => id === target).length
@@ -1959,7 +2001,7 @@ describe('本机 JEV 预判', () => {
             content: [
               {
                 type: 'text',
-                text: JSON.stringify({ intent: 'explain', confidence: 0.95, scale: 'large' })
+                text: JSON.stringify({ intent: 'medium', confidence: 0.95, scale: 'large' })
               }
             ]
           })
@@ -2055,7 +2097,7 @@ describe('本机 JEV 预判', () => {
 
   it('宿主自己做的意图且有把握：直接自己做', async () => {
     const response = await route('帮我诊断一下反代为什么偶发 502')
-    expect(response.advice).toMatchObject({ decision: 'self', intent: 'diagnose' })
+    expect(response.advice).toMatchObject({ decision: 'self', intent: 'strong' })
     expect(response.advice?.modelLabel).toContain('JEV')
     // JEV 不判断规模，建议里不写规模
     expect(response.advice?.scale).toBeNull()
@@ -2065,7 +2107,7 @@ describe('本机 JEV 预判', () => {
   it('要派发的意图或拿不准：等识别模型的结果', async () => {
     for (const prompt of ['解释一下号池调度的实现', '这个需求说得有点含糊']) {
       const response = await route(prompt)
-      expect(response.advice).toMatchObject({ decision: 'dispatch', intent: 'explain' })
+      expect(response.advice).toMatchObject({ decision: 'dispatch', intent: 'medium' })
       expect(response.advice?.modelLabel).toBe('Slow')
     }
   })
@@ -2169,36 +2211,72 @@ describe('策略表生成全局规则派发表', () => {
     await service?.stop()
   })
 
-  it('每类意图一行：说明取第一句，参数按 Orca 能接受的写法，竖线和换行转义', () => {
+  it('默认四档生成的段落（含两行标记）与约定 A 逐字一致', () => {
+    const expected = [
+      '<!-- proxy-rs:dispatch-table:begin -->',
+      '> 这张表由 Proxy RS 意图路由页的策略表自动生成。换执行者、模型、强度或说明请在策略表里改，手改这一段会被覆盖。',
+      '',
+      '| 档 | 做什么 | 派发参数 |',
+      '|---|---|---|',
+      "| **强** | 需求澄清、出 plan 或 spec、架构方案、根因诊断、跨模块影响分析、深度评审与终审 | `--agent claude --model 'group/x[1m]'` |",
+      '| **中** | 按 plan 或明确要求写代码、补测试、跑测试与构建、终审后修复、多模块代码梳理 | `--agent antigravity --model gemini-4-neon-xhigh` |',
+      '| **弱** | 根据给定事实写摘要、提交说明、标题或交接清单，核对已有日志 | `--agent antigravity --model gemini-4-neon --effort medium` |',
+      '| **界面** | 必须点本机 macOS 应用或外部浏览器窗口才能完成的操作，与难度无关 | `--agent codex --model gpt-6.2-sol --effort max` |',
+      '<!-- proxy-rs:dispatch-table:end -->'
+    ].join('\n')
+    const rendered = replaceDispatchTable(
+      `${DISPATCH_TABLE_BEGIN}\n旧内容\n${DISPATCH_TABLE_END}`,
+      renderDispatchTable(DEFAULT_INTENTS)
+    )
+    expect(rendered).toBe(expected)
+  })
+
+  it('生成器支持 effort 为空/非空、完整说明不截断、竖线和换行转义与单引号规则', () => {
     const intents: IntentPolicy[] = [
       {
-        ...DEFAULT_INTENTS[0],
-        label: '诊断',
-        description: '查根因。不属于此类：已知根因。',
+        id: 'strong',
+        label: '强',
+        description: '查根因。\n跨模块影响 | 深度评审',
         agent: 'claude',
         model: 'group/x[1m]',
-        effort: '',
-        note: '整件排查\n自己做 | 不拆'
+        effort: ''
       },
       {
-        ...DEFAULT_INTENTS[0],
-        id: 'implement',
-        label: '实现',
+        id: 'medium',
+        label: '中',
         description: '按需求改代码',
         agent: 'antigravity',
         model: 'gemini-4-neon',
-        effort: 'xhigh',
-        note: ''
+        effort: 'xhigh'
+      },
+      {
+        id: 'weak',
+        label: '弱',
+        description: '写摘要与提交说明',
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'medium'
+      },
+      {
+        id: 'gui',
+        label: '界面',
+        description: '操作桌面窗口',
+        agent: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: ''
       }
     ]
     const table = renderDispatchTable(intents)
     expect(table).toContain(
-      "| **诊断**：查根因。 | `--agent claude --model 'group/x[1m]'` | 整件排查 自己做 \\| 不拆 |"
+      "| **强** | 查根因。 跨模块影响 \\| 深度评审 | `--agent claude --model 'group/x[1m]'` |"
     )
     expect(table).toContain(
-      '| **实现**：按需求改代码 | `--agent antigravity --model gemini-4-neon-xhigh` | — |'
+      '| **中** | 按需求改代码 | `--agent antigravity --model gemini-4-neon-xhigh` |'
     )
-    expect(table).not.toContain('不属于此类')
+    expect(table).toContain(
+      '| **弱** | 写摘要与提交说明 | `--agent antigravity --model gemini-4-neon --effort medium` |'
+    )
+    expect(table).toContain('| **界面** | 操作桌面窗口 | `--agent codex --model gpt-6.2-sol` |')
   })
 
   it('只换两个标记之间的内容，缺标记时不改', () => {
@@ -2218,7 +2296,7 @@ describe('策略表生成全局规则派发表', () => {
     expect(written).toContain('前文不动。')
     expect(written).toContain('后文不动。')
     expect(written).not.toContain('旧表')
-    expect(written).toContain('| **根因诊断**')
+    expect(written).toContain('| **强** |')
 
     await service.save({ timeoutMs: 7000 })
     await service.waitDispatchRules()
@@ -2227,7 +2305,7 @@ describe('策略表生成全局规则派发表', () => {
     const intents = service
       .snapshot()
       .config.intents.map((item) =>
-        item.id === 'implement'
+        item.id === 'medium'
           ? { ...item, agent: 'codex' as const, model: 'gpt-6.2-sol', effort: '' }
           : item
       )
@@ -2248,11 +2326,11 @@ describe('策略表生成全局规则派发表', () => {
 
     syncError = null
     const before = readFileSync(rulesFile, 'utf8')
-    // 只改说明第一句之后的部分：表格不变，但上次失败，所以照样重跑 sync.sh
+    // 等价写法（gemini-4-neon + xhigh 与 gemini-4-neon-xhigh 渲染结果一致）：表格不变，但上次失败仍重跑 sync.sh
     const intents = service
       .snapshot()
-      .config.intents.map((item, index) =>
-        index === 0 ? { ...item, description: `${item.description}补一句。` } : item
+      .config.intents.map((item) =>
+        item.id === 'medium' ? { ...item, model: 'gemini-4-neon', effort: 'xhigh' } : item
       )
     await service.save({ intents })
     expect((await service.waitDispatchRules()).state).toBe('synced')

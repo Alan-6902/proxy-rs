@@ -1,7 +1,11 @@
 import { useContext, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { Button, Card, Input, Select } from '../../ui'
-import { INTENT_EFFORTS, type IntentAgent } from '../../../../../shared/intentRouter'
+import {
+  EFFORT_IN_MODEL_ID_AGENTS,
+  INTENT_EFFORTS,
+  type IntentAgent
+} from '../../../../../shared/intentRouter'
 import { AgentCatalogContext } from './agentCatalog'
 import type { Translate } from './format'
 
@@ -101,9 +105,15 @@ export function ModelPicker({
   const known = catalog?.models ?? []
   const found = known.find((item) => item.id === model)
   const [custom, setCustom] = useState(false)
+  // 强度编码在模型 id 末尾的写法（如 gemini-4-neon-xhigh）同样视为清单内的已知模型，不再额外提供强度下拉
+  const knownWithEffortSuffix =
+    !found &&
+    Boolean(model) &&
+    EFFORT_IN_MODEL_ID_AGENTS.includes(agent) &&
+    known.some((item) => item.efforts.some((level) => `${item.id}-${level}` === model))
   // 清单还没到或这个模型不在清单里：强度按全集给，由用户自己负责
-  const supported = found ? found.efforts : ALL_EFFORTS
-  const unknownModel = Boolean(model) && !found && !custom
+  const supported = found ? found.efforts : knownWithEffortSuffix ? [] : ALL_EFFORTS
+  const unknownModel = Boolean(model) && !found && !knownWithEffortSuffix && !custom
   const unsupportedEffort = Boolean(effort) && !supported.includes(effort)
   const pickModel = (next: string): void => {
     const nextFound = known.find((item) => item.id === next)
@@ -118,6 +128,7 @@ export function ModelPicker({
         options={[
           { value: '', label: s('modelDefault') },
           ...known.map((item) => ({ value: item.id, label: item.id })),
+          ...(knownWithEffortSuffix ? [{ value: model, label: model }] : []),
           ...(unknownModel
             ? [{ value: model, label: catalogs ? s('modelNotListed', { model }) : model }]
             : []),
@@ -154,7 +165,7 @@ export function ModelPicker({
           onChange={(value) => onChange({ model, effort: value })}
         />
       )}
-      {found && supported.length === 0 && !unsupportedEffort && (
+      {(found || knownWithEffortSuffix) && supported.length === 0 && !unsupportedEffort && (
         <p className="text-[11px] text-muted-foreground">{s('effortInModel')}</p>
       )}
     </div>

@@ -1,9 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
-  INTENT_ADDED_IN_VERSION,
   INTENT_AGENTS,
-  INTENT_DESCRIPTIONS_REPLACED_IN_VERSION,
   INTENT_EFFORTS,
   INTENT_EVENT_PROMPT_CHARS,
   INTENT_EVOLVE_SCHEDULES,
@@ -12,6 +10,8 @@ import {
   INTENT_OTHER,
   INTENT_PROTOCOLS,
   INTENT_ROUTER_CONFIG_VERSION,
+  INTENT_TIER_IDS,
+  INTENT_TIER_LABELS,
   defaultIntentRouterConfig,
   type IntentAgent,
   type IntentExample,
@@ -22,6 +22,7 @@ import {
   type IntentRouterConfigInput,
   type IntentRouterConfigView,
   type IntentTestCase,
+  type IntentTierId,
   mergeIntentEdits,
   orcaCanDispatchEffort
 } from '../../shared/intentRouter'
@@ -99,24 +100,21 @@ function endpoint(
   return result
 }
 
-function policy(raw: IntentPolicy): IntentPolicy {
+/** 校验单条档位策略：id 必须是固定四档之一，label 固定为该档显示名 */
+export function validatePolicy(raw: unknown): IntentPolicy {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new IntentConfigError('策略条目格式无效')
+  const rec = raw as Record<string, unknown>
+  const tierId = oneOf<IntentTierId>(rec.id, INTENT_TIER_IDS, 'intent.id')
+  if (rec.label !== undefined) text(rec.label, 'intent.label', 80)
   const result: IntentPolicy = {
-    id: id(raw.id, 'intent.id'),
-    label: text(raw.label, 'intent.label', 80),
-    description: text(raw.description, 'intent.description', 400),
-    agent: oneOf<IntentAgent>(raw.agent, INTENT_AGENTS, 'intent.agent'),
-    model: text(raw.model, 'intent.model', 200),
-    effort: oneOf(raw.effort, INTENT_EFFORTS, 'intent.effort'),
-    note: text(raw.note, 'intent.note', 400)
+    id: tierId,
+    label: INTENT_TIER_LABELS[tierId],
+    description: text(rec.description, 'intent.description', 400),
+    agent: oneOf<IntentAgent>(rec.agent, INTENT_AGENTS, 'intent.agent'),
+    model: text(rec.model, 'intent.model', 200),
+    effort: oneOf(rec.effort, INTENT_EFFORTS, 'intent.effort')
   }
-  if (raw.dispatchSmall !== undefined) {
-    if (typeof raw.dispatchSmall !== 'boolean')
-      throw new IntentConfigError('intent.dispatchSmall 必须是布尔值')
-    if (raw.dispatchSmall) result.dispatchSmall = true
-  }
-  if (result.id === INTENT_OTHER)
-    throw new IntentConfigError(`意图 id 不能用保留字 ${INTENT_OTHER}`)
-  if (!result.label) throw new IntentConfigError('意图名称不能为空')
   // Orca 要求 --effort 必须和 --model 一起给
   if (result.effort && !result.model)
     throw new IntentConfigError(`${result.label}：指定强度时必须指定模型`)
@@ -246,15 +244,18 @@ export function mergeIntentConfig(
   return next
 }
 
-/** 校验单条意图策略；进化 worker 的提案也走这里 */
+/** 校验整张策略表：必须恰好包含固定四档（强 / 中 / 弱 / 界面），按固定顺序返回 */
 export function validatePolicies(items: unknown): IntentPolicy[] {
-  const result = unique(
-    list<IntentPolicy>(items, 'intents').map(policy),
+  const parsed = unique(
+    list<unknown>(items, 'intents').map(validatePolicy),
     (item) => item.id,
     '意图 id'
   )
-  if (!result.length) throw new IntentConfigError('至少保留一类意图')
-  return result
+  const byId = new Map(parsed.map((item) => [item.id, item]))
+  const missing = INTENT_TIER_IDS.filter((tierId) => !byId.has(tierId))
+  if (missing.length > 0)
+    throw new IntentConfigError(`策略表必须包含固定四档，缺少：${missing.join('、')}`)
+  return INTENT_TIER_IDS.map((tierId) => byId.get(tierId)!)
 }
 
 export function toConfigView(config: IntentRouterConfig): IntentRouterConfigView {
@@ -265,68 +266,94 @@ export function toConfigView(config: IntentRouterConfig): IntentRouterConfigView
   }
 }
 
-/** 读配置；文件不存在用默认值，文件坏了抛错（不静默覆盖用户的配置） */
-export function loadIntentConfig(dir: string): IntentRouterConfig {
-  const file = join(dir, INTENT_ROUTER_CONFIG_FILE)
-  const defaults = defaultIntentRouterConfig()
-  if (!existsSync(file)) return defaults
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as IntentRouterConfigInput & {
-    models?: IntentModelEndpoint[]
+function isTierPolicies(intents: unknown): boolean {
+  if (!Array.isArray(intents) || intents.length !== INTENT_TIER_IDS.length) return false
+  const seen = new Set<string>()
+  for (const item of intents) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+    const rawId = (item as Record<string, unknown>).id
+    if (typeof rawId !== 'string' || !(INTENT_TIER_IDS as readonly string[]).includes(rawId))
+      return false
+    if (seen.has(rawId)) return false
+    seen.add(rawId)
   }
-  // 磁盘上的端点带着密钥，按原样回填，避免被当成「清除」
-  return mergeIntentConfig(
-    { ...defaults, models: parsed.models ?? [] },
-    { ...migrate(parsed, defaults), models: parsed.models ?? [] }
+  return seen.size === INTENT_TIER_IDS.length
+}
+
+function hasOnlyTierTestCases(cases: unknown): boolean {
+  if (!Array.isArray(cases)) return false
+  const valid = new Set<string>([...INTENT_TIER_IDS, INTENT_OTHER])
+  return cases.every(
+    (item) =>
+      item &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      typeof (item as Record<string, unknown>).expected === 'string' &&
+      valid.has((item as Record<string, unknown>).expected as string)
   )
 }
 
+function backupTimestamp(at: number): string {
+  const date = new Date(at)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
+function backupLegacyConfig(dir: string, rawText: string, at: number): string {
+  const stamp = backupTimestamp(at)
+  const baseName = `intent-router.bak-${stamp}`
+  let candidate = join(dir, `${baseName}.json`)
+  let suffix = 1
+  while (existsSync(candidate)) {
+    candidate = join(dir, `${baseName}-${suffix}.json`)
+    suffix++
+  }
+  writeFileSync(candidate, rawText, { mode: 0o600 })
+  chmodSync(candidate, 0o600)
+  return candidate
+}
+
+/** 读配置；文件不存在用默认值，文件坏了抛错（不静默覆盖用户的配置）。旧格式自动备份并迁移为固定四档 */
+export function loadIntentConfig(dir: string, now: () => number = Date.now): IntentRouterConfig {
+  const file = join(dir, INTENT_ROUTER_CONFIG_FILE)
+  const defaults = defaultIntentRouterConfig()
+  if (!existsSync(file)) return defaults
+  const rawText = readFileSync(file, 'utf8')
+  const parsed = JSON.parse(rawText) as IntentRouterConfigInput & {
+    version?: unknown
+    models?: IntentModelEndpoint[]
+  }
+  const { input, migrated } = migrate(parsed, defaults)
+  // 磁盘上的端点带着密钥，按原样回填，避免被当成「清除」
+  const loaded = mergeIntentConfig(
+    { ...defaults, models: parsed.models ?? [] },
+    { ...input, models: parsed.models ?? [] }
+  )
+  if (migrated) {
+    backupLegacyConfig(dir, rawText, now())
+    saveIntentConfig(dir, loaded)
+  }
+  return loaded
+}
+
 /**
- * 老版本配置补上之后版本新增的默认意图与对应测试用例，并把用户没改过的旧默认描述换成新默认描述。
- * 只看版本号做一次：升级后保存的配置带着新版本号，用户删掉或改掉的不会再被动。
+ * 旧格式（版本低于 6，多行任务类型）迁移到固定四档默认值；已是新格式则原样返回。
  */
 function migrate(
   parsed: IntentRouterConfigInput & { version?: unknown },
   defaults: IntentRouterConfig
-): IntentRouterConfigInput {
+): { input: IntentRouterConfigInput; migrated: boolean } {
   const from = typeof parsed.version === 'number' ? parsed.version : 1
-  if (from >= INTENT_ROUTER_CONFIG_VERSION) return parsed
-  const later = <T>(table: Record<number, T>): T[] =>
-    Object.entries(table)
-      .filter(([version]) => Number(version) > from)
-      .sort(([a], [b]) => Number(a) - Number(b))
-      .map(([, value]) => value)
-  const added = later(INTENT_ADDED_IN_VERSION).flat()
-  const replaced = later(INTENT_DESCRIPTIONS_REPLACED_IN_VERSION)
-  const defaultsById = new Map(defaults.intents.map((item) => [item.id, item]))
-  let intents = parsed.intents
-  let testCases = parsed.testCases
-  if (Array.isArray(intents)) {
-    // 版本 4 去掉了「执行方式」：原来「自己做」的策略在 Claude Code 里就是 Claude 自己，
-    // 换算成执行者 claude、不指定模型；派发和先问保留原执行者
-    if (from < 4)
-      intents = intents.map((item) => {
-        const legacy = item as IntentPolicy & { executor?: string }
-        if (legacy?.executor !== 'self') return item
-        return { ...item, agent: 'claude', model: '', effort: '' }
-      })
-    // 版本 5 曾把 antigravity 的 xhigh/max 降到 high；现在这些档位写进模型 id 派发，不再降档
-    intents = intents.map((item) => {
-      const fresh = item?.id ? defaultsById.get(item.id) : undefined
-      const stale = replaced.some((table) => table[item?.id] === item?.description)
-      return fresh && stale ? { ...item, description: fresh.description } : item
-    })
-    const have = new Set(intents.map((item) => item?.id))
-    const missing = defaults.intents.filter((item) => added.includes(item.id) && !have.has(item.id))
-    intents = [...intents, ...missing]
+  if (from >= INTENT_ROUTER_CONFIG_VERSION) return { input: parsed, migrated: false }
+  const intents = isTierPolicies(parsed.intents) ? parsed.intents : defaults.intents
+  const testCases =
+    parsed.testCases === undefined || hasOnlyTierTestCases(parsed.testCases)
+      ? parsed.testCases
+      : defaults.testCases
+  return {
+    input: { ...parsed, intents, testCases },
+    migrated: true
   }
-  if (Array.isArray(testCases)) {
-    const have = new Set(testCases.map((item) => item?.prompt))
-    const missing = defaults.testCases.filter(
-      (item) => added.includes(item.expected) && !have.has(item.prompt)
-    )
-    testCases = [...testCases, ...missing]
-  }
-  return { ...parsed, intents, testCases }
 }
 
 export function saveIntentConfig(dir: string, config: IntentRouterConfig): void {
@@ -334,5 +361,6 @@ export function saveIntentConfig(dir: string, config: IntentRouterConfig): void 
   mkdirSync(dirname(file), { recursive: true })
   const temp = `${file}.tmp`
   writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
+  chmodSync(temp, 0o600)
   renameSync(temp, file)
 }

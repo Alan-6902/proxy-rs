@@ -125,7 +125,7 @@ export function parseClassification(raw: string, intents: IntentPolicy[]): Inten
   } catch {
     throw new IntentClassifyError('回复的 JSON 解析失败', raw)
   }
-  const known = new Set(intents.map((item) => item.id))
+  const known = new Set<string>(intents.map((item) => item.id))
   const intent =
     typeof parsed.intent === 'string' && known.has(parsed.intent) ? parsed.intent : INTENT_OTHER
   const confidenceRaw =

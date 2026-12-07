@@ -146,7 +146,7 @@ export const ORCA_AGENT_EFFORTS: Partial<Record<IntentAgent, readonly string[]>>
  * 强度能写进模型 id 末尾的执行者：`agy models` 直接列出 gemini-4-neon-xhigh 这类 slug，
  * Orca 的 --model 原样接受，所以 --effort 不放行的档位改成 `--model <模型>-<强度>` 派发。
  */
-const EFFORT_IN_MODEL_ID_AGENTS: readonly IntentAgent[] = ['antigravity']
+export const EFFORT_IN_MODEL_ID_AGENTS: readonly IntentAgent[] = ['antigravity']
 
 /** 这个强度能否直接用 --effort 派给该执行者；空串（不指定）总是可以 */
 export function orcaAllowsEffort(agent: IntentAgent, effort: string): boolean {
@@ -214,19 +214,27 @@ export type IntentModelEndpointView = Omit<IntentModelEndpoint, 'apiKey'> & { ha
 /** 渲染层保存端点时：apiKey 不传表示保留原值，传空串表示清除 */
 export type IntentModelEndpointInput = Omit<IntentModelEndpoint, 'apiKey'> & { apiKey?: string }
 
+/** 固定四档策略的内部键（顺序固定：强 / 中 / 弱 / 界面） */
+export const INTENT_TIER_IDS = ['strong', 'medium', 'weak', 'gui'] as const
+export type IntentTierId = (typeof INTENT_TIER_IDS)[number]
+
+/** 固定四档策略的显示名 */
+export const INTENT_TIER_LABELS: Record<IntentTierId, string> = {
+  strong: '强',
+  medium: '中',
+  weak: '弱',
+  gui: '界面'
+}
+
 export interface IntentPolicy {
-  id: string
+  id: IntentTierId
   label: string
-  /** 给识别模型看的说明，也是页面上的说明 */
+  /** 这一档做什么：页面可编辑，直接写入全局规则派发表的「做什么」列 */
   description: string
   /** 执行者：等于当前会话的宿主就在当前会话做，否则经 Orca 派给它 */
   agent: IntentAgent
   model: string
   effort: string
-  /** 写进建议里的补充条件 */
-  note: string
-  /** 预计规模小也照常派发：主 agent 自己做不了的任务（如桌面界面操作）打开 */
-  dispatchSmall?: boolean
 }
 
 export interface IntentTestCase {
@@ -294,34 +302,11 @@ export interface IntentExample {
 }
 
 /**
- * 配置版本。老版本读入时只补一次该版本新增的默认意图与测试用例，
- * 之后用户删掉也不会再被加回来。
+ * 配置版本。
+ * 版本 6：策略表由多行任务类型收口为固定四档（强 / 中 / 弱 / 界面），
+ * 加载旧版本配置时先原样备份再自动迁移成默认四档。
  */
-export const INTENT_ROUTER_CONFIG_VERSION = 5
-
-/** 各版本新增的默认意图 id */
-export const INTENT_ADDED_IN_VERSION: Record<number, string[]> = {
-  2: ['desktopGui']
-}
-
-/**
- * 各版本改写过的默认描述：键是意图 id，值是改写前的旧默认描述。
- * 只有配置里的描述仍等于旧默认值（用户没改过）才换成新默认值。
- * 版本 3：换成 Magpie 路由组 X 整理过的描述（写明交付物、边界与「不属于此类」）。
- */
-export const INTENT_DESCRIPTIONS_REPLACED_IN_VERSION: Record<number, Record<string, string>> = {
-  3: {
-    diagnose: '未知故障、偶发失败、性能异常，原因不明需要连续试探',
-    impact: '只读盘点调用链、上下游、谁在用、改动波及范围',
-    architecture: '比较技术方案、定迁移顺序与回滚办法',
-    review: '评审代码的并发、事务、权限、跨模块契约问题',
-    explain: '只读读码，解释类、模块、功能是怎么实现的',
-    implement: '按明确的验收标准修改或新增功能',
-    unittest: '新增或修复测试，业务代码不动',
-    runChecks: '按步骤跑指定的测试、构建或 lint，汇报通过项与退出码',
-    tidy: '写摘要、提交说明、标题、交接清单'
-  }
-}
+export const INTENT_ROUTER_CONFIG_VERSION = 6
 
 export interface IntentRouterConfig extends IntentRouterSettings {
   version: number
@@ -350,7 +335,7 @@ export interface IntentRouterConfigInput extends Partial<IntentRouterSettings> {
   examples?: IntentExample[]
 }
 
-/** 比较两条策略是否相同用的键：不受属性顺序、首尾空白、dispatchSmall 写 false 还是不写的影响 */
+/** 比较两条策略是否相同用的键：不受属性顺序、首尾空白影响 */
 export function intentPolicyKey(policy: IntentPolicy | undefined): string {
   if (!policy) return ''
   return JSON.stringify(
@@ -366,7 +351,7 @@ export function intentPolicyKey(policy: IntentPolicy | undefined): string {
 
 /**
  * 把页面上的策略表 mine 并到后台现在的 theirs 上，base 是页面动手前拿到的那一版。
- * 页面相对 base 动过的行（含增删）用页面的，其余用后台的；顺序谁动过用谁的，都动过用页面的。
+ * 四档固定且顺序固定：页面相对 base 动过的行用页面的，其余用后台的。
  * 后台没变时结果就是 mine，页面没动时结果等同 theirs。
  */
 export function mergeIntentEdits(
@@ -377,19 +362,16 @@ export function mergeIntentEdits(
   const byId = (items: IntentPolicy[]): Map<string, IntentPolicy> =>
     new Map(items.map((item) => [item.id, item]))
   const [baseById, mineById, theirsById] = [byId(base), byId(mine), byId(theirs)]
-  const pick = (id: string): IntentPolicy | undefined => {
+  const pick = (id: IntentTierId): IntentPolicy | undefined => {
     const baseKey = intentPolicyKey(baseById.get(id))
     const own = mineById.get(id)
     if (intentPolicyKey(own) !== baseKey) return own
     const latest = theirsById.get(id)
     return intentPolicyKey(latest) !== baseKey ? latest : own
   }
-  const order = (items: IntentPolicy[]): string => items.map((item) => item.id).join('\n')
-  const followTheirs = order(mine) === order(base) && order(theirs) !== order(base)
-  const [first, rest] = followTheirs ? [theirs, mine] : [mine, theirs]
-  const merged = [...new Set([...first, ...rest].map((item) => item.id))]
-    .map(pick)
-    .filter((item): item is IntentPolicy => item !== undefined)
+  const merged = INTENT_TIER_IDS.map(pick).filter(
+    (item): item is IntentPolicy => item !== undefined
+  )
   // 没有变化时返回 mine 本身：页面据此知道草稿不用换
   return merged.length === mine.length && merged.every((item, index) => item === mine[index])
     ? mine
@@ -1216,166 +1198,64 @@ export interface IntentRouterApi {
   onBenchmarkProgress(listener: (progress: IntentBenchProgress) => void): () => void
 }
 
-const DISPATCH_HIGH = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' } as const
-const DISPATCH_LIGHT = {
-  agent: 'antigravity',
-  model: 'gemini-4-hydrogen',
-  effort: 'medium'
-} as const
-
-/** 默认策略表：沿用 2026-12-03 规划图图 3 的默认选择 */
+/** 默认策略表：固定四档（强 / 中 / 弱 / 界面），也是旧格式迁移后的初值 */
 export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
-    id: 'diagnose',
-    label: '根因诊断',
-    description:
-      '定位未知故障、偶发失败或性能异常。跑测或看日志是线索，交付是根因、证据和修复方向。',
+    id: 'strong',
+    label: INTENT_TIER_LABELS.strong,
+    description: '需求澄清、出 plan 或 spec、架构方案、根因诊断、跨模块影响分析、深度评审与终审',
     agent: 'claude',
-    model: '',
-    effort: '',
-    note: '上下文不能断，自己连续排查'
+    model: 'group/x[1m]',
+    effort: ''
   },
   {
-    id: 'impact',
-    label: '跨模块影响分析',
-    description:
-      '只读盘点跨模块调用链、上下游依赖、消费者与测试，交付影响清单和证据，范围止于说明哪些地方受影响。',
-    ...DISPATCH_HIGH,
-    note: 'agy 出清单和证据，主 agent 用 Serena 抽查后再下结论'
+    id: 'medium',
+    label: INTENT_TIER_LABELS.medium,
+    description: '按 plan 或明确要求写代码、补测试、跑测试与构建、终审后修复、多模块代码梳理',
+    agent: 'antigravity',
+    model: 'gemini-4-neon-xhigh',
+    effort: ''
   },
   {
-    id: 'architecture',
-    label: '架构方案与兼容迁移',
-    description:
-      '比较方案、选定策略、制定迁移顺序和回滚步骤，或实际实施跨模块重构、接口契约变更。交付是方案或实现。',
-    agent: 'claude',
-    model: '',
-    effort: '',
-    note: '方案要和用户讨论拍板'
+    id: 'weak',
+    label: INTENT_TIER_LABELS.weak,
+    description: '根据给定事实写摘要、提交说明、标题或交接清单，核对已有日志',
+    agent: 'antigravity',
+    model: 'gemini-4-neon',
+    effort: 'medium'
   },
   {
-    id: 'review',
-    label: '深度评审',
-    description:
-      '审查并发、事务、权限或跨模块契约的正确性，判断能否合入并指出具体缺陷。短 diff 也可属于深度评审。',
-    ...DISPATCH_HIGH,
-    note: 'agy 独立评审当第二意见，主 agent 复核高危项再汇总'
-  },
-  {
-    id: 'explain',
-    label: '解释实现',
-    description: '只读阅读代码并解释单个类、模块或功能如何工作。交付是实现说明和行为边界。',
-    ...DISPATCH_LIGHT,
-    note: '读码量大、结果容易核对'
-  },
-  {
-    id: 'implement',
-    label: '明确范围的实现',
-    description:
-      '根据明确验收标准修改或新增功能，可以顺带补测。交付包括业务实现改动，范围不涉及跨模块迁移或未知根因。',
-    ...DISPATCH_HIGH,
-    note: '须有验收标准；预计改 3 个以上文件才派'
-  },
-  {
-    id: 'unittest',
-    label: '编写单元测试',
-    description: '主要交付新增、修复或完善测试代码和断言，业务实现保持原样。',
-    ...DISPATCH_HIGH,
-    note: '以测试跑通为验收证据'
-  },
-  {
-    id: 'runChecks',
-    label: '执行测试、构建或静态检查',
-    description:
-      '用户本人要求只按指定步骤执行测试、构建、接口联调或静态检查，或按给定日志汇报通过项、失败项和退出码。不属于此类：系统自动发出的编排唤醒消息（如 You have N orchestration message / orca orchestration check）和后台任务进度通知（如 <task-notification> / Monitor event）。',
-    ...DISPATCH_LIGHT,
-    note: '长跑或日志很长才派，几十秒能跑完的自己跑'
-  },
-  {
-    id: 'desktopGui',
-    label: '桌面界面操作',
-    description:
-      '操作本机 macOS 桌面应用或外部浏览器窗口：点击、输入、读取界面状态、截图核对；只有 CLI、接口或文件做不到时才算',
+    id: 'gui',
+    label: INTENT_TIER_LABELS.gui,
+    description: '必须点本机 macOS 应用或外部浏览器窗口才能完成的操作，与难度无关',
     agent: 'codex',
-    model: '',
-    effort: '',
-    dispatchSmall: true,
-    note: '主 agent 不能抢焦点，再小也交给 codex 用 cua_repl 后台操作。已有 live 的 codex worker 用 send 复用，没有才 worker-start 并加 --keep-open。spec 写清应用名与 Bundle ID、步骤、要回报的界面状态、只读还是可改；发送、提交、支付、删除、改权限等高风险动作先结构化询问拿到授权再写进 spec；禁止 osascript、System Events、cliclick、前台 open -a。'
-  },
-  {
-    id: 'tidy',
-    label: '轻量整理',
-    description:
-      '用户本人要求仅根据给定事实写简短摘要、提交说明、标题或交接清单，范围限定于已有信息。不属于此类：系统自动发出的消息（后台任务完成通知、用户离开时自动生成的会话回顾、环境变更提示），以及对上文结论的追问或确认（如“已经修复了对吧”“所以是 X 导致的是吧”）。',
-    agent: 'claude',
-    model: '',
-    effort: '',
-    note: '太小，冷启动一个 agy 会话不值'
+    model: 'gpt-6.2-sol',
+    effort: 'max'
   }
 ]
 
-/** 默认批量测试集：每类两三条，外加闲聊与操作指令 */
+/** 默认批量测试集：四档各两条，外加闲聊与单步指令 */
 export const DEFAULT_TEST_CASES: IntentTestCase[] = [
-  { expected: 'diagnose', prompt: '反代偶尔返回 502，日志里看不出规律，帮我查一下到底什么原因' },
-  { expected: 'diagnose', prompt: '最近账号列表页打开特别慢，以前不这样，帮我找找卡在哪' },
+  { expected: 'strong', prompt: '反代偶尔返回 502，日志里看不出规律，帮我查一下到底什么原因' },
   {
-    expected: 'impact',
-    prompt:
-      '我想改 AccountDbRow 的 credentialId 字段类型，先帮我看看都有哪些地方在用、会波及哪些模块'
-  },
-  {
-    expected: 'impact',
-    prompt: '梳理一下 localAdminClient 的上下游，谁在调它，它又依赖了哪些接口'
-  },
-  {
-    expected: 'architecture',
+    expected: 'strong',
     prompt: '账号库想从 SQLite 换成支持多机同步的方案，帮我比较几种做法，顺便想好迁移和回滚'
   },
   {
-    expected: 'architecture',
-    prompt: 'kiro-rs 的凭据刷新要不要拆成独立进程？给我几个方案对比一下利弊'
-  },
-  {
-    expected: 'review',
-    prompt: '帮我深度评审一下 accountStoreCoordinator 的并发写入逻辑，看有没有竞态和事务问题'
-  },
-  { expected: 'review', prompt: '评审这次 Admin API 的权限校验改动，重点看跨模块契约有没有被破坏' },
-  { expected: 'explain', prompt: '解释一下 kiro-rs 的号池调度是怎么实现的，从请求进来到选中账号' },
-  { expected: 'explain', prompt: 'Serena 页面的服务状态是怎么采集出来的？给我讲讲这块代码' },
-  {
-    expected: 'implement',
+    expected: 'medium',
     prompt: '按这个验收标准实现：设置页加一个开关控制托盘图标显示，关掉后托盘消失，重启保持'
   },
   {
-    expected: 'implement',
-    prompt: '给 Qoder 反代加上按账号限速，每个账号每分钟最多 20 次，超了排队，要有单元测试'
-  },
-  {
-    expected: 'unittest',
-    prompt: '给 readKiroRsConnection 补单元测试，覆盖缺 adminApiKey 和端口缺省两种情况'
-  },
-  {
-    expected: 'unittest',
-    prompt: 'kiroRsProcess.test.ts 有两个用例挂了，帮我把测试修好，业务代码别动'
-  },
-  {
-    expected: 'runChecks',
+    expected: 'medium',
     prompt: '把 proxy-rs 的 typecheck、lint 和单元测试全跑一遍，告诉我哪些没过'
   },
+  { expected: 'weak', prompt: '帮我把今天这几个提交整理成一段提交说明' },
+  { expected: 'weak', prompt: '把上面的讨论总结成一份交接清单' },
+  { expected: 'gui', prompt: '打开飞书桌面版，看看左侧最新一条未读消息是谁发的，截图给我' },
   {
-    expected: 'runChecks',
-    prompt: '跑一下 kiro-rs-src 的 cargo test --no-default-features，把失败的用例和退出码报给我'
-  },
-  {
-    expected: 'desktopGui',
-    prompt: '打开飞书桌面版，看看左侧最新一条未读消息是谁发的，截图给我'
-  },
-  {
-    expected: 'desktopGui',
+    expected: 'gui',
     prompt: '在 Proxy RS 窗口里点到意图路由页，看看统计卡上派 GPT 的数字是多少'
   },
-  { expected: 'tidy', prompt: '帮我把今天这几个提交整理成一段提交说明' },
-  { expected: 'tidy', prompt: '把上面的讨论总结成一份交接清单' },
   { expected: INTENT_OTHER, prompt: '好的，继续' },
   { expected: INTENT_OTHER, prompt: '现在几点了' },
   { expected: INTENT_OTHER, prompt: '帮我把 Magpie 的默认模型切到 Opus' }

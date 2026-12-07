@@ -96,7 +96,7 @@ export function detectDeltaConflicts(options: {
   currentPolicyVersion: string
 }): string[] {
   const { deltas, currentIntents, basePolicyVersion, currentPolicyVersion } = options
-  const currentById = new Map(currentIntents.map((item) => [item.id, item]))
+  const currentById = new Map<string, IntentPolicy>(currentIntents.map((item) => [item.id, item]))
   const conflicts: string[] = []
   for (const delta of deltas) {
     const current = currentById.get(delta.id)
@@ -157,7 +157,7 @@ export function unverifiedModelOrEffortIds(
   deltas: IntentPolicyDelta[],
   currentIntents: IntentPolicy[]
 ): string[] {
-  const currentById = new Map(currentIntents.map((item) => [item.id, item]))
+  const currentById = new Map<string, IntentPolicy>(currentIntents.map((item) => [item.id, item]))
   const changed: string[] = []
   for (const delta of deltas) {
     if (delta.op === 'add') {

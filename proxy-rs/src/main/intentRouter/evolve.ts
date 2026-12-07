@@ -190,7 +190,7 @@ export function computeSuggestions(
   intents: IntentPolicy[]
 ): IntentSuggestion[] {
   const suggestions: IntentSuggestion[] = []
-  const byId = new Map(intents.map((item) => [item.id, item]))
+  const byId = new Map<string, IntentPolicy>(intents.map((item) => [item.id, item]))
   const grouped = new Map<string, IntentRouteEvent[]>()
   const mislabeled = new Map<string, IntentRouteEvent[]>()
   for (const event of routes) {
@@ -296,17 +296,10 @@ export function computeSuggestions(
   return suggestions
 }
 
-/** 回滚：只把这条台账涉及的意图恢复成改动前的样子，其余保持现状 */
+/** 回滚：只把这条台账涉及的档位恢复成改动前的样子，保持固定四档 */
 export function rollbackIntents(intents: IntentPolicy[], entry: IntentLedgerEntry): IntentPolicy[] {
   const before = new Map(entry.before.map((item) => [item.id, item]))
-  const restored = intents.map((item) => before.get(item.id) ?? item)
-  // 改动里删掉的意图补回来，新增的意图去掉
-  const added = new Set(entry.after.map((item) => item.id).filter((id) => !before.has(id)))
-  const present = new Set(restored.map((item) => item.id))
-  return [
-    ...restored.filter((item) => !added.has(item.id)),
-    ...entry.before.filter((item) => !present.has(item.id))
-  ]
+  return intents.map((item) => before.get(item.id) ?? item)
 }
 
 function windowStats(
@@ -412,9 +405,9 @@ export function buildEvolveSpec(options: {
     '提交即直接生效，没有人工审核。先对照证据自己判断：只有证据清楚指向识别错、建议不合用户心意，且改动能纠正它时才改；证据太少、只是措辞偏好或拿不准的，不要提交，在 worker_done 里说明为什么舍弃。宁可少改，不要为了有产出而改。',
     '',
     '## 要求',
-    '1. 保留每条意图的 id；可以改 label、description、note，以及 agent（等于当前会话宿主就在当前会话做，否则经 Orca 派发）、model、effort、dispatchSmall（布尔，规模小也照常派发，主 agent 自己做不了的任务才开）。effort 非空时 model 必须非空。',
-    '2. description 写清这类任务的交付物和边界，并用「不属于此类：…」排除容易混淆的说法；每条不超过 400 字。',
-    '3. 不能新增 id 为 other 的意图；不要删除意图，除非证据明确表明它从未被用到且和别的重复。',
+    '1. 策略表固定四档（strong / medium / weak / gui），保留每档的 id 和显示名；只能改 description、agent（等于当前会话宿主就在当前会话做，否则经 Orca 派发）、model、effort。effort 非空时 model 必须非空。',
+    '2. description 写清这一档负责做什么，每条不超过 400 字。',
+    '3. 不能新增或删除档位行。',
     `4. 把完整的新意图表写成 JSON 文件 ${proposalFile}，格式：{"summary":"<一句话说明改了什么、为什么>","intents":[...]}`,
     `5. 提交：python3 "${hookPath}" propose ${proposalFile} --tag ${evolveId}`,
     '   命令会校验并返回结果；校验失败就按提示修正后重新提交。校验通过即生效并记入进化台账，可回滚。',

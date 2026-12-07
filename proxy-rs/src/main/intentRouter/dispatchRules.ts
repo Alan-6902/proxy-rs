@@ -1,7 +1,7 @@
 /**
  * 策略表 → 全局规则里的派发表。
  *
- * 主代理按全局规则（@AI/rules/auto-subagents.md）自己判断派发，执行者、模型、强度与条件
+ * 主代理按全局规则（@AI/rules/auto-subagents.md）自己判断派发，执行者、模型、强度与说明
  * 以 Proxy RS 策略表为唯一来源：策略表一变，就重写规则文件里两个标记之间的表格，
  * 再跑同目录的 sync.sh 同步到各宿主。标记以外的正文不动。
  */
@@ -37,11 +37,6 @@ function cell(text: string): string {
     .trim()
 }
 
-/** 说明只取第一句：完整说明写给识别模型，规则里留类别边界就够了 */
-function firstSentence(text: string): string {
-  return text.split(/(?<=。)/)[0].trim()
-}
-
 function launchArgs(item: IntentPolicy): string {
   const { model, effort } = orcaLaunchPreferences(item.agent, item.model, item.effort)
   const parts = [`--agent ${item.agent}`]
@@ -52,13 +47,12 @@ function launchArgs(item: IntentPolicy): string {
 
 export function renderDispatchTable(intents: IntentPolicy[]): string {
   const rows = intents.map(
-    (item) =>
-      `| **${cell(item.label)}**：${cell(firstSentence(item.description))} | \`${launchArgs(item)}\` | ${cell(item.note) || '—'} |`
+    (item) => `| **${cell(item.label)}** | ${cell(item.description)} | \`${launchArgs(item)}\` |`
   )
   return [
-    '> 这张表由 Proxy RS 意图路由页的策略表自动生成。换执行者、模型、强度或条件请在策略表里改，手改这一段会被覆盖。',
+    '> 这张表由 Proxy RS 意图路由页的策略表自动生成。换执行者、模型、强度或说明请在策略表里改，手改这一段会被覆盖。',
     '',
-    '| 任务 | 派发参数 | 条件 |',
+    '| 档 | 做什么 | 派发参数 |',
     '|---|---|---|',
     ...rows
   ].join('\n')

@@ -90,7 +90,7 @@ export function computeStats(
     dispatchStuck: 0,
     repeated: 0
   }
-  const labels = new Map(intents.map((item) => [item.id, item.label]))
+  const labels = new Map<string, string>(intents.map((item) => [item.id, item.label]))
   for (const event of routes) {
     const category = categoryOf(event)
     counts[category]++

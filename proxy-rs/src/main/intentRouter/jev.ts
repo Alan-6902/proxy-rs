@@ -41,18 +41,12 @@ export const JEV_MAX_OPTIONS = 16
 const STATE_PROMPT_CHARS = 1_000
 const FALLBACK_DESCRIPTION_CHARS = 40
 
-/** 内置意图的短描述：实测选项越短越快，准确率不降 */
+/** 内置四档的短描述：实测选项越短越快，准确率不降 */
 export const JEV_OPTION_TEXT: Record<string, string> = {
-  diagnose: '根因诊断：查未知故障、偶发错误或性能问题的原因',
-  impact: '影响分析：只读梳理调用链、上下游和受影响范围',
-  architecture: '架构方案：比较方案、定迁移与回滚步骤',
-  review: '深度评审：审查改动的正确性、并发与契约风险',
-  explain: '解释实现：讲清某段代码或某个功能怎么工作',
-  implement: '功能实现：按需求修改或新增功能',
-  unittest: '编写测试：新增、修复或完善测试代码',
-  runChecks: '运行检查：跑构建、lint、测试并报告结果',
-  tidy: '整理文字：总结讨论、写提交说明或交接清单',
-  desktopGui: '桌面操作：需要操控桌面应用的界面'
+  strong: '强：需求澄清、方案设计、根因诊断、跨模块影响分析、深度评审与终审',
+  medium: '中：按 plan 写代码、补测试、跑测试构建、终审后修复、多模块梳理',
+  weak: '弱：根据给定事实写摘要、提交说明、标题或交接清单，核对已有日志',
+  gui: '界面：必须操作本机 macOS 应用或外部浏览器窗口的任务'
 }
 
 /** 「其他」拆成 4 项，概率合并：一项笼统的兜底项会把对话中途的追问分走 */
@@ -77,7 +71,7 @@ function optionText(policy: IntentPolicy): string {
 
 /** 意图表 → 选项；放不进 16 个字母时返回 null（不做本机预判） */
 export function jevOptions(intents: IntentPolicy[]): JevOptions | null {
-  const own = intents.filter((item) => item.id !== INTENT_OTHER)
+  const own = intents.filter((item) => (item.id as string) !== INTENT_OTHER)
   if (own.length + JEV_OTHER_OPTIONS.length > JEV_MAX_OPTIONS) return null
   return {
     ids: [...own.map((item) => item.id), ...JEV_OTHER_OPTIONS.map(() => INTENT_OTHER)],

@@ -116,7 +116,7 @@ export const intentRouterZh = {
     large: '大'
   },
   policiesHelp:
-    '固定强 / 中 / 弱 / 界面四档，分别配置做什么、执行者、模型与强度。保存后自动生成全局规则里的派发表并同步到各宿主，主 agent 在新会话里按它判断派发。',
+    '固定最复杂 / 评审 / 调研 / 只读查找 / 开发 / 小改 / 界面七档，分别配置做什么、执行者、模型与强度。保存后自动生成全局规则里的派发表并同步到各宿主，主 agent 在新会话里按它判断派发。',
   dispatchRulesLabel: '全局规则派发表：',
   dispatchRules_pending: '同步中',
   dispatchRules_synced: '已同步',
@@ -525,7 +525,7 @@ export const intentRouterEn: IntentRouterStrings = {
     large: 'Large'
   },
   policiesHelp:
-    'Four fixed tiers (Strong / Medium / Weak / GUI) configuring what each tier does and its agent, model and effort. Saving regenerates the dispatch table in the global rules and syncs it to every host for the main agent to follow in new sessions.',
+    'Seven fixed tiers (Hardest / Review / Research / Lookup / Develop / Small / GUI) configuring what each tier does and its agent, model and effort. Saving regenerates the dispatch table in the global rules and syncs it to every host for the main agent to follow in new sessions.',
   dispatchRulesLabel: 'Global rules dispatch table: ',
   dispatchRules_pending: 'Syncing',
   dispatchRules_synced: 'Synced',

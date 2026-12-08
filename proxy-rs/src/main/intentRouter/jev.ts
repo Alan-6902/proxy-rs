@@ -41,11 +41,14 @@ export const JEV_MAX_OPTIONS = 16
 const STATE_PROMPT_CHARS = 1_000
 const FALLBACK_DESCRIPTION_CHARS = 40
 
-/** 内置四档的短描述：实测选项越短越快，准确率不降 */
+/** 内置七档的短描述：实测选项越短越快，准确率不降 */
 export const JEV_OPTION_TEXT: Record<string, string> = {
-  strong: '强：需求澄清、方案设计、根因诊断、跨模块影响分析、深度评审与终审',
-  medium: '中：按 plan 写代码、补测试、跑测试构建、终审后修复、多模块梳理',
-  weak: '弱：根据给定事实写摘要、提交说明、标题或交接清单，核对已有日志',
+  hardest: '最复杂：需求澄清、方案架构、根因诊断、影响面分析、重构、写测试与文档、编排多代理',
+  review: '评审：评审方案或计划、代码评审、架构与兼容性评审、安全与依赖审计',
+  research: '调研：外部技术调研，查 GitHub、官方文档或现成实现并给出有来源的结论',
+  lookup: '只读查找：定位代码、解释代码、核对已有日志',
+  develop: '开发：按方案开发修 Bug、跑测试构建部署、配置 CI/CD、按模板填文档与写摘要说明',
+  small: '小改：局部行为小改、机械整理',
   gui: '界面：必须操作本机 macOS 应用或外部浏览器窗口的任务'
 }
 

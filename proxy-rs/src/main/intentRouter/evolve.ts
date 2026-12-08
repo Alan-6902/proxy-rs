@@ -296,7 +296,7 @@ export function computeSuggestions(
   return suggestions
 }
 
-/** 回滚：只把这条台账涉及的档位恢复成改动前的样子，保持固定四档 */
+/** 回滚：只把这条台账涉及的档位恢复成改动前的样子，保持固定七档 */
 export function rollbackIntents(intents: IntentPolicy[], entry: IntentLedgerEntry): IntentPolicy[] {
   const before = new Map(entry.before.map((item) => [item.id, item]))
   return intents.map((item) => before.get(item.id) ?? item)
@@ -405,7 +405,7 @@ export function buildEvolveSpec(options: {
     '提交即直接生效，没有人工审核。先对照证据自己判断：只有证据清楚指向识别错、建议不合用户心意，且改动能纠正它时才改；证据太少、只是措辞偏好或拿不准的，不要提交，在 worker_done 里说明为什么舍弃。宁可少改，不要为了有产出而改。',
     '',
     '## 要求',
-    '1. 策略表固定四档（strong / medium / weak / gui），保留每档的 id 和显示名；只能改 description、agent（等于当前会话宿主就在当前会话做，否则经 Orca 派发）、model、effort。effort 非空时 model 必须非空。',
+    '1. 策略表固定七档（hardest / review / research / lookup / develop / small / gui），保留每档的 id 和显示名；只能改 description、agent（等于当前会话宿主就在当前会话做，否则经 Orca 派发）、model、effort。effort 非空时 model 必须非空。',
     '2. description 写清这一档负责做什么，每条不超过 400 字。',
     '3. 不能新增或删除档位行。',
     `4. 把完整的新意图表写成 JSON 文件 ${proposalFile}，格式：{"summary":"<一句话说明改了什么、为什么>","intents":[...]}`,

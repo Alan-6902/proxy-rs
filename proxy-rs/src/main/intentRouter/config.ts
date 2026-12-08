@@ -100,7 +100,7 @@ function endpoint(
   return result
 }
 
-/** 校验单条档位策略：id 必须是固定四档之一，label 固定为该档显示名 */
+/** 校验单条档位策略：id 必须是固定七档之一，label 固定为该档显示名 */
 export function validatePolicy(raw: unknown): IntentPolicy {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw))
     throw new IntentConfigError('策略条目格式无效')
@@ -244,7 +244,7 @@ export function mergeIntentConfig(
   return next
 }
 
-/** 校验整张策略表：必须恰好包含固定四档（强 / 中 / 弱 / 界面），按固定顺序返回 */
+/** 校验整张策略表：必须恰好包含固定七档（最复杂 / 评审 / 调研 / 只读查找 / 开发 / 小改 / 界面），按固定顺序返回 */
 export function validatePolicies(items: unknown): IntentPolicy[] {
   const parsed = unique(
     list<unknown>(items, 'intents').map(validatePolicy),
@@ -254,7 +254,7 @@ export function validatePolicies(items: unknown): IntentPolicy[] {
   const byId = new Map(parsed.map((item) => [item.id, item]))
   const missing = INTENT_TIER_IDS.filter((tierId) => !byId.has(tierId))
   if (missing.length > 0)
-    throw new IntentConfigError(`策略表必须包含固定四档，缺少：${missing.join('、')}`)
+    throw new IntentConfigError(`策略表必须包含固定七档，缺少：${missing.join('、')}`)
   return INTENT_TIER_IDS.map((tierId) => byId.get(tierId)!)
 }
 
@@ -264,20 +264,6 @@ export function toConfigView(config: IntentRouterConfig): IntentRouterConfigView
     ...rest,
     models: models.map(({ apiKey, ...item }) => ({ ...item, hasApiKey: Boolean(apiKey) }))
   }
-}
-
-function isTierPolicies(intents: unknown): boolean {
-  if (!Array.isArray(intents) || intents.length !== INTENT_TIER_IDS.length) return false
-  const seen = new Set<string>()
-  for (const item of intents) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
-    const rawId = (item as Record<string, unknown>).id
-    if (typeof rawId !== 'string' || !(INTENT_TIER_IDS as readonly string[]).includes(rawId))
-      return false
-    if (seen.has(rawId)) return false
-    seen.add(rawId)
-  }
-  return seen.size === INTENT_TIER_IDS.length
 }
 
 function hasOnlyTierTestCases(cases: unknown): boolean {
@@ -313,7 +299,7 @@ function backupLegacyConfig(dir: string, rawText: string, at: number): string {
   return candidate
 }
 
-/** 读配置；文件不存在用默认值，文件坏了抛错（不静默覆盖用户的配置）。旧格式自动备份并迁移为固定四档 */
+/** 读配置；文件不存在用默认值，文件坏了抛错（不静默覆盖用户的配置）。旧版本自动备份并迁移为固定七档 */
 export function loadIntentConfig(dir: string, now: () => number = Date.now): IntentRouterConfig {
   const file = join(dir, INTENT_ROUTER_CONFIG_FILE)
   const defaults = defaultIntentRouterConfig()
@@ -337,7 +323,7 @@ export function loadIntentConfig(dir: string, now: () => number = Date.now): Int
 }
 
 /**
- * 旧格式（版本低于 6，多行任务类型）迁移到固定四档默认值；已是新格式则原样返回。
+ * 旧版本（含版本 6 四档与更早格式）加载时一律迁移到固定七档默认值；已是新版本则原样返回。
  */
 function migrate(
   parsed: IntentRouterConfigInput & { version?: unknown },
@@ -345,13 +331,12 @@ function migrate(
 ): { input: IntentRouterConfigInput; migrated: boolean } {
   const from = typeof parsed.version === 'number' ? parsed.version : 1
   if (from >= INTENT_ROUTER_CONFIG_VERSION) return { input: parsed, migrated: false }
-  const intents = isTierPolicies(parsed.intents) ? parsed.intents : defaults.intents
   const testCases =
     parsed.testCases === undefined || hasOnlyTierTestCases(parsed.testCases)
       ? parsed.testCases
       : defaults.testCases
   return {
-    input: { ...parsed, intents, testCases },
+    input: { ...parsed, intents: defaults.intents, testCases },
     migrated: true
   }
 }

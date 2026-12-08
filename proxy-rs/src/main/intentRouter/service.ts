@@ -2474,7 +2474,7 @@ function parsePolicyDeltas(
       throw new IntentRouterError('deltas 条目格式无效')
     const rec = item as Record<string, unknown>
     const op = rec.op
-    if (op !== 'update') throw new IntentRouterError('策略表固定四档，delta.op 只支持 update')
+    if (op !== 'update') throw new IntentRouterError('策略表固定七档，delta.op 只支持 update')
     const id = typeof rec.id === 'string' ? rec.id.trim() : ''
     if (!id || !ORCA_ID.test(id)) throw new IntentRouterError('delta.id 无效')
     const base =

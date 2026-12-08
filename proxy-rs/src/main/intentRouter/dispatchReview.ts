@@ -728,7 +728,7 @@ export function buildDispatchSpec(options: {
     '',
     '## 背景',
     '主代理（Claude Code、Codex、agy 等）在 Orca 里收到用户消息后，按全局规则里的「派发指南」自己判断：明确自己做、打算新派或续发原 worker。指南里的派发表由这张策略表自动生成。',
-    '主代理只看得到每档的固定档名（强/中/弱/界面）、description（表里的「做什么」列）和派发参数（agent、model、effort）。',
+    '主代理只看得到每档的固定档名（最复杂/评审/调研/只读查找/开发/小改/界面）、description（表里的「做什么」列）和派发参数（agent、model、effort）。',
     `当前策略表依据版本：${basePolicyVersion}。`,
     ...(rulesFile
       ? [`派发指南全文在 ${rulesFile} 的「按派发指南自主派发（Orca）」一节，可以读，不要改。`]
@@ -790,7 +790,7 @@ export function buildDispatchSpec(options: {
     '系统会把你提交的按行增量先存为候选，并在留出验证集与不该派反例上独立做离线路由验证（不派发 worker、不采信提案自报结论）。案例不足、无可用裁判、存在退化或版本冲突时会保留为候选，不会悄悄覆盖线上规则。只有真实业务证据明确指向路由问题且改动能纠正时才提交；宁可少改，不要为了有产出而改。',
     '',
     '## 要求',
-    '1. 策略表固定四档（strong / medium / weak / gui），保留每档的 id 和固定档名；尽量只改有证据支撑的少数行（按行增量）。effort 非空时 model 必须非空。',
+    '1. 策略表固定七档（hardest / review / research / lookup / develop / small / gui），保留每档的 id 和固定档名；尽量只改有证据支撑的少数行（按行增量）。effort 非空时 model 必须非空。',
     '2. 想影响主代理的判断，改对应档位的 description（做什么）或派发参数（agent、model、effort）；description 每条不超过 400 字。',
     '3. 不能新增或删除档位行。',
     `4. 把候选写入 JSON 文件 ${proposalFile}，格式：{"summary":"<一句话说明改了什么、为什么>","basePolicyVersion":"${basePolicyVersion}","intents":[...]}（也可用 "deltas":[...] 仅提交改动行）。`,

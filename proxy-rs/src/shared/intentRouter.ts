@@ -214,15 +214,26 @@ export type IntentModelEndpointView = Omit<IntentModelEndpoint, 'apiKey'> & { ha
 /** 渲染层保存端点时：apiKey 不传表示保留原值，传空串表示清除 */
 export type IntentModelEndpointInput = Omit<IntentModelEndpoint, 'apiKey'> & { apiKey?: string }
 
-/** 固定四档策略的内部键（顺序固定：强 / 中 / 弱 / 界面） */
-export const INTENT_TIER_IDS = ['strong', 'medium', 'weak', 'gui'] as const
+/** 固定七档策略的内部键（顺序固定：最复杂 / 评审 / 调研 / 只读查找 / 开发 / 小改 / 界面） */
+export const INTENT_TIER_IDS = [
+  'hardest',
+  'review',
+  'research',
+  'lookup',
+  'develop',
+  'small',
+  'gui'
+] as const
 export type IntentTierId = (typeof INTENT_TIER_IDS)[number]
 
-/** 固定四档策略的显示名 */
+/** 固定七档策略的显示名 */
 export const INTENT_TIER_LABELS: Record<IntentTierId, string> = {
-  strong: '强',
-  medium: '中',
-  weak: '弱',
+  hardest: '最复杂',
+  review: '评审',
+  research: '调研',
+  lookup: '只读查找',
+  develop: '开发',
+  small: '小改',
   gui: '界面'
 }
 
@@ -303,10 +314,10 @@ export interface IntentExample {
 
 /**
  * 配置版本。
- * 版本 6：策略表由多行任务类型收口为固定四档（强 / 中 / 弱 / 界面），
- * 加载旧版本配置时先原样备份再自动迁移成默认四档。
+ * 版本 7：策略表调整为固定七档（最复杂 / 评审 / 调研 / 只读查找 / 开发 / 小改 / 界面），
+ * 加载旧版本配置（含版本 6 四档与更早格式）时先原样备份再自动迁移成默认七档。
  */
-export const INTENT_ROUTER_CONFIG_VERSION = 6
+export const INTENT_ROUTER_CONFIG_VERSION = 7
 
 export interface IntentRouterConfig extends IntentRouterSettings {
   version: number
@@ -351,7 +362,7 @@ export function intentPolicyKey(policy: IntentPolicy | undefined): string {
 
 /**
  * 把页面上的策略表 mine 并到后台现在的 theirs 上，base 是页面动手前拿到的那一版。
- * 四档固定且顺序固定：页面相对 base 动过的行用页面的，其余用后台的。
+ * 七档固定且顺序固定：页面相对 base 动过的行用页面的，其余用后台的。
  * 后台没变时结果就是 mine，页面没动时结果等同 theirs。
  */
 export function mergeIntentEdits(
@@ -1198,28 +1209,54 @@ export interface IntentRouterApi {
   onBenchmarkProgress(listener: (progress: IntentBenchProgress) => void): () => void
 }
 
-/** 默认策略表：固定四档（强 / 中 / 弱 / 界面），也是旧格式迁移后的初值 */
+/** 默认策略表：固定七档（最复杂 / 评审 / 调研 / 只读查找 / 开发 / 小改 / 界面），也是旧格式迁移后的初值 */
 export const DEFAULT_INTENTS: IntentPolicy[] = [
   {
-    id: 'strong',
-    label: INTENT_TIER_LABELS.strong,
-    description: '需求澄清、出 plan 或 spec、架构方案、根因诊断、跨模块影响分析、深度评审与终审',
+    id: 'hardest',
+    label: INTENT_TIER_LABELS.hardest,
+    description:
+      '需求澄清、写规格与计划、技术选型、架构与接口和数据设计、迁移与回退方案、论证关键逻辑、梳理调用链、分析影响面、追溯行为变化、排查故障、定位性能瓶颈、重构、安全加固、写测试、验收交付物、监控告警、响应运行故障、写技术文档、编排多代理',
     agent: 'claude',
     model: 'group/x[1m]',
     effort: ''
   },
   {
-    id: 'medium',
-    label: INTENT_TIER_LABELS.medium,
-    description: '按 plan 或明确要求写代码、补测试、跑测试与构建、终审后修复、多模块代码梳理',
+    id: 'review',
+    label: INTENT_TIER_LABELS.review,
+    description: '评审方案或计划、代码评审、架构与兼容性评审、安全与依赖审计',
+    agent: 'claude',
+    model: 'group/x[1m]',
+    effort: ''
+  },
+  {
+    id: 'research',
+    label: INTENT_TIER_LABELS.research,
+    description: '外部技术调研：查 GitHub、官方文档或现成实现，给出有来源的结论',
+    agent: 'antigravity',
+    model: 'gemini-4-carbon',
+    effort: 'high'
+  },
+  {
+    id: 'lookup',
+    label: INTENT_TIER_LABELS.lookup,
+    description: '定位代码、解释代码、核对已有日志',
+    agent: 'antigravity',
+    model: 'gemini-4-carbon',
+    effort: 'high'
+  },
+  {
+    id: 'develop',
+    label: INTENT_TIER_LABELS.develop,
+    description:
+      '按方案开发、按已知方案修 Bug、生成脚手架、执行已定迁移、实现界面与算法、优化已定位的性能瓶颈、跑测试与静态检查、构建打包、配置基础设施与 CI/CD、部署或回退、按模板填文档、写摘要、标题、提交说明和交接清单、回复客户支持',
     agent: 'antigravity',
     model: 'gemini-4-neon-xhigh',
     effort: ''
   },
   {
-    id: 'weak',
-    label: INTENT_TIER_LABELS.weak,
-    description: '根据给定事实写摘要、提交说明、标题或交接清单，核对已有日志',
+    id: 'small',
+    label: INTENT_TIER_LABELS.small,
+    description: '局部行为小改、机械整理',
     agent: 'antigravity',
     model: 'gemini-4-neon',
     effort: 'medium'
@@ -1234,23 +1271,32 @@ export const DEFAULT_INTENTS: IntentPolicy[] = [
   }
 ]
 
-/** 默认批量测试集：四档各两条，外加闲聊与单步指令 */
+/** 默认批量测试集：覆盖固定七档，外加闲聊与单步指令 */
 export const DEFAULT_TEST_CASES: IntentTestCase[] = [
-  { expected: 'strong', prompt: '反代偶尔返回 502，日志里看不出规律，帮我查一下到底什么原因' },
+  { expected: 'hardest', prompt: '反代偶尔返回 502，日志里看不出规律，帮我查一下到底什么原因' },
   {
-    expected: 'strong',
+    expected: 'hardest',
     prompt: '账号库想从 SQLite 换成支持多机同步的方案，帮我比较几种做法，顺便想好迁移和回滚'
   },
+  { expected: 'review', prompt: '帮我评审一下这个 PR 的并发改法和向后兼容性' },
   {
-    expected: 'medium',
+    expected: 'research',
+    prompt: '查一下 GitHub 和官方文档，看看 Electron 45 里有没有现成的窗口截图 API'
+  },
+  {
+    expected: 'lookup',
+    prompt: '定位一下策略表保存的调用链，解释下防抖是怎么避免覆盖后台改动的'
+  },
+  {
+    expected: 'develop',
     prompt: '按这个验收标准实现：设置页加一个开关控制托盘图标显示，关掉后托盘消失，重启保持'
   },
   {
-    expected: 'medium',
+    expected: 'develop',
     prompt: '把 proxy-rs 的 typecheck、lint 和单元测试全跑一遍，告诉我哪些没过'
   },
-  { expected: 'weak', prompt: '帮我把今天这几个提交整理成一段提交说明' },
-  { expected: 'weak', prompt: '把上面的讨论总结成一份交接清单' },
+  { expected: 'develop', prompt: '帮我把今天这几个提交整理成一段提交说明' },
+  { expected: 'small', prompt: '把这两个按钮的边距调大一点，顺手把重复的常量收一下' },
   { expected: 'gui', prompt: '打开飞书桌面版，看看左侧最新一条未读消息是谁发的，截图给我' },
   {
     expected: 'gui',

@@ -344,7 +344,7 @@ describe('派发自进化完整闭环与边界验收', () => {
           '--id',
           m2.eventId!,
           '--policy',
-          'weak',
+          'small',
           '--reason',
           '2行小改动直接自做'
         ],
@@ -392,7 +392,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       expect(samples.find((item) => item.eventId === m2.eventId)).toMatchObject({
         intendedAction: 'self',
         actuallyDispatched: false,
-        policyId: 'weak',
+        policyId: 'small',
         attribution: 'resolved'
       })
       expect(samples.find((item) => item.eventId === m3.eventId)).toMatchObject({
@@ -694,7 +694,7 @@ describe('派发自进化完整闭环与边界验收', () => {
     it('无可用裁判时如实标为 unevaluated，忽略提案作者自报放行，且用户手工改表与回滚不受锁死', async () => {
       const original = service.snapshot().config.intents
       const proposed: IntentPolicy[] = original.map((item) =>
-        item.id === 'medium' ? { ...item, description: '方案已定且跨模块直接派发' } : item
+        item.id === 'develop' ? { ...item, description: '方案已定且跨模块直接派发' } : item
       )
       // 模拟提案作者在 JSON 中伪造自报结果
       const { proposal } = await service.submitProposal({
@@ -707,15 +707,15 @@ describe('派发自进化完整闭环与边界验收', () => {
       expect(proposal.evaluation?.status).toBe('unevaluated')
       expect(proposal.evaluation?.blockedReasons).toContain('no_judge_model')
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'medium')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'develop')?.description
       ).not.toBe('方案已定且跨模块直接派发')
 
       // 用户手工配置与回滚完全不被案例少或无裁判锁死
       const manual = original.map((item) =>
-        item.id === 'weak' ? { ...item, description: '手工直接改写不受锁死' } : item
+        item.id === 'small' ? { ...item, description: '手工直接改写不受锁死' } : item
       )
       const saved = await service.save({ intents: manual })
-      expect(saved.config.intents.find((item) => item.id === 'weak')?.description).toBe(
+      expect(saved.config.intents.find((item) => item.id === 'small')?.description).toBe(
         '手工直接改写不受锁死'
       )
     })
@@ -727,12 +727,12 @@ describe('派发自进化完整闭环与边界验收', () => {
       const judge: RouteJudge = {
         label: 'TestOfflineJudge',
         async judge(intents, sample) {
-          const med = intents.find((item) => item.id === 'medium')
+          const med = intents.find((item) => item.id === 'develop')
           const desc = med?.description ?? ''
           if (baselineAlsoFollowsUp && !sample.preContext.includes('plan_agreed')) {
             return {
               action: 'follow_up',
-              policyId: 'medium',
+              policyId: 'develop',
               agent: 'antigravity',
               reason: '错误地续发'
             }
@@ -740,7 +740,7 @@ describe('派发自进化完整闭环与边界验收', () => {
           if (desc.includes('激进全派')) {
             return {
               action: 'dispatch',
-              policyId: 'medium',
+              policyId: 'develop',
               agent: 'antigravity',
               reason: '激进全派'
             }
@@ -748,7 +748,7 @@ describe('派发自进化完整闭环与边界验收', () => {
           if (desc.includes('方案已定即派') && sample.preContext.includes('plan_agreed')) {
             return {
               action: 'dispatch',
-              policyId: 'medium',
+              policyId: 'develop',
               agent: 'antigravity',
               reason: '方案已定满足派发'
             }
@@ -762,7 +762,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       // 1. 激进提案：在反例上把 self 错判为 dispatch -> 拦截保留并标出反例破防
       const baseIntents = service.snapshot().config.intents
       const aggressive = baseIntents.map((item) =>
-        item.id === 'medium' ? { ...item, description: '激进全派：所有任务都派' } : item
+        item.id === 'develop' ? { ...item, description: '激进全派：所有任务都派' } : item
       )
       const blocked = await service.submitProposal({
         tag: null,
@@ -778,7 +778,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       // 2. 合理提案：在训练集与留出集上均有新增纠正，且不该派反例全部保住 -> 通过并生效，写入台账
       const baseVersion = policyVersionOf(baseIntents)
       const good = baseIntents.map((item) =>
-        item.id === 'medium'
+        item.id === 'develop'
           ? { ...item, description: '方案已定即派；仅在讨论或局部小改自己做' }
           : item
       )
@@ -810,7 +810,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       // 验证环境故障和换需求两条噪声没有被纳入验证集（4 条业务 + 1 条相邻反例 = 5 条）
       expect(passed.proposal.evaluation?.totalCases).toBe(5)
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'medium')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'develop')?.description
       ).toContain('方案已定即派')
       // 全程离线路由评估，未派任何 worker，classifyEnabled 保持 false
       expect(orca.started).toHaveLength(0)
@@ -840,7 +840,7 @@ describe('派发自进化完整闭环与边界验收', () => {
           }
           const candidate = intents.some((item) => item.description === '连接已断开的候选')
           return candidate && sample.preContext.includes('plan_agreed')
-            ? { action: 'dispatch', policyId: 'medium', agent: 'antigravity', reason: '派' }
+            ? { action: 'dispatch', policyId: 'develop', agent: 'antigravity', reason: '派' }
             : { action: 'self', policyId: null, agent: null, reason: '自做' }
         }
       })
@@ -859,7 +859,7 @@ describe('派发自进化完整闭环与边界验收', () => {
         body: JSON.stringify({
           summary: '测试客户端主动断开',
           intents: original.map((item) =>
-            item.id === 'medium' ? { ...item, description: '连接已断开的候选' } : item
+            item.id === 'develop' ? { ...item, description: '连接已断开的候选' } : item
           )
         }),
         signal: abort.signal
@@ -886,14 +886,14 @@ describe('派发自进化完整闭环与边界验收', () => {
       const judge: RouteJudge = {
         label: 'TestConflictJudge',
         async judge(intents, sample) {
-          const med = intents.find((item) => item.id === 'medium')
+          const med = intents.find((item) => item.id === 'develop')
           if (
             med?.description.includes('方案已定即派') &&
             sample.preContext.includes('plan_agreed')
           ) {
             return {
               action: 'dispatch',
-              policyId: 'medium',
+              policyId: 'develop',
               agent: 'antigravity',
               reason: '派发'
             }
@@ -906,22 +906,22 @@ describe('派发自进化完整闭环与边界验收', () => {
 
       const v1Intents = service.snapshot().config.intents
       const v1Version = policyVersionOf(v1Intents)
-      const medBase = v1Intents.find((item) => item.id === 'medium')!
+      const medBase = v1Intents.find((item) => item.id === 'develop')!
 
-      // 用户手工改了 medium 同一行 -> 产生行级冲突
+      // 用户手工改了 develop 同一行 -> 产生行级冲突
       await service.save({
         intents: v1Intents.map((item) =>
-          item.id === 'medium' ? { ...item, description: '用户刚手工改过的说明' } : item
+          item.id === 'develop' ? { ...item, description: '用户刚手工改过的说明' } : item
         )
       })
       const conflicted = await service.submitProposal({
         tag: null,
-        summary: '基于旧版本改 medium',
+        summary: '基于旧版本改 develop',
         basePolicyVersion: v1Version,
         deltas: [
           {
             op: 'update',
-            id: 'medium',
+            id: 'develop',
             base: medBase,
             after: { ...medBase, description: '方案已定即派' }
           }
@@ -929,27 +929,27 @@ describe('派发自进化完整闭环与边界验收', () => {
       })
       expect(conflicted.proposal.status).toBe('candidate')
       expect(conflicted.proposal.evaluation?.blockedReasons).toContain('rule_conflict')
-      expect(conflicted.proposal.evaluation?.conflictIds).toEqual(['medium'])
+      expect(conflicted.proposal.evaluation?.conflictIds).toEqual(['develop'])
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'medium')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'develop')?.description
       ).toBe('用户刚手工改过的说明')
 
-      // 用户改的是另一行（weak），提案只改 medium（无行冲突）-> 按行合并保留用户的 weak 修改！
+      // 用户改的是另一行（small），提案只改 develop（无行冲突）-> 按行合并保留用户的 small 修改！
       const v2Intents = service.snapshot().config.intents
-      const medV2 = v2Intents.find((item) => item.id === 'medium')!
+      const medV2 = v2Intents.find((item) => item.id === 'develop')!
       await service.save({
         intents: v2Intents.map((item) =>
-          item.id === 'weak' ? { ...item, description: '用户保留的弱档说明' } : item
+          item.id === 'small' ? { ...item, description: '用户保留的小改档说明' } : item
         )
       })
       const nonConflicted = await service.submitProposal({
         tag: null,
-        summary: '按行增量改 medium 不碰 weak',
+        summary: '按行增量改 develop 不碰 small',
         basePolicyVersion: policyVersionOf(v2Intents),
         deltas: [
           {
             op: 'update',
-            id: 'medium',
+            id: 'develop',
             base: medV2,
             after: { ...medV2, description: '方案已定即派' }
           }
@@ -957,9 +957,9 @@ describe('派发自进化完整闭环与边界验收', () => {
       })
       expect(nonConflicted.proposal.status).toBe('applied')
       const finalIntents = service.snapshot().config.intents
-      expect(finalIntents.find((item) => item.id === 'medium')?.description).toBe('方案已定即派')
-      expect(finalIntents.find((item) => item.id === 'weak')?.description).toBe(
-        '用户保留的弱档说明'
+      expect(finalIntents.find((item) => item.id === 'develop')?.description).toBe('方案已定即派')
+      expect(finalIntents.find((item) => item.id === 'small')?.description).toBe(
+        '用户保留的小改档说明'
       )
     })
 
@@ -1149,7 +1149,7 @@ describe('派发自进化完整闭环与边界验收', () => {
                     wantsDispatch
                       ? {
                           action: 'dispatch',
-                          policyId: 'medium',
+                          policyId: 'develop',
                           agent: 'antigravity',
                           reason: '方案已定按策略派发'
                         }
@@ -1226,7 +1226,7 @@ describe('派发自进化完整闭环与边界验收', () => {
         const nextIntents = service
           .snapshot()
           .config.intents.map((item) =>
-            item.id === 'medium' ? { ...item, description: '离线模型裁判触发派发' } : item
+            item.id === 'develop' ? { ...item, description: '离线模型裁判触发派发' } : item
           )
         const { proposal } = await service.submitProposal({
           tag: null,
@@ -1597,7 +1597,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       const judge: RouteJudge = {
         label: 'PartialErrorJudge',
         async judge(intents, sample) {
-          const med = intents.find((item) => item.id === 'medium')
+          const med = intents.find((item) => item.id === 'develop')
           const isCandidate = Boolean(med?.description.includes('仅改训练例'))
           // 保护反例或留出例在候选评估时抛错
           if (isCandidate && sample.promptSummary.includes('仅在讨论')) {
@@ -1606,7 +1606,7 @@ describe('派发自进化完整闭环与边界验收', () => {
           if (isCandidate && sample.promptSummary.includes('训练集任务')) {
             return {
               action: 'dispatch',
-              policyId: 'medium',
+              policyId: 'develop',
               agent: 'antigravity',
               reason: '训练集进步'
             }
@@ -1654,7 +1654,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       const candidate = service
         .snapshot()
         .config.intents.map((item) =>
-          item.id === 'medium' ? { ...item, description: '仅改训练例' } : item
+          item.id === 'develop' ? { ...item, description: '仅改训练例' } : item
         )
       const { proposal } = await service.submitProposal({
         tag: null,
@@ -1672,7 +1672,7 @@ describe('派发自进化完整闭环与边界验收', () => {
         ])
       )
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'medium')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'develop')?.description
       ).not.toBe('仅改训练例')
     })
 
@@ -1728,9 +1728,9 @@ describe('派发自进化完整闭环与边界验收', () => {
       const passJudge: RouteJudge = {
         label: 'FreezeJudge',
         async judge(intents, sample) {
-          const med = intents.find((item) => item.id === 'medium')
+          const med = intents.find((item) => item.id === 'develop')
           if (med?.description.includes('冻结验证') && sample.preContext.includes('plan_agreed')) {
-            return { action: 'dispatch', policyId: 'medium', agent: 'antigravity', reason: '派' }
+            return { action: 'dispatch', policyId: 'develop', agent: 'antigravity', reason: '派' }
           }
           return { action: 'self', policyId: null, agent: null, reason: '自做' }
         }
@@ -1800,7 +1800,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       const proposed = service
         .snapshot()
         .config.intents.map((item) =>
-          item.id === 'medium' ? { ...item, description: '冻结验证' } : item
+          item.id === 'develop' ? { ...item, description: '冻结验证' } : item
         )
       const { proposal } = await service.submitProposal({
         tag: run.id,
@@ -1817,12 +1817,12 @@ describe('派发自进化完整闭环与边界验收', () => {
       const judge: RouteJudge = {
         label: 'ActionOnlyJudge',
         async judge(intents, sample) {
-          const med = intents.find((item) => item.id === 'medium')
+          const med = intents.find((item) => item.id === 'develop')
           if (
             med?.description.includes('模型变更测试') &&
             sample.preContext.includes('plan_agreed')
           ) {
-            return { action: 'dispatch', policyId: 'medium', agent: 'antigravity', reason: '派' }
+            return { action: 'dispatch', policyId: 'develop', agent: 'antigravity', reason: '派' }
           }
           return { action: 'self', policyId: null, agent: null, reason: '自做' }
         }
@@ -1868,7 +1868,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       }
 
       const changedModel = service.snapshot().config.intents.map((item) =>
-        item.id === 'medium'
+        item.id === 'develop'
           ? {
               ...item,
               description: '模型变更测试',
@@ -1886,18 +1886,18 @@ describe('派发自进化完整闭环与边界验收', () => {
       expect(proposal.evaluation?.status).toBe('blocked')
       expect(proposal.evaluation?.blockedReasons).toContain('unverified_model_or_effort_change')
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'medium')?.model
+        service.snapshot().config.intents.find((item) => item.id === 'develop')?.model
       ).not.toBe('gemini-4-hydrogen')
       // 手工采纳与回滚仍然可用
       const afterApply = service.applyProposal(proposal.id)
-      expect(service.snapshot().config.intents.find((item) => item.id === 'medium')?.model).toBe(
+      expect(service.snapshot().config.intents.find((item) => item.id === 'develop')?.model).toBe(
         'gemini-4-hydrogen'
       )
       const appliedEntry = afterApply.ledger[0]
       expect(appliedEntry).toBeDefined()
       service.rollback(appliedEntry.id)
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'medium')?.model
+        service.snapshot().config.intents.find((item) => item.id === 'develop')?.model
       ).not.toBe('gemini-4-hydrogen')
     })
 
@@ -1922,14 +1922,14 @@ describe('派发自进化完整闭环与边界验收', () => {
               judgeEntered()
               await gatePromise
             }
-            const med = intents.find((item) => item.id === 'medium')
+            const med = intents.find((item) => item.id === 'develop')
             if (
               med?.description.includes('异步候选改写') &&
               sample.preContext.includes('plan_agreed')
             ) {
               return {
                 action: 'dispatch',
-                policyId: 'medium',
+                policyId: 'develop',
                 agent: 'antigravity',
                 reason: '派'
               }
@@ -1983,14 +1983,14 @@ describe('派发自进化完整闭环与边界验收', () => {
           summary: '异步评估期间发生的候选提案',
           basePolicyVersion: policyVersionOf(startIntents),
           intents: startIntents.map((item) =>
-            item.id === 'medium' ? { ...item, description: '异步候选改写' } : item
+            item.id === 'develop' ? { ...item, description: '异步候选改写' } : item
           )
         })
         await enteredPromise
         if (change === '同一行策略') {
           await service.save({
             intents: startIntents.map((item) =>
-              item.id === 'medium' ? { ...item, description: '用户等待期间手工改的新值' } : item
+              item.id === 'develop' ? { ...item, description: '用户等待期间手工改的新值' } : item
             )
           })
         } else {
@@ -2008,7 +2008,7 @@ describe('派发自进化完整闭环与边界验收', () => {
         if (change === '同一行策略') {
           expect(proposal.evaluation?.blockedReasons).toContain('rule_conflict')
           expect(
-            service.snapshot().config.intents.find((item) => item.id === 'medium')?.description
+            service.snapshot().config.intents.find((item) => item.id === 'develop')?.description
           ).toBe('用户等待期间手工改的新值')
         } else {
           expect(service.snapshot().config.intents).toEqual(startIntents)
@@ -2025,12 +2025,12 @@ describe('派发自进化完整闭环与边界验收', () => {
       const judge: RouteJudge = {
         label: 'NoBaseJudge',
         async judge(intents, sample) {
-          const med = intents.find((item) => item.id === 'medium')
+          const med = intents.find((item) => item.id === 'develop')
           if (
             med?.description.includes('旧基线覆盖') &&
             sample.preContext.includes('plan_agreed')
           ) {
-            return { action: 'dispatch', policyId: 'medium', agent: 'antigravity', reason: '派' }
+            return { action: 'dispatch', policyId: 'develop', agent: 'antigravity', reason: '派' }
           }
           return { action: 'self', policyId: null, agent: null, reason: '自做' }
         }
@@ -2080,7 +2080,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       // 模拟用户已更新线上表，且服务重启或无 runBaseIntents 快照
       await service.save({
         intents: staleIntents.map((item) =>
-          item.id === 'medium' ? { ...item, description: '线上最新版本' } : item
+          item.id === 'develop' ? { ...item, description: '线上最新版本' } : item
         )
       })
       const { proposal } = await service.submitProposal({
@@ -2088,18 +2088,18 @@ describe('派发自进化完整闭环与边界验收', () => {
         summary: '基于旧版本提交整表（无行级旧基线快照）',
         basePolicyVersion: staleVersion,
         intents: staleIntents.map((item) =>
-          item.id === 'medium' ? { ...item, description: '旧基线覆盖' } : item
+          item.id === 'develop' ? { ...item, description: '旧基线覆盖' } : item
         )
       })
       expect(proposal.status).toBe('candidate')
       expect(proposal.evaluation?.status).toBe('blocked')
       expect(proposal.evaluation?.blockedReasons).toContain('rule_conflict')
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'medium')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'develop')?.description
       ).toBe('线上最新版本')
 
       // deltas 路径未自带行级 base 且缺少可信旧快照时，同样不得拿当前配置伪装 base 悄悄覆盖
-      const medStale = staleIntents.find((item) => item.id === 'medium')!
+      const medStale = staleIntents.find((item) => item.id === 'develop')!
       const { proposal: deltaNoBase } = await service.submitProposal({
         tag: null,
         summary: '旧版本无 base 的 delta 提案',
@@ -2107,7 +2107,7 @@ describe('派发自进化完整闭环与边界验收', () => {
         deltas: [
           {
             op: 'update',
-            id: 'medium',
+            id: 'develop',
             after: { ...medStale, description: '旧基线覆盖' }
           }
         ]
@@ -2116,7 +2116,7 @@ describe('派发自进化完整闭环与边界验收', () => {
       expect(deltaNoBase.evaluation?.status).toBe('blocked')
       expect(deltaNoBase.evaluation?.blockedReasons).toContain('rule_conflict')
       expect(
-        service.snapshot().config.intents.find((item) => item.id === 'medium')?.description
+        service.snapshot().config.intents.find((item) => item.id === 'develop')?.description
       ).toBe('线上最新版本')
     })
   })

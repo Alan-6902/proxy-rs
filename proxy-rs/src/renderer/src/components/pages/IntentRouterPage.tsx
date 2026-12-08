@@ -828,7 +828,7 @@ function ModelsTab({
   )
 }
 
-/** 固定四档之一：档名固定，可编辑说明、执行者、模型与强度 */
+/** 固定七档之一：档名固定，可编辑说明、执行者、模型与强度 */
 function PolicyCard({
   item,
   s,

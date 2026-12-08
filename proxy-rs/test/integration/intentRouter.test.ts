@@ -86,9 +86,13 @@ import {
   replaceDispatchTable
 } from '../../src/main/intentRouter/dispatchRules'
 import {
+  DEFAULT_INTENT_ROUTER_TAB,
+  INTENT_ROUTER_TABS,
   mergeRefreshedSnapshot,
+  normalizeIntentRouterTab,
   sameExceptIntents
 } from '../../src/renderer/src/components/pages/intentRouter/format'
+import { intentRouterEn, intentRouterZh } from '../../src/renderer/src/i18n/locales/intentRouter'
 
 const run = promisify(execFile)
 const HOOK = resolve(import.meta.dirname, '../../resources/intent-router/intent-hook.py')
@@ -2715,5 +2719,83 @@ describe('主代理自主派发的复盘材料', () => {
     expect(byId.get('b2')).toMatchObject({ named: 'self', signal: 'stopped' })
     expect(byId.get('b3')).toMatchObject({ named: 'self', signal: null })
     expect(dispatchWindow(messages, base, base + 60 * MIN).stopped).toBe(1)
+  })
+})
+
+describe('意图路由页签：移除批量对比与旧状态回落', () => {
+  it('仅保留服务、识别模型、策略表、自进化四个页签，旧选中状态 bench 回落到可见默认页签', () => {
+    expect(INTENT_ROUTER_TABS).toEqual(['service', 'models', 'policies', 'evolve'])
+    expect(INTENT_ROUTER_TABS).not.toContain('bench')
+    expect(DEFAULT_INTENT_ROUTER_TAB).toBe('service')
+
+    for (const tab of INTENT_ROUTER_TABS) {
+      expect(normalizeIntentRouterTab(tab)).toBe(tab)
+    }
+    expect(normalizeIntentRouterTab('bench')).toBe('service')
+    expect(normalizeIntentRouterTab('')).toBe('service')
+    expect(normalizeIntentRouterTab(undefined)).toBe('service')
+    expect(normalizeIntentRouterTab(null)).toBe('service')
+    expect(normalizeIntentRouterTab('unknown-tab')).toBe('service')
+  })
+
+  it('页面源码与中英文文案已移除仅用于批量对比的前端引用和翻译键，保留其余共用项', () => {
+    const pageSource = readFileSync(
+      resolve(import.meta.dirname, '../../src/renderer/src/components/pages/IntentRouterPage.tsx'),
+      'utf8'
+    )
+    expect(pageSource).not.toContain('BenchTab')
+    expect(pageSource).not.toContain('tabBench')
+    expect(pageSource).not.toContain("'bench'")
+    expect(pageSource).not.toContain('onBenchmarkProgress')
+    expect(pageSource).not.toContain('.benchmark(')
+    expect(pageSource).toContain('normalizeIntentRouterTab')
+    expect(pageSource).toContain('<ServiceTab')
+    expect(pageSource).toContain('<ModelsTab')
+    expect(pageSource).toContain('<PoliciesTab')
+    expect(pageSource).toContain('<EvolveTab')
+
+    const removedKeys = [
+      'tabBench',
+      'benchCases',
+      'benchCasesHelp',
+      'benchCasesInvalid',
+      'benchUnknownIntent',
+      'benchModels',
+      'benchRepeat',
+      'benchRun',
+      'benchRunning',
+      'benchEmpty',
+      'colAccuracy',
+      'colCorrect',
+      'colErrors',
+      'colAvg',
+      'colP50',
+      'colP95',
+      'colRange',
+      'recommended',
+      'recommendHelp',
+      'mismatches',
+      'got',
+      'useAsActive'
+    ]
+    const zh = intentRouterZh as Record<string, unknown>
+    const en = intentRouterEn as Record<string, unknown>
+    expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort())
+    for (const key of removedKeys) {
+      expect(zh).not.toHaveProperty(key)
+      expect(en).not.toHaveProperty(key)
+    }
+    for (const keptKey of [
+      'tabService',
+      'tabModels',
+      'tabPolicies',
+      'tabEvolve',
+      'restoreDefaults',
+      'expected',
+      'model'
+    ]) {
+      expect(zh).toHaveProperty(keptKey)
+      expect(en).toHaveProperty(keptKey)
+    }
   })
 })

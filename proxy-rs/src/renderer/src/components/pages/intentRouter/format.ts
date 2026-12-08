@@ -5,6 +5,17 @@ import type {
 
 export type Translate = (key: string, params?: Record<string, string | number>) => string
 
+export const INTENT_ROUTER_TABS = ['service', 'models', 'policies', 'evolve'] as const
+export type IntentRouterTab = (typeof INTENT_ROUTER_TABS)[number]
+export const DEFAULT_INTENT_ROUTER_TAB: IntentRouterTab = 'service'
+
+/** 归一化页签值：刷新、重开或恢复旧选中状态（如已移除的 bench）时回落到可见默认页签 */
+export function normalizeIntentRouterTab(value: unknown): IntentRouterTab {
+  return typeof value === 'string' && (INTENT_ROUTER_TABS as readonly string[]).includes(value)
+    ? (value as IntentRouterTab)
+    : DEFAULT_INTENT_ROUTER_TAB
+}
+
 export function ms(value: number | null): string {
   return value === null ? '—' : value >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${value}ms`
 }

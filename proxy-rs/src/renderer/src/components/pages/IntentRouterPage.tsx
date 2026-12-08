@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Copy, Play, Plus, RefreshCw, Route, Save, Trash2 } from 'lucide-react'
 import { Badge, Button, Input, PageHeader, SegmentedTabs, Select, Switch } from '../ui'
 import { useTranslation } from '../../hooks/useTranslation'
@@ -8,15 +8,10 @@ import {
   DEFAULT_TEST_CASES,
   INTENT_AGENTS,
   INTENT_KEY_SOURCES,
-  INTENT_OTHER,
   INTENT_PROTOCOLS,
-  INTENT_ROUTER_BENCH_MAX_REPEAT,
   INTENT_ROUTER_REFRESH_MS,
   mergeIntentEdits,
   type IntentAgent,
-  type IntentBenchModelResult,
-  type IntentBenchProgress,
-  type IntentBenchResult,
   type IntentDiscoveredModel,
   type IntentDiscoveredSource,
   type IntentKeySource,
@@ -28,22 +23,22 @@ import {
   type IntentRouterConfigInput,
   type IntentRouterSettings,
   type IntentRouterSnapshot,
-  type IntentTestCase,
   type IntentTestResult
 } from '../../../../shared/intentRouter'
 import { EvolveTab } from './intentRouter/IntentRouterEvolve'
 import { RecentPanel, StatsPanel } from './intentRouter/IntentRouterStats'
 import {
+  DEFAULT_INTENT_ROUTER_TAB,
   mergeRefreshedSnapshot,
   ms,
+  normalizeIntentRouterTab,
   recentVersion,
   sameExceptIntents,
+  type IntentRouterTab,
   type Translate
 } from './intentRouter/format'
 import { AgentCatalogContext, useAgentCatalogs } from './intentRouter/agentCatalog'
 import { AgentCatalogRefresh, ModelPicker, Section } from './intentRouter/parts'
-
-type Tab = 'service' | 'models' | 'policies' | 'bench' | 'evolve'
 
 const HOST_EVENTS = [
   { host: 'claude', agent: 'Claude Code', event: 'UserPromptSubmit' },
@@ -77,35 +72,6 @@ function newId(prefix: string): string {
 function toInput(view: IntentModelEndpointView): IntentModelEndpointInput {
   const { hasApiKey: _hasApiKey, ...rest } = view
   return rest
-}
-
-function casesToText(cases: IntentTestCase[]): string {
-  return cases.map((item) => `${item.expected} | ${item.prompt}`).join('\n')
-}
-
-function parseCases(text: string, ids: Set<string>, s: Translate): IntentTestCase[] | string {
-  const cases: IntentTestCase[] = []
-  const lines = text.split('\n')
-  for (const [index, raw] of lines.entries()) {
-    const line = raw.trim()
-    if (!line) continue
-    const split = line.indexOf('|')
-    if (split <= 0) return s('benchCasesInvalid', { line: index + 1 })
-    const expected = line.slice(0, split).trim()
-    const prompt = line.slice(split + 1).trim()
-    if (!prompt) return s('benchCasesInvalid', { line: index + 1 })
-    if (!ids.has(expected)) return s('benchUnknownIntent', { line: index + 1, id: expected })
-    cases.push({ expected, prompt })
-  }
-  return cases
-}
-
-/** 准确率最高者；并列时 P95 低的优先，没有耗时数据的排后 */
-function pickBest(models: IntentBenchModelResult[]): string | null {
-  const ranked = [...models].sort(
-    (a, b) => b.accuracy - a.accuracy || (a.p95Ms ?? Infinity) - (b.p95Ms ?? Infinity)
-  )
-  return ranked[0] && ranked[0].correct > 0 ? ranked[0].modelId : null
 }
 
 function NumberField({
@@ -1130,214 +1096,6 @@ function DispatchRulesLine({
   )
 }
 
-function BenchTab({
-  snapshot,
-  s,
-  api,
-  busy,
-  onSave
-}: {
-  snapshot: IntentRouterSnapshot
-  s: Translate
-  api: IntentRouterApi
-  busy: boolean
-  onSave: (input: IntentRouterConfigInput) => Promise<boolean>
-}): React.JSX.Element {
-  const { models, intents, testCases, activeModelId } = snapshot.config
-  const [casesText, setCasesText] = useState(() => casesToText(testCases))
-  const [selected, setSelected] = useState<string[]>(() => models.map((item) => item.id))
-  const [repeat, setRepeat] = useState(1)
-  const [running, setRunning] = useState(false)
-  const [progress, setProgress] = useState<IntentBenchProgress | null>(null)
-  const [result, setResult] = useState<IntentBenchResult | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const ids = useMemo(() => new Set([...intents.map((item) => item.id), INTENT_OTHER]), [intents])
-  useEffect(() => api.onBenchmarkProgress(setProgress), [api])
-  const run = async (): Promise<void> => {
-    setError(null)
-    const cases = parseCases(casesText, ids, s)
-    if (typeof cases === 'string') {
-      setError(cases)
-      return
-    }
-    if (!(await onSave({ testCases: cases }))) return
-    setRunning(true)
-    setProgress(null)
-    try {
-      const response = await api.benchmark(selected, repeat)
-      if (response.success) setResult(response.data)
-      else setError(response.error)
-    } finally {
-      setRunning(false)
-    }
-  }
-  const best = result ? pickBest(result.models) : null
-  const caseText = (index: number): string => testCases[index]?.prompt ?? ''
-  return (
-    <div className="space-y-4">
-      <Section
-        title={s('benchCases')}
-        help={s('benchCasesHelp')}
-        actions={
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={running}
-            onClick={() => setCasesText(casesToText(DEFAULT_TEST_CASES))}
-          >
-            {s('restoreDefaults')}
-          </Button>
-        }
-      >
-        <textarea
-          className={textareaClass}
-          rows={10}
-          value={casesText}
-          onChange={(event) => setCasesText(event.target.value)}
-        />
-      </Section>
-      <Section title={s('benchModels')} help={s('recommendHelp')}>
-        <div className="flex flex-wrap items-center gap-3 text-sm">
-          {models.map((item) => (
-            <label key={item.id} className="flex items-center gap-1.5">
-              <input
-                type="checkbox"
-                checked={selected.includes(item.id)}
-                onChange={(event) =>
-                  setSelected((current) =>
-                    event.target.checked
-                      ? [...current, item.id]
-                      : current.filter((value) => value !== item.id)
-                  )
-                }
-              />
-              {item.label || item.model}
-            </label>
-          ))}
-          <label className="flex items-center gap-1.5">
-            {s('benchRepeat')}
-            <Input
-              type="number"
-              className="h-8 w-16"
-              min={1}
-              max={INTENT_ROUTER_BENCH_MAX_REPEAT}
-              value={repeat}
-              onChange={(event) =>
-                setRepeat(
-                  Math.max(
-                    1,
-                    Math.min(INTENT_ROUTER_BENCH_MAX_REPEAT, Number(event.target.value) || 1)
-                  )
-                )
-              }
-            />
-          </label>
-          <Button
-            className="ml-auto"
-            disabled={running || busy || selected.length === 0}
-            onClick={() => void run()}
-          >
-            <Play className={`size-4 ${running ? 'animate-pulse' : ''}`} />
-            {running && progress
-              ? s('benchRunning', { done: progress.done, total: progress.total })
-              : s('benchRun')}
-          </Button>
-        </div>
-        {error && <p className="text-sm text-destructive">{error}</p>}
-        {!result && !running && <p className="text-sm text-muted-foreground">{s('benchEmpty')}</p>}
-        {result && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="text-muted-foreground">
-                <tr>
-                  {[
-                    'model',
-                    'colAccuracy',
-                    'colCorrect',
-                    'colErrors',
-                    'colAvg',
-                    'colP50',
-                    'colP95',
-                    'colRange'
-                  ].map((key) => (
-                    <th key={key} className="py-1 pr-3 font-medium">
-                      {s(key)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {[...result.models]
-                  .sort(
-                    (a, b) =>
-                      b.accuracy - a.accuracy || (a.p95Ms ?? Infinity) - (b.p95Ms ?? Infinity)
-                  )
-                  .map((item) => {
-                    const misses = item.cases.filter((one) => !one.ok)
-                    return (
-                      <tr key={item.modelId} className="border-t border-border/60 align-top">
-                        <td className="py-2 pr-3">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <strong>{item.label}</strong>
-                            {item.modelId === best && (
-                              <Badge variant="success">{s('recommended')}</Badge>
-                            )}
-                            {item.modelId === best && item.modelId !== activeModelId && (
-                              <Button
-                                size="sm"
-                                variant="link"
-                                className="h-auto p-0 text-xs"
-                                onClick={() => void onSave({ activeModelId: item.modelId })}
-                              >
-                                {s('useAsActive')}
-                              </Button>
-                            )}
-                          </div>
-                          {misses.length > 0 && (
-                            <details className="mt-1">
-                              <summary className="cursor-pointer text-muted-foreground">
-                                {s('mismatches', { count: misses.length })}
-                              </summary>
-                              <ul className="mt-1 space-y-1">
-                                {misses.map((one, i) => (
-                                  <li key={`${one.index}-${i}`} className="leading-snug">
-                                    <span className="text-muted-foreground">
-                                      {s('expected')} {one.expected} · {s('got')}{' '}
-                                      {one.got ?? one.error}
-                                    </span>
-                                    <br />
-                                    {caseText(one.index)}
-                                  </li>
-                                ))}
-                              </ul>
-                            </details>
-                          )}
-                        </td>
-                        <td className="py-2 pr-3 font-semibold tabular-nums">
-                          {(item.accuracy * 100).toFixed(0)}%
-                        </td>
-                        <td className="py-2 pr-3 tabular-nums">
-                          {item.correct}/{item.total}
-                        </td>
-                        <td className="py-2 pr-3 tabular-nums">{item.errors}</td>
-                        <td className="py-2 pr-3 tabular-nums">{ms(item.avgMs)}</td>
-                        <td className="py-2 pr-3 tabular-nums">{ms(item.p50Ms)}</td>
-                        <td className="py-2 pr-3 tabular-nums">{ms(item.p95Ms)}</td>
-                        <td className="py-2 tabular-nums">
-                          {ms(item.minMs)} / {ms(item.maxMs)}
-                        </td>
-                      </tr>
-                    )
-                  })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Section>
-    </div>
-  )
-}
-
 export function IntentRouterPage({
   api = window.api.intentRouter
 }: {
@@ -1345,12 +1103,17 @@ export function IntentRouterPage({
 }): React.JSX.Element {
   const { t } = useTranslation()
   const s: Translate = useCallback((key, params) => t(`intentRouter.${key}`, params), [t])
-  const [tab, setTab] = useState<Tab>('service')
+  const [tab, setTab] = useState<IntentRouterTab>(DEFAULT_INTENT_ROUTER_TAB)
+  const activeTab = normalizeIntentRouterTab(tab)
   const [snapshot, setSnapshot] = useState<IntentRouterSnapshot | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const agentCatalogs = useAgentCatalogs(api)
+
+  useEffect(() => {
+    if (tab !== activeTab) setTab(activeTab)
+  }, [tab, activeTab])
 
   const refresh = useCallback(async (): Promise<void> => {
     const result = await api.snapshot()
@@ -1429,15 +1192,14 @@ export function IntentRouterPage({
           }
         />
         <div className="flex flex-wrap items-center gap-3">
-          <SegmentedTabs<Tab>
+          <SegmentedTabs<IntentRouterTab>
             layoutId="intent-router-tabs"
-            value={tab}
-            onChange={setTab}
+            value={activeTab}
+            onChange={(next) => setTab(normalizeIntentRouterTab(next))}
             items={[
               { value: 'service', label: s('tabService') },
               { value: 'models', label: s('tabModels') },
               { value: 'policies', label: s('tabPolicies') },
-              { value: 'bench', label: s('tabBench') },
               { value: 'evolve', label: s('tabEvolve') }
             ]}
           />
@@ -1447,7 +1209,7 @@ export function IntentRouterPage({
           {error && <span className="text-sm text-destructive">{error}</span>}
         </div>
         {snapshot &&
-          (tab === 'service' ? (
+          (activeTab === 'service' ? (
             <ServiceTab
               snapshot={snapshot}
               s={s}
@@ -1456,12 +1218,10 @@ export function IntentRouterPage({
               onSave={save}
               onSnapshot={setSnapshot}
             />
-          ) : tab === 'models' ? (
+          ) : activeTab === 'models' ? (
             <ModelsTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
-          ) : tab === 'policies' ? (
+          ) : activeTab === 'policies' ? (
             <PoliciesTab snapshot={snapshot} s={s} onSave={saveQuiet} />
-          ) : tab === 'bench' ? (
-            <BenchTab snapshot={snapshot} s={s} api={api} busy={busy} onSave={save} />
           ) : (
             <EvolveTab
               api={api}

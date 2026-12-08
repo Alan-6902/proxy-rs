@@ -1592,6 +1592,224 @@ describe('派发自进化完整闭环与边界验收', () => {
       })
     })
 
+    it('①e 查看帮助调用（--help / -h / help）不写 decision 与 launchError；真实 Usage 参数错误与正常派发不受影响', async () => {
+      const readFeedbacks = (eventId: string): Array<Record<string, unknown>> =>
+        readFileSync(join(home, 'userData', INTENT_EVENTS_FILE), 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .filter((item) => item.type === 'feedback' && item.id === eventId)
+
+      // 1. 复现线上误报：只查看 worker-start / send 帮助，不写任何 decision 或 launchError
+      const mHelpOnly = await service.route({
+        prompt: '排查一下 bundle-list 里的权限校验逻辑',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-help-filter',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      const helpCalls: Array<{ command: string; response: Record<string, unknown> }> = [
+        {
+          command: 'orca orchestration worker-start --help 2>&1 | head -80',
+          response: {
+            stdout:
+              'orca orchestration worker-start\n\nUsage: orca orchestration worker-start (--task <task_id> | --spec <text> | --spec-file <path|->)\n\nNotes:\n  after it, the start is refused while the release runs.\n  --timeout-ms <ms> Maximum wait time before timing out',
+            exit_code: 141
+          }
+        },
+        {
+          command: 'orca orchestration worker-start -h',
+          response: {
+            stderr: 'error: invalid_argument: Unknown command: orchestration worker-start -h',
+            exit_code: 1
+          }
+        },
+        {
+          command: 'orca orchestration help worker-start',
+          response: {
+            stderr: 'error: invalid_argument: Unknown command: orchestration help worker-start',
+            exit_code: 1
+          }
+        },
+        {
+          command: 'orca orchestration worker-start help',
+          response: {
+            stderr: 'error: invalid_argument: Unknown command: orchestration worker-start help',
+            exit_code: 1
+          }
+        },
+        {
+          command: 'orca orchestration send --to dispatch:ctx_prev_1 --help 2>&1 | head -50',
+          response: {
+            stdout:
+              'orca orchestration send\n\nUsage: orca orchestration send --subject <text> [--to <run:id|dispatch:id>]\n  the request is refused when closed',
+            exit_code: 0
+          }
+        },
+        {
+          command: 'orca orchestration send --to=dispatch:ctx_prev_1 -h',
+          response: {
+            stderr: 'error: invalid_argument: Unknown command: orchestration send -h',
+            exit_code: 1
+          }
+        },
+        {
+          command: 'orca orchestration send --to dispatch:ctx_prev_1 help',
+          response: {
+            stderr: 'error: invalid_argument: Unknown command: orchestration send help',
+            exit_code: 1
+          }
+        }
+      ]
+      for (const call of helpCalls) {
+        await runPostHook(home, {
+          session_id: 'sess-help-filter',
+          tool_name: 'Bash',
+          tool_input: { command: call.command },
+          tool_response: call.response
+        })
+      }
+
+      expect(readFeedbacks(mHelpOnly.eventId!)).toEqual([])
+      expect(
+        service.evolve().overview.reviewSamples.find((item) => item.eventId === mHelpOnly.eventId)
+      ).toMatchObject({
+        intendedAction: 'unknown',
+        actuallyDispatched: null,
+        taskOutcome: null,
+        deliveryOutcome: 'unknown'
+      })
+
+      // 2. 同一会话随后真实派发成功（含参数值里带 --help 与管道下游带 -h），不受帮助过滤误伤
+      now += 4 * 60_000
+      await runPostHook(home, {
+        session_id: 'sess-help-filter',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration worker-start --agent antigravity --task-title "修掉 --help 误报" --spec "--help" --json | grep -h task_'
+        },
+        tool_response: {
+          stdout: '{"ok":true,"result":{"taskId":"task_after_help","dispatchId":"ctx_after_help"}}'
+        }
+      })
+      const afterRealFeedbacks = readFeedbacks(mHelpOnly.eventId!)
+      expect(afterRealFeedbacks.some((item) => item.launchError)).toBe(false)
+      expect(
+        service.evolve().overview.reviewSamples.find((item) => item.eventId === mHelpOnly.eventId)
+      ).toMatchObject({
+        intendedAction: 'dispatch',
+        actuallyDispatched: true,
+        taskIds: ['task_after_help'],
+        dispatchIds: ['ctx_after_help'],
+        taskOutcome: 'running'
+      })
+
+      // 3. 参数写错导致的真实 Usage 失败（无 exit_code 且仅行首 Usage 输出）：仍记 decision 与 launchError
+      now += 2_000
+      const mUsageFail = await service.route({
+        prompt: '给导出逻辑补一轮边界校验并派发给 worker',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-help-filter',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-help-filter',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'orca orchestration worker-start --bad-flag --spec-file /tmp/s.md'
+        },
+        tool_response: {
+          stdout:
+            'orca orchestration worker-start\n\nUsage: orca orchestration worker-start (--task <task_id> | --spec <text> | --spec-file <path|->)'
+        }
+      })
+      const usageFailFeedbacks = readFeedbacks(mUsageFail.eventId!)
+      expect(usageFailFeedbacks).toHaveLength(1)
+      expect(usageFailFeedbacks[0]).toMatchObject({
+        kind: 'decision',
+        source: 'hook',
+        intendedAction: 'dispatch',
+        dispatched: false
+      })
+      expect(String(usageFailFeedbacks[0].launchError)).toContain(
+        'Usage: orca orchestration worker-start'
+      )
+      expect(
+        service.evolve().overview.reviewSamples.find((item) => item.eventId === mUsageFail.eventId)
+      ).toMatchObject({
+        intendedAction: 'dispatch',
+        actuallyDispatched: false,
+        taskOutcome: 'launch_failed'
+      })
+
+      // 4. send 参数写错导致的真实 Usage 失败：同样照常记录 follow_up 的 launchError
+      now += 2_000
+      const mSendUsageFail = await service.route({
+        prompt: '续发原 worker 补测并带上新参数',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-help-filter',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-help-filter',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'orca orchestration send --to dispatch:ctx_after_help --unknown-flag'
+        },
+        tool_response: {
+          stderr:
+            'Usage: orca orchestration send --subject <text> [--to <run:id|dispatch:id>]\nerror: invalid_argument: Unknown flag --unknown-flag',
+          exit_code: 1
+        }
+      })
+      const sendFailFeedbacks = readFeedbacks(mSendUsageFail.eventId!)
+      expect(sendFailFeedbacks).toHaveLength(1)
+      expect(sendFailFeedbacks[0]).toMatchObject({
+        kind: 'decision',
+        source: 'hook',
+        intendedAction: 'follow_up',
+        dispatched: false,
+        followUpOf: 'ctx_after_help'
+      })
+      expect(String(sendFailFeedbacks[0].launchError)).toContain('Usage: orca orchestration send')
+
+      // 5. 复合命令先看 --help 再真实派发：忽略前段帮助，正常捕获后段真实派发
+      now += 2_000
+      const mCompound = await service.route({
+        prompt: '先看下参数再派发实现分页过滤',
+        host: 'claude',
+        inOrca: true,
+        session: 'sess-help-filter',
+        cwd: '/Users/ma/cache/AI/kiro-rs'
+      })
+      await runPostHook(home, {
+        session_id: 'sess-help-filter',
+        tool_name: 'Bash',
+        tool_input: {
+          command:
+            'orca orchestration worker-start --help >/dev/null 2>&1 && orca orchestration worker-start --agent antigravity --task-title "实现分页过滤" --spec-file /tmp/page.md --json'
+        },
+        tool_response: {
+          stdout: '{"ok":true,"result":{"taskId":"task_compound_1","dispatchId":"ctx_compound_1"}}'
+        }
+      })
+      const compoundFeedbacks = readFeedbacks(mCompound.eventId!)
+      expect(compoundFeedbacks.some((item) => item.launchError)).toBe(false)
+      expect(
+        service.evolve().overview.reviewSamples.find((item) => item.eventId === mCompound.eventId)
+      ).toMatchObject({
+        intendedAction: 'dispatch',
+        actuallyDispatched: true,
+        taskIds: ['task_compound_1'],
+        dispatchIds: ['ctx_compound_1'],
+        taskOutcome: 'running'
+      })
+    })
+
     it('②a 保护反例裁判抛错且仅训练例进步（holdoutImproved=0）时，绝不可返回 passed 自动生效', async () => {
       await service.stop()
       const judge: RouteJudge = {

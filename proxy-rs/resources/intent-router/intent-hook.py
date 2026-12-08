@@ -19,7 +19,6 @@
 import json
 import os
 import re
-import shlex
 import sys
 import urllib.error
 import urllib.request
@@ -56,9 +55,71 @@ ASK_TOOLS = ("AskUserQuestion", "ask_question", "request_user_input")
 TAG_PATTERN = re.compile(r"\[ir:([a-z0-9]{6,16})\]")
 DISPATCH_PATTERN = re.compile(r"\bctx_[A-Za-z0-9_-]+\b")
 TASK_PATTERN = re.compile(r"\btask_[A-Za-z0-9_-]+\b")
-ORCA_WORKER_START_RE = re.compile(r"\borca(?:-[a-z]+)?\s+orchestration\s+worker-start\b")
-ORCA_SEND_DISPATCH_RE = re.compile(r"\borca(?:-[a-z]+)?\s+orchestration\s+send\b")
-DISPATCH_TARGET_RE = re.compile(r"--to(?:=|\s+)['\"]?dispatch:(ctx_[A-Za-z0-9_-]+)['\"]?")
+ORCA_BIN_RE = re.compile(r"^orca(?:-[a-z]+)?$")
+DISPATCH_ADDRESS_RE = re.compile(r"^dispatch:(ctx_[A-Za-z0-9_-]+)$")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+ORCA_SUBCOMMAND_ORCHESTRATION = "orchestration"
+ORCA_SUBCOMMAND_WORKER_START = "worker-start"
+ORCA_SUBCOMMAND_SEND = "send"
+ORCA_HELP_SUBCOMMAND = "help"
+ORCA_HELP_FLAGS = frozenset({"--help", "-h"})
+ORCA_TRACKED_FLAGS = ("--agent", "--model", "--effort", "--task-title", "--retry-of", "--to", "--subject")
+ORCA_VALUE_FLAGS = frozenset(
+    {
+        "--pairing-code",
+        "--environment",
+        "--task",
+        "--spec",
+        "--spec-file",
+        "--task-title",
+        "--deps",
+        "--parent",
+        "--on",
+        "--on-client",
+        "--worktree",
+        "--name",
+        "--repo",
+        "--base-branch",
+        "--display-name",
+        "--comment",
+        "--setup",
+        "--agent",
+        "--model",
+        "--effort",
+        "--terminal",
+        "--retry-of",
+        "--timeout-ms",
+        "--run",
+        "--from",
+        "--retry-request",
+        "--item",
+        "--for",
+        "--to",
+        "--chat",
+        "--file",
+        "--subject",
+        "--body",
+        "--body-file",
+        "--type",
+        "--priority",
+        "--thread-id",
+        "--payload",
+        "--task-id",
+        "--dispatch-id",
+        "--outcome",
+        "--files-modified",
+        "--report-path",
+        "--phase",
+        "--delivery",
+        "--dispatch-capability",
+    }
+)
+SHELL_WRAPPER_KEYWORDS = frozenset({"{", "!", "if", "then", "elif", "else", "do"})
+TRANSPARENT_WRAPPERS = frozenset({"exec", "nohup", "time", "builtin"})
+SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+ENV_VALUE_FLAGS = frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"})
+TIMEOUT_VALUE_FLAGS = frozenset({"-k", "-s", "--kill-after", "--signal"})
+MAX_SHELL_DEPTH = 3
 DELIVERY_VALUES = ("follow_up", "reopened", "started_fresh")
 
 
@@ -283,27 +344,448 @@ def find_answers(value):
     return {}
 
 
-def parse_cli_flags(command):
-    """从 shell 命令中安全提取常见 Orca 参数，只取实际存在的字段。"""
-    flags = {}
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = command.split()
-    wanted = ("--agent", "--model", "--effort", "--task-title", "--retry-of", "--to", "--subject")
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        for key in wanted:
-            if tok == key and i + 1 < len(tokens):
-                flags[key] = tokens[i + 1]
-                i += 1
-                break
-            if tok.startswith(f"{key}="):
-                flags[key] = tok[len(key) + 1 :]
-                break
+def _extract_cmd_subst(text, start, backtick=False):
+    """从 $( 之后或反引号 ` 之后提取命令替换正文，返回 (inner, next_index)。"""
+    n = len(text)
+    i = start
+    depth = 1
+    in_single = False
+    in_double = False
+    buf = []
+    while i < n:
+        ch = text[i]
+        if backtick:
+            if ch == "\\" and i + 1 < n and text[i + 1] in ("\\", "`", "$"):
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "`":
+                return "".join(buf), i + 1
+            buf.append(ch)
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            depth += 1
+            buf.append("$(")
+            i += 2
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0:
+                return "".join(buf), i + 1
+            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
         i += 1
-    return flags
+    return "".join(buf), n
+
+
+def _consume_heredocs(text, pos, pending_heredocs):
+    """跳过紧跟在换行后的 heredoc 正文，避免把文档内容误识别为真实命令。"""
+    n = len(text)
+    for delim, strip_tabs in pending_heredocs:
+        while pos < n:
+            nl = text.find("\n", pos)
+            if nl < 0:
+                line = text[pos:]
+                pos = n
+            else:
+                line = text[pos:nl]
+                pos = nl + 1
+            if line.endswith("\r"):
+                line = line[:-1]
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delim:
+                break
+    return pos
+
+
+def split_shell_commands(command, depth=0):
+    """按 POSIX shell 语法把整条命令拆成简单命令 token 列表，并安全展开命令替换与 sh -c。"""
+    segments = []
+    current_nested = []
+    current = []
+    buf = []
+    in_token = False
+    token_quoted = False
+    in_single = False
+    in_double = False
+    skip_next_token = False
+    pending_heredoc_kind = None
+    pending_heredocs = []
+
+    def flush_token():
+        nonlocal in_token, token_quoted, skip_next_token, pending_heredoc_kind
+        if not in_token:
+            return
+        tok = "".join(buf)
+        buf.clear()
+        in_token = False
+        token_quoted = False
+        if pending_heredoc_kind is not None:
+            pending_heredocs.append((tok, pending_heredoc_kind == "<<-"))
+            pending_heredoc_kind = None
+            return
+        if skip_next_token:
+            skip_next_token = False
+            return
+        current.append(tok)
+
+    def flush_segment():
+        flush_token()
+        if current_nested:
+            segments.extend(current_nested)
+            current_nested.clear()
+        if current:
+            seg = list(current)
+            current.clear()
+            segments.append(seg)
+            if depth < MAX_SHELL_DEPTH:
+                inline_script = _extract_shell_c_script(seg)
+                if inline_script:
+                    segments.extend(split_shell_commands(inline_script, depth + 1))
+
+    n = len(command)
+    i = 0
+    while i < n:
+        ch = command[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                nxt = command[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if nxt == "\r" and i + 2 < n and command[i + 2] == "\n":
+                    i += 3
+                    continue
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                else:
+                    buf.append("\\")
+                    buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and command[i + 1] == "(" and not (i + 2 < n and command[i + 2] == "("):
+                inner, next_i = _extract_cmd_subst(command, i + 2, backtick=False)
+                if depth < MAX_SHELL_DEPTH and inner.strip():
+                    current_nested.extend(split_shell_commands(inner, depth + 1))
+                buf.append(command[i:next_i])
+                i = next_i
+                continue
+            if ch == "`":
+                inner, next_i = _extract_cmd_subst(command, i + 1, backtick=True)
+                if depth < MAX_SHELL_DEPTH and inner.strip():
+                    current_nested.extend(split_shell_commands(inner, depth + 1))
+                buf.append(command[i:next_i])
+                i = next_i
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        # 引号外：反斜杠续行或转义
+        if ch == "\\" and i + 1 < n:
+            nxt = command[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            if nxt == "\r" and i + 2 < n and command[i + 2] == "\n":
+                i += 3
+                continue
+            in_token = True
+            token_quoted = True
+            buf.append(nxt)
+            i += 2
+            continue
+
+        if ch == "'":
+            in_single = True
+            in_token = True
+            token_quoted = True
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            in_token = True
+            token_quoted = True
+            i += 1
+            continue
+
+        if ch == "#" and not in_token:
+            nl = command.find("\n", i)
+            if nl < 0:
+                break
+            i = nl
+            continue
+
+        if ch in (" ", "\t", "\r"):
+            flush_token()
+            i += 1
+            continue
+
+        if ch == "\n":
+            flush_segment()
+            i += 1
+            if pending_heredocs:
+                i = _consume_heredocs(command, i, pending_heredocs)
+                pending_heredocs.clear()
+            continue
+
+        # 命令替换 $(...) 与 `...`
+        if ch == "$" and i + 1 < n and command[i + 1] == "(" and not (i + 2 < n and command[i + 2] == "("):
+            inner, next_i = _extract_cmd_subst(command, i + 2, backtick=False)
+            if depth < MAX_SHELL_DEPTH and inner.strip():
+                current_nested.extend(split_shell_commands(inner, depth + 1))
+            in_token = True
+            buf.append(command[i:next_i])
+            i = next_i
+            continue
+
+        if ch == "`":
+            inner, next_i = _extract_cmd_subst(command, i + 1, backtick=True)
+            if depth < MAX_SHELL_DEPTH and inner.strip():
+                current_nested.extend(split_shell_commands(inner, depth + 1))
+            in_token = True
+            buf.append(command[i:next_i])
+            i = next_i
+            continue
+
+        # 重定向（优先匹配多字符，不切分命令段，并跳过紧随其后的重定向目标）
+        redir = None
+        for op in ("<<<", "<<-", "&>>", "<<", ">>", ">&", "<&", "&>", ">", "<"):
+            if command.startswith(op, i):
+                redir = op
+                break
+        if redir is not None:
+            # 紧贴在重定向前的纯数字未加引号 token 是文件描述符（如 2>&1），不当作命令参数
+            if in_token and not token_quoted and "".join(buf).isdigit() and not redir.startswith("&"):
+                buf.clear()
+                in_token = False
+                token_quoted = False
+            else:
+                flush_token()
+            if redir in ("<<", "<<-"):
+                pending_heredoc_kind = redir
+            else:
+                skip_next_token = True
+            i += len(redir)
+            continue
+
+        # 命令分隔符（切分简单命令段）
+        sep = None
+        for op in ("&&", "||", "|&", "|", ";", "&", "(", ")"):
+            if command.startswith(op, i):
+                sep = op
+                break
+        if sep is not None:
+            flush_segment()
+            i += len(sep)
+            continue
+
+        in_token = True
+        buf.append(ch)
+        i += 1
+
+    flush_segment()
+    return segments
+
+
+def strip_command_wrappers(tokens):
+    """剥离单条简单命令前的 shell 关键词、环境变量赋值与常见透明包装命令。"""
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in SHELL_WRAPPER_KEYWORDS or ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base in TRANSPARENT_WRAPPERS:
+            i += 1
+            continue
+        if base == "command":
+            i += 1
+            while i < n and tokens[i].startswith("-") and tokens[i] != "--":
+                # command -v / -V 只查路径，不执行命令
+                if "v" in tokens[i][1:] or "V" in tokens[i][1:]:
+                    return []
+                i += 1
+            if i < n and tokens[i] == "--":
+                i += 1
+            continue
+        if base == "env":
+            i += 1
+            while i < n:
+                arg = tokens[i]
+                if arg == "--":
+                    i += 1
+                    break
+                if arg in ENV_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if arg.startswith("-") or ENV_ASSIGN_RE.match(arg):
+                    i += 1
+                    continue
+                break
+            continue
+        if base == "rtk" and i + 1 < n and tokens[i + 1] == "bypass":
+            i += 2
+            continue
+        if base == "timeout":
+            i += 1
+            while i < n and tokens[i].startswith("-") and tokens[i] != "--":
+                arg = tokens[i]
+                i += 2 if arg in TIMEOUT_VALUE_FLAGS else 1
+            if i < n and tokens[i] == "--":
+                i += 1
+            if i < n:
+                i += 1  # duration 参数
+            continue
+        break
+    return tokens[i:]
+
+
+def _extract_shell_c_script(tokens):
+    """识别 sh/bash/zsh -c '<script>' 形式，提取内联脚本供递归分析。"""
+    cmd = strip_command_wrappers(tokens)
+    if len(cmd) < 3 or os.path.basename(cmd[0]) not in SHELL_INTERPRETERS:
+        return None
+    i = 1
+    while i < len(cmd):
+        tok = cmd[i]
+        if tok == "--":
+            return None
+        if tok == "-c" or tok == "--command" or (
+            tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]
+        ):
+            return cmd[i + 1] if i + 1 < len(cmd) else None
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return None
+    return None
+
+
+def parse_orca_invocation(tokens):
+    """识别单条 orca orchestration worker-start / send --to dispatch 调用；帮助查询一律返回 None。"""
+    cmd = strip_command_wrappers(tokens)
+    if not cmd or not ORCA_BIN_RE.match(os.path.basename(cmd[0])):
+        return None
+
+    args = cmd[1:]
+    flags = {}
+    positionals = []
+    is_help = False
+    after_double_dash = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if after_double_dash:
+            positionals.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        if tok in ORCA_HELP_FLAGS or tok.startswith("--help="):
+            is_help = True
+            i += 1
+            continue
+        if tok in ORCA_VALUE_FLAGS:
+            if i + 1 < len(args):
+                if tok in ORCA_TRACKED_FLAGS:
+                    flags[tok] = args[i + 1]
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("--") and "=" in tok:
+            key, val = tok.split("=", 1)
+            if key in ORCA_TRACKED_FLAGS:
+                flags[key] = val
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+
+    if is_help or any(pos == ORCA_HELP_SUBCOMMAND for pos in positionals[:3]):
+        return None
+    if len(positionals) < 2 or positionals[0] != ORCA_SUBCOMMAND_ORCHESTRATION:
+        return None
+
+    subcmd = positionals[1]
+    if subcmd == ORCA_SUBCOMMAND_WORKER_START:
+        return {"kind": ORCA_SUBCOMMAND_WORKER_START, "flags": flags, "dispatch_target": None}
+    if subcmd == ORCA_SUBCOMMAND_SEND:
+        target_match = DISPATCH_ADDRESS_RE.match(flags.get("--to", ""))
+        if target_match:
+            return {"kind": ORCA_SUBCOMMAND_SEND, "flags": flags, "dispatch_target": target_match.group(1)}
+    return None
+
+
+def extract_orca_invocation(command):
+    """从整条 shell 命令中提取最后一条真实的 Orca 派发/续发调用，忽略仅查看帮助的调用。"""
+    matched = None
+    for seg in split_shell_commands(command):
+        inv = parse_orca_invocation(seg)
+        if inv is not None:
+            matched = inv
+    return matched
 
 
 def extract_response_text(response):
@@ -329,6 +811,7 @@ ORCA_ERROR_RE = re.compile(
     r"\b(?:error|failed|failure|unconfirmed|unavailable|denied|not\s+found|refused|rejected|invalid|cannot|could\s+not|unable\s+to|timed\s*out|timeout|closed|aborted|inactive|forbidden|unauthorized|expired|exception|traceback|panic)\b",
     re.I,
 )
+ORCA_USAGE_RE = re.compile(r"^\s*usage:\s+", re.I | re.M)
 ORCA_HUMAN_SUCCESS_RE = re.compile(
     r"\b(?:ready|dispatched|started|sent|delivered|reopened|created|queued)\b",
     re.I,
@@ -530,7 +1013,7 @@ def parse_orca_receipt(response, is_follow_up=False, follow_up_of=None):
             return {"outcome": "failed", "launchError": "command_failed"}
         return {"outcome": "incomplete"}
 
-    if explicit_error or ORCA_ERROR_RE.search(stripped):
+    if explicit_error or ORCA_ERROR_RE.search(stripped) or ORCA_USAGE_RE.search(stripped):
         return {"outcome": "failed", "launchError": stripped[:160]}
 
     # 非 JSON 人类可读输出：必须有明确成功词，且不把 follow_up_of 原 ID 冒充为新 dispatchId
@@ -585,14 +1068,14 @@ def handle_post_tool(event, host="claude"):
     if not command:
         return
 
-    is_worker_start = bool(ORCA_WORKER_START_RE.search(command))
-    dispatch_target = DISPATCH_TARGET_RE.search(command) if ORCA_SEND_DISPATCH_RE.search(command) else None
-    if not is_worker_start and not dispatch_target:
+    invocation = extract_orca_invocation(command)
+    if not invocation:
         return
 
     tag_match = TAG_PATTERN.search(command)
-    flags = parse_cli_flags(command)
-    follow_up_of = flags.get("--retry-of") or (dispatch_target.group(1) if dispatch_target else None)
+    flags = invocation["flags"]
+    dispatch_target = invocation["dispatch_target"]
+    follow_up_of = flags.get("--retry-of") or dispatch_target
     is_follow_up = bool(follow_up_of)
     intended_action = "follow_up" if is_follow_up else "dispatch"
     receipt = parse_orca_receipt(response, is_follow_up=is_follow_up, follow_up_of=follow_up_of)

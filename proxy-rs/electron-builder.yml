@@ -5,7 +5,7 @@ directories:
   # 目录名以 .noindex 结尾，聚焦不收录这份包：它和 /Applications 里的同 bundle id，
   # 被收录的话从聚焦打开可能拉起它。scripts/install-current-mac.mjs 的 PACKAGE_OUTPUT 与此一致
   output: dist/app.noindex
-afterPack: build/after-pack.cjs
+afterPack: scripts/after-pack.cjs
 files:
   - '!**/.vscode/*'
   - '!src/*'
@@ -19,6 +19,8 @@ files:
   - '!node_modules/better-sqlite3/prebuilds/{win32,linux,linuxmusl}-*.node'
   # Serena CLI 作为 extraResources 单独随包，不重复打进 asar
   - '!out/serena-native/**'
+  # afterPack 钩子只在打包时加载，不随 App 分发
+  - '!scripts/after-pack.cjs'
 asarUnpack:
   - resources/**
   # 共享账号库驱动（Node-API 预编译包，Electron 直接加载，见改造方案 §0.8）

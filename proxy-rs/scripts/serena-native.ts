@@ -6,6 +6,13 @@ import { join } from 'node:path'
 import { SerenaInspector } from '../src/main/serena/runtimeInspector'
 import { SerenaManagement } from '../src/main/serena/management'
 import { NativeRegistration } from '../src/main/serena/nativeRegistration'
+import {
+  NATIVE_SERENA_VERSION_2_0,
+  NATIVE_SERENA_VERSION_2_1,
+  type NativeSerenaVersion
+} from '../src/main/serena/nativeServices'
+import { isSupportedNativeSerenaVersion } from '../src/main/serena/serviceStore'
+import { RuntimeMigration } from '../src/main/serena/runtimeMigration'
 import { dedupeLanguageServers } from '../src/main/serena/languageServerDedupe'
 import type { SerenaNativeAction } from '../src/shared/serena'
 
@@ -15,7 +22,7 @@ const CONTROL_ACTIONS: Record<string, SerenaNativeAction> = {
   restart: 'restartNative'
 }
 const USAGE =
-  'Usage: serena-native preview|stage|register --root PATH [--languages typescript,python] [--port PORT] [--confirm] | start|stop|restart --root PATH --confirm | refresh --confirm [--restart] | dedupe --confirm | unregister --root PATH --confirm | resume | inspect'
+  'Usage: serena-native preview|stage|register --root PATH [--languages typescript,python] [--port PORT] [--confirm] | start|stop|restart --root PATH --confirm | refresh --confirm [--restart] | dedupe --confirm | unregister --root PATH --confirm | migrate-preview [--to 2.1.0] | migrate-apply [--to 2.1.0] --plan-hash SHA256 --confirm [--no-start] | migrate-rollback-preview [--migration ID] [--to 2.0.0] | migrate-rollback [--migration ID] --to 2.0.0 --plan-hash SHA256 --confirm [--no-start] | lock-status | migrate-unlock-stale --lock-hash SHA256 --confirm | resume | inspect'
 
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
@@ -27,13 +34,92 @@ async function main(): Promise<void> {
       confirm: { type: 'boolean' },
       restart: { type: 'boolean' },
       'exclude-external-links': { type: 'boolean' },
-      'exclude-paths': { type: 'string' }
+      'exclude-paths': { type: 'string' },
+      to: { type: 'string' },
+      'plan-hash': { type: 'string' },
+      'lock-hash': { type: 'string' },
+      migration: { type: 'string' },
+      'no-start': { type: 'boolean' }
     }
   })
   const manager = new SerenaManagement(new SerenaInspector())
   const action = positionals[0]
+  if (action === 'lock-status') {
+    // 只读锁诊断：不调用 snapshot/迁移预检，不读写登记、运行时或启动状态。
+    const migration = new RuntimeMigration(manager.inspector, manager.native)
+    process.stdout.write(JSON.stringify(await migration.lockStatus()) + '\n')
+    return
+  }
   if (action === 'inspect') {
     process.stdout.write(JSON.stringify((await manager.snapshot()).snapshot) + '\n')
+    return
+  }
+  if (action === 'migrate-preview') {
+    const to = values.to ?? NATIVE_SERENA_VERSION_2_1
+    if (!isSupportedNativeSerenaVersion(to)) throw new Error(`Unsupported target version: ${to}`)
+    const migration = new RuntimeMigration(manager.inspector, manager.native)
+    process.stdout.write(JSON.stringify(await migration.preview(to as NativeSerenaVersion)) + '\n')
+    return
+  }
+  if (action === 'migrate-apply') {
+    if (!values.confirm)
+      throw new Error('Runtime migration requires explicit user approval (--confirm)')
+    if (!values['plan-hash'])
+      throw new Error('migrate-apply requires --plan-hash from migrate-preview')
+    const to = values.to ?? NATIVE_SERENA_VERSION_2_1
+    if (!isSupportedNativeSerenaVersion(to)) throw new Error(`Unsupported target version: ${to}`)
+    const migration = new RuntimeMigration(manager.inspector, manager.native)
+    const result = await migration.apply({
+      toVersion: to as NativeSerenaVersion,
+      planHash: values['plan-hash'],
+      startRunning: !values['no-start']
+    })
+    process.stdout.write(JSON.stringify(result) + '\n')
+    return
+  }
+  if (action === 'migrate-rollback-preview') {
+    const to = values.to ?? NATIVE_SERENA_VERSION_2_0
+    if (!isSupportedNativeSerenaVersion(to)) throw new Error(`Unsupported target version: ${to}`)
+    const migration = new RuntimeMigration(manager.inspector, manager.native)
+    process.stdout.write(
+      JSON.stringify(
+        await migration.rollbackPreview({
+          migrationId: values.migration,
+          targetVersion: to as NativeSerenaVersion
+        })
+      ) + '\n'
+    )
+    return
+  }
+  if (action === 'migrate-rollback') {
+    if (!values.confirm)
+      throw new Error('Runtime rollback requires explicit user approval (--confirm)')
+    if (!values.to)
+      throw new Error('migrate-rollback requires explicit --to VERSION (for example --to 2.0.0)')
+    if (!isSupportedNativeSerenaVersion(values.to))
+      throw new Error(`Unsupported target version: ${values.to}`)
+    if (!values['plan-hash'])
+      throw new Error('migrate-rollback requires --plan-hash from migrate-rollback-preview')
+    const migration = new RuntimeMigration(manager.inspector, manager.native)
+    const result = await migration.rollback({
+      migrationId: values.migration,
+      targetVersion: values.to as NativeSerenaVersion,
+      planHash: values['plan-hash'],
+      startRunning: !values['no-start']
+    })
+    process.stdout.write(JSON.stringify(result) + '\n')
+    return
+  }
+  if (action === 'migrate-unlock-stale') {
+    if (!values.confirm)
+      throw new Error('Stale lock recovery requires explicit user approval (--confirm)')
+    if (!values['lock-hash'])
+      throw new Error(
+        'migrate-unlock-stale requires --lock-hash from lock-status (only when status is "stale")'
+      )
+    const migration = new RuntimeMigration(manager.inspector, manager.native)
+    const result = await migration.reclaimStaleLock(values['lock-hash'])
+    process.stdout.write(JSON.stringify({ state: 'unlocked-stale', ...result }) + '\n')
     return
   }
   if (action === 'resume') {

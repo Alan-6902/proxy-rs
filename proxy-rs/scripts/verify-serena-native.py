@@ -12,6 +12,8 @@ import urllib.request
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_REFERENCE_CHARS = 100_000
 CORE_LANGUAGES = {"typescript", "vue", "java", "python", "rust", "go", "bash", "c", "cpp", "csharp"}
+SUPPORTED_VERSIONS = ("2.0.0", "2.1.0")
+DEFAULT_EXPECTED_VERSION = "2.0.0"
 
 
 def tool_value(text):
@@ -159,7 +161,9 @@ def overview_symbol(overview):
     return candidates[0][1] if candidates else None
 
 
-def verify(url, root, checks=None):
+def verify(url, root, checks=None, expected_version=DEFAULT_EXPECTED_VERSION):
+    if expected_version not in SUPPORTED_VERSIONS:
+        raise ValueError(f"Unsupported expected Serena version: {expected_version}")
     root = os.path.realpath(root)
     checks = checks or {
         "typescript": {"path": "proxy-rs/src/main/serena/management.ts", "symbol": "SerenaManagement", "reference": "proxy-rs/src/main/serena/ipc-handlers.ts"},
@@ -214,8 +218,9 @@ def verify(url, root, checks=None):
             raise RuntimeError("No semantic sample supplied")
         first.close()
         overview = second.call("get_symbols_overview", {"relative_path": first_path, "depth": 0})
+        result["expected_version"] = expected_version
         result["second_client_survives_first_exit"] = isinstance(overview, dict)
-        result["passed"] = result["server_version"] == "2.0.0" and result["second_client_survives_first_exit"]
+        result["passed"] = result["server_version"] == expected_version and result["second_client_survives_first_exit"]
         return result
     finally:
         first.close()
@@ -227,13 +232,19 @@ if __name__ == "__main__":
     parser.add_argument("--url", required=True)
     parser.add_argument("--root", required=True)
     parser.add_argument("--samples", help="JSON map: language -> path, optional exact symbol and known reference")
+    parser.add_argument(
+        "--expected-version",
+        default=DEFAULT_EXPECTED_VERSION,
+        choices=SUPPORTED_VERSIONS,
+        help="Expected Serena MCP serverInfo.version (default: 2.0.0)",
+    )
     args = parser.parse_args()
     try:
         checks = None
         if args.samples:
             with open(args.samples, encoding="utf-8") as stream:
                 checks = json.load(stream)
-        report = verify(args.url, args.root, checks)
+        report = verify(args.url, args.root, checks, expected_version=args.expected_version)
         print(json.dumps(report, ensure_ascii=False))
         raise SystemExit(0 if report["passed"] else 1)
     except Exception as error:

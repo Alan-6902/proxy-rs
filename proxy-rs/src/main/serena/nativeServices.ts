@@ -11,7 +11,14 @@ import {
 } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { parse as parseYaml } from 'yaml'
-import { SerenaServiceStore } from './serviceStore'
+import {
+  NATIVE_SERENA_VERSION_2_0,
+  NATIVE_SERENA_VERSION_2_1,
+  SUPPORTED_NATIVE_SERENA_VERSIONS,
+  SerenaServiceStore,
+  type NativeSerenaVersion
+} from './serviceStore'
+import { withNativeLock } from './operationLock'
 import {
   SERENA_LS_BUSY_CPU,
   SERENA_REGISTRY_BYTES,
@@ -24,27 +31,115 @@ import {
   parseListeners,
   parseProcesses,
   readBounded,
+  within,
   type InspectedRuntime,
   type InternalInstance,
   type SerenaProcess
 } from './runtimeInspector'
 
-export const NATIVE_SERENA_VERSION = '2.0.0'
-const NATIVE_PYTHON_VERSION = '3.13'
+export const NATIVE_SERENA_VERSION: NativeSerenaVersion = NATIVE_SERENA_VERSION_2_0
+export {
+  NATIVE_SERENA_VERSION_2_0,
+  NATIVE_SERENA_VERSION_2_1,
+  SUPPORTED_NATIVE_SERENA_VERSIONS,
+  type NativeSerenaVersion
+}
+export const NATIVE_RUNTIME_SPECS: Record<NativeSerenaVersion, { pythonVersion: string }> = {
+  [NATIVE_SERENA_VERSION_2_0]: { pythonVersion: '3.13' },
+  [NATIVE_SERENA_VERSION_2_1]: { pythonVersion: '3.13' }
+}
 const REGISTRY_LIMIT = SERENA_REGISTRY_BYTES
 // JDTLS 等语言服务器退出可能超过 10 秒。
 const STOP_WAIT_MS = 20_000
 const POLL_MS = 400
 export const NATIVE_CLI_NAME = 'serena-native.cjs'
 export const RESUME_LABEL = 'com.proxy-rs.serena.resume'
-const DESIRED_STATE_FILE = 'desired-state.json'
+export const DESIRED_STATE_FILE = 'desired-state.json'
 const EXEMPTIONS_FILE = 'exemptions.json'
-type DesiredState = 'running' | 'stopped'
+export type DesiredState = 'running' | 'stopped'
+
+export interface NativeRuntimePaths {
+  base: string
+  runtimeDir: string
+  executable: string
+  python: string
+  certificateFile: string
+}
+
+export function nativeRuntimePaths(home: string, version: NativeSerenaVersion): NativeRuntimePaths {
+  const base = join(home, '.local/share/serena-native')
+  const runtimeDir = join(base, 'runtime', version)
+  const pythonVersion = NATIVE_RUNTIME_SPECS[version].pythonVersion
+  return {
+    base,
+    runtimeDir,
+    executable: join(runtimeDir, 'bin/serena'),
+    python: join(runtimeDir, 'bin/python'),
+    certificateFile: join(
+      runtimeDir,
+      'lib',
+      `python${pythonVersion}`,
+      'site-packages/certifi/cacert.pem'
+    )
+  }
+}
+
+export async function verifyRuntimeFiles(
+  home: string,
+  version: NativeSerenaVersion
+): Promise<NativeRuntimePaths> {
+  const paths = nativeRuntimePaths(home, version)
+  let baseInfo: Awaited<ReturnType<typeof lstat>>
+  try {
+    baseInfo = await lstat(paths.base)
+  } catch {
+    throw new SerenaError('nativeConfigInvalid')
+  }
+  if (
+    baseInfo.isSymbolicLink() ||
+    !baseInfo.isDirectory() ||
+    (await realpath(paths.base).catch(() => null)) !== paths.base
+  )
+    throw new SerenaError('unsafePath')
+  const runtimeDirInfo = await lstat(paths.runtimeDir).catch(() => null)
+  if (
+    !runtimeDirInfo ||
+    runtimeDirInfo.isSymbolicLink() ||
+    !runtimeDirInfo.isDirectory() ||
+    (runtimeDirInfo.mode & 0o022) !== 0 ||
+    (process.getuid && runtimeDirInfo.uid !== process.getuid()) ||
+    (await realpath(paths.runtimeDir).catch(() => null)) !== paths.runtimeDir ||
+    !within(paths.base, paths.runtimeDir)
+  )
+    throw new SerenaError('nativeConfigInvalid')
+  const executable = await lstat(paths.executable).catch(() => null)
+  if (
+    !executable ||
+    executable.isSymbolicLink() ||
+    !executable.isFile() ||
+    (executable.mode & 0o022) !== 0 ||
+    (process.getuid && executable.uid !== process.getuid()) ||
+    !within(paths.runtimeDir, await realpath(paths.executable).catch(() => ''))
+  )
+    throw new SerenaError('nativeConfigInvalid')
+  const certificate = await lstat(paths.certificateFile).catch(() => null)
+  if (
+    !certificate ||
+    certificate.isSymbolicLink() ||
+    !certificate.isFile() ||
+    (certificate.mode & 0o022) !== 0 ||
+    (process.getuid && certificate.uid !== process.getuid()) ||
+    !within(paths.runtimeDir, await realpath(paths.certificateFile).catch(() => ''))
+  )
+    throw new SerenaError('nativeConfigInvalid')
+  return paths
+}
 
 export interface NativeService {
   id: string
   root: string
   port: number
+  version: NativeSerenaVersion
   label: string
   directory: string
   home: string
@@ -54,7 +149,7 @@ export interface NativeService {
   plist: string
   url: string
 }
-interface NativeEntry extends InternalInstance {
+export interface NativeEntry extends InternalInstance {
   service: NativeService
   loaded: boolean
   jobOwned: boolean
@@ -64,27 +159,26 @@ interface NativeEntry extends InternalInstance {
 export function nativeServiceId(root: string): string {
   return createHash('sha256').update(root).digest('hex')
 }
-export function nativeService(home: string, root: string, port: number): NativeService {
+export function nativeService(
+  home: string,
+  root: string,
+  port: number,
+  version: NativeSerenaVersion = NATIVE_SERENA_VERSION
+): NativeService {
   const id = nativeServiceId(root)
-  const base = join(home, '.local/share/serena-native')
-  const directory = join(base, 'services', id)
+  const runtime = nativeRuntimePaths(home, version)
+  const directory = join(runtime.base, 'services', id)
   return {
     id,
     root,
     port,
+    version,
     directory,
     label: `com.proxy-rs.serena.${id.slice(0, 16)}`,
     home: join(directory, 'home'),
     projectData: join(directory, 'project'),
-    executable: join(base, 'runtime', NATIVE_SERENA_VERSION, 'bin/serena'),
-    certificateFile: join(
-      base,
-      'runtime',
-      NATIVE_SERENA_VERSION,
-      'lib',
-      `python${NATIVE_PYTHON_VERSION}`,
-      'site-packages/certifi/cacert.pem'
-    ),
+    executable: runtime.executable,
+    certificateFile: runtime.certificateFile,
     plist: join(directory, 'service.plist'),
     url: `http://127.0.0.1:${port}/mcp`
   }
@@ -163,11 +257,31 @@ export class NativeServices {
   constructor(private readonly inspector: SerenaInspector) {}
 
   async services(): Promise<NativeService[]> {
-    const records = await new SerenaServiceStore(this.inspector.home, NATIVE_SERENA_VERSION).read()
-    return records.map(({ root, port }) => nativeService(this.inspector.home, root, port))
+    const records = await new SerenaServiceStore(this.inspector.home).read()
+    return records.map(({ root, port, version }) =>
+      nativeService(this.inspector.home, root, port, version)
+    )
   }
 
-  private async validPlist(service: NativeService): Promise<string | null> {
+  async isRuntimeInstalled(version: NativeSerenaVersion): Promise<boolean> {
+    try {
+      await verifyRuntimeFiles(this.inspector.home, version)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** 非空登记严格沿用其一致版本；空登记优先保持 2.0.0，仅装 2.1.0 时选用 2.1.0。 */
+  async activeVersion(services?: NativeService[]): Promise<NativeSerenaVersion> {
+    const list = services ?? (await this.services())
+    if (list.length > 0) return list[0].version
+    if (await this.isRuntimeInstalled(NATIVE_SERENA_VERSION_2_0)) return NATIVE_SERENA_VERSION_2_0
+    if (await this.isRuntimeInstalled(NATIVE_SERENA_VERSION_2_1)) return NATIVE_SERENA_VERSION_2_1
+    return NATIVE_SERENA_VERSION
+  }
+
+  async validPlist(service: NativeService): Promise<string | null> {
     try {
       try {
         await stat(join(service.directory, 'registration-pending.json'))
@@ -196,10 +310,7 @@ export class NativeServices {
         plist.StandardErrorPath !== join(service.directory, 'stderr.log')
       )
         return null
-      const executable = await stat(service.executable)
-      if (!executable.isFile() || (executable.mode & 0o022) !== 0) return null
-      const certificate = await stat(service.certificateFile)
-      if (!certificate.isFile() || (certificate.mode & 0o022) !== 0) return null
+      await verifyRuntimeFiles(this.inspector.home, service.version)
       const project = await readBounded(
         join(service.projectData, 'project.yml'),
         service.projectData,
@@ -224,9 +335,14 @@ export class NativeServices {
   }
 
   async entries(): Promise<Map<string, NativeEntry>> {
+    if (this.inspector.platform !== 'darwin') return new Map()
+    const services = await this.services()
+    return this.entriesForServices(services)
+  }
+
+  async entriesForServices(services: NativeService[]): Promise<Map<string, NativeEntry>> {
     const entries = new Map<string, NativeEntry>()
     if (this.inspector.platform !== 'darwin') return entries
-    const services = await this.services()
     if (!services.length) return entries
     const [ps, sockets] = await Promise.all([
       this.inspector.run('/bin/ps', ['-axo', 'pid=,ppid=,lstart=,%cpu=,rss=,command=']),
@@ -332,7 +448,7 @@ export class NativeServices {
         recordedStatus: absent ? 'stopped' : matching ? 'running' : null,
         exempt: !exemptions.invalid && exemptions.roots.has(service.root),
         native: {
-          version: NATIVE_SERENA_VERSION,
+          version: service.version,
           url: service.url,
           label: service.label,
           loaded,
@@ -362,7 +478,7 @@ export class NativeServices {
   async snapshot(): Promise<InspectedRuntime> {
     const snapshot: InspectedRuntime['snapshot'] = {
       sampledAt: Date.now(),
-      version: NATIVE_SERENA_VERSION,
+      version: null,
       registrationAvailable: false,
       instances: [],
       registeredRoots: [],
@@ -375,8 +491,10 @@ export class NativeServices {
       return { snapshot, entries: new Map() }
     }
     try {
-      const entries = await this.entries()
       const services = await this.services()
+      const entries = await this.entriesForServices(services)
+      const activeVersion = await this.activeVersion(services)
+      snapshot.version = activeVersion
       snapshot.instances = [...entries.values()].map((item) => item.view)
       snapshot.registeredRoots = services.map((item) => item.root)
       snapshot.registrations = await this.inspector.registrations(services, () => {
@@ -384,25 +502,19 @@ export class NativeServices {
       })
       if (snapshot.registrations.some((item) => !item.matches))
         snapshot.issues.push('configurationOverlap')
-      try {
-        const runtime = await stat(
-          join(
-            this.inspector.home,
-            '.local/share/serena-native/runtime',
-            NATIVE_SERENA_VERSION,
-            'bin/serena'
-          )
-        )
-        snapshot.registrationAvailable = runtime.isFile() && (runtime.mode & 0o022) === 0
-      } catch {
-        /* 未安装固定运行时。 */
-      }
+      snapshot.registrationAvailable = await this.isRuntimeInstalled(activeVersion)
       if (snapshot.partial) snapshot.issues.push('sourceUnavailable')
       if ((await this.exemptionList()).invalid) snapshot.issues.push('exemptionListInvalid')
       return { snapshot, entries }
-    } catch {
+    } catch (error) {
       snapshot.partial = true
-      snapshot.issues.push('nativeRegistryInvalid')
+      snapshot.version = null
+      snapshot.registrationAvailable = false
+      snapshot.issues.push(
+        error instanceof SerenaError && error.code === 'runtimeMigrationPending'
+          ? 'runtimeMigrationPending'
+          : 'nativeRegistryInvalid'
+      )
       return { snapshot, entries: new Map() }
     }
   }
@@ -436,50 +548,62 @@ export class NativeServices {
 
   async control(id: string, action: SerenaNativeAction, fingerprint: string): Promise<void> {
     if (action === 'unregisterNative') throw new SerenaError('invalidRequest')
-    const entry = (await this.entries()).get(id)
-    if (!entry || entry.fingerprint !== fingerprint) throw new SerenaError('stateChanged')
-    const blocked = entry.view.native?.blocked
-    if (blocked && !(action === 'stopNative' && blocked === 'nativeLegacyConflict'))
-      throw new SerenaError(blocked)
-    if (action === 'startNative' && entry.loaded) throw new SerenaError('stateChanged')
-    if (action !== 'startNative' && !entry.loaded) throw new SerenaError('stateChanged')
-    const service = entry.service
-    if (action !== 'startNative') {
-      const descendants = [...entry.processes.values()].filter((process) => {
-        let current: SerenaProcess | undefined = process
-        const seen = new Set<number>()
-        while (current && !seen.has(current.pid)) {
-          if (current.pid === entry.view.pid) return true
-          seen.add(current.pid)
-          current = entry.processes.get(current.ppid)
-        }
-        return false
-      })
-      await this.saveStopWitness(service, descendants)
-      const result = await this.inspector.run('/bin/launchctl', [
-        'bootout',
-        `gui/${process.getuid!()}/${service.label}`
+    await withNativeLock(this.inspector, 'service-control', async () => {
+      const entry = (await this.entries()).get(id)
+      if (!entry || entry.fingerprint !== fingerprint) throw new SerenaError('stateChanged')
+      const blocked = entry.view.native?.blocked
+      if (blocked && !(action === 'stopNative' && blocked === 'nativeLegacyConflict'))
+        throw new SerenaError(blocked)
+      if (action === 'startNative' && entry.loaded) throw new SerenaError('stateChanged')
+      if (action !== 'startNative' && !entry.loaded) throw new SerenaError('stateChanged')
+      const service = entry.service
+      if (action !== 'startNative')
+        await this.stopManagedJob(service, entry.view.pid, entry.processes)
+      if (action !== 'stopNative') await this.startManagedJob(service)
+      await this.saveDesiredState(service, action === 'stopNative' ? 'stopped' : 'running')
+    })
+  }
+
+  async stopManagedJob(
+    service: NativeService,
+    pid: number | null,
+    processes: Map<number, SerenaProcess>,
+    options: { verifyPortReleased?: boolean } = {}
+  ): Promise<void> {
+    const descendants =
+      pid === null
+        ? []
+        : [...processes.values()].filter((process) => {
+            let current: SerenaProcess | undefined = process
+            const seen = new Set<number>()
+            while (current && !seen.has(current.pid)) {
+              if (current.pid === pid) return true
+              seen.add(current.pid)
+              current = processes.get(current.ppid)
+            }
+            return false
+          })
+    await this.saveStopWitness(service, descendants)
+    const result = await this.inspector.run('/bin/launchctl', [
+      'bootout',
+      `gui/${process.getuid!()}/${service.label}`
+    ])
+    if (result.code !== 0 || result.timedOut) throw new SerenaError('commandUncertain')
+    const deadline = Date.now() + STOP_WAIT_MS
+    let alive = true
+    while (Date.now() < deadline) {
+      const check = await this.inspector.run('/bin/ps', [
+        '-axo',
+        'pid=,ppid=,lstart=,%cpu=,rss=,command='
       ])
-      if (result.code !== 0 || result.timedOut) throw new SerenaError('commandUncertain')
-      const deadline = Date.now() + STOP_WAIT_MS
-      let alive = true
-      while (Date.now() < deadline) {
-        const check = await this.inspector.run('/bin/ps', [
-          '-axo',
-          'pid=,ppid=,lstart=,%cpu=,rss=,command='
-        ])
-        if (check.code !== 0 || check.timedOut) break
-        const remaining = new Map(parseProcesses(check.stdout).map((item) => [item.pid, item]))
-        alive = descendants.some((item) => remaining.get(item.pid)?.start === item.start)
-        if (!alive) break
-        await new Promise((resolve) => setTimeout(resolve, POLL_MS))
-      }
-      if (alive) throw new SerenaError('nativeStillStopping')
-      await this.saveStopWitness(service, [])
+      if (check.code !== 0 || check.timedOut) break
+      const remaining = new Map(parseProcesses(check.stdout).map((item) => [item.pid, item]))
+      alive = descendants.some((item) => remaining.get(item.pid)?.start === item.start)
+      if (!alive) break
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS))
     }
-    if (action !== 'stopNative') {
-      if ((await realpath(service.root).catch(() => null)) !== service.root)
-        throw new SerenaError('invalidProject')
+    if (alive) throw new SerenaError('nativeStillStopping')
+    if (options.verifyPortReleased) {
       const listeners = await this.inspector.run('/usr/sbin/lsof', [
         '-nP',
         `-iTCP:${service.port}`,
@@ -488,14 +612,65 @@ export class NativeServices {
       ])
       if (listeners.timedOut || ![0, 1].includes(listeners.code) || listeners.stdout.trim())
         throw new SerenaError('nativePortBusy')
-      const result = await this.inspector.run('/bin/launchctl', [
-        'bootstrap',
-        `gui/${process.getuid!()}`,
-        service.plist
-      ])
-      if (result.code !== 0 || result.timedOut) throw new SerenaError('commandFailed')
     }
-    await this.saveDesiredState(service, action === 'stopNative' ? 'stopped' : 'running')
+    await this.saveStopWitness(service, [])
+  }
+
+  async startManagedJob(service: NativeService): Promise<void> {
+    if ((await realpath(service.root).catch(() => null)) !== service.root)
+      throw new SerenaError('invalidProject')
+    const listeners = await this.inspector.run('/usr/sbin/lsof', [
+      '-nP',
+      `-iTCP:${service.port}`,
+      '-sTCP:LISTEN',
+      '-Fpn'
+    ])
+    if (listeners.timedOut || ![0, 1].includes(listeners.code) || listeners.stdout.trim())
+      throw new SerenaError('nativePortBusy')
+    const result = await this.inspector.run('/bin/launchctl', [
+      'bootstrap',
+      `gui/${process.getuid!()}`,
+      service.plist
+    ])
+    if (result.code !== 0 || result.timedOut) throw new SerenaError('commandFailed')
+  }
+
+  async readDesiredStateStrict(
+    service: NativeService
+  ): Promise<{ state: DesiredState | null; raw: string | null }> {
+    const path = join(service.directory, DESIRED_STATE_FILE)
+    let info: Awaited<ReturnType<typeof lstat>>
+    try {
+      info = await lstat(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: null, raw: null }
+      throw new SerenaError('nativeConfigInvalid')
+    }
+    if (
+      info.isSymbolicLink() ||
+      !info.isFile() ||
+      (info.mode & 0o077) !== 0 ||
+      (process.getuid && info.uid !== process.getuid())
+    )
+      throw new SerenaError('nativeConfigInvalid')
+    let raw: string
+    let parsed: unknown
+    try {
+      raw = await readBounded(path, service.directory, REGISTRY_LIMIT)
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new SerenaError('nativeConfigInvalid')
+    }
+    const state =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>).state
+        : null
+    if (
+      (state !== 'running' && state !== 'stopped') ||
+      Object.keys(parsed as Record<string, unknown>).length !== 1
+    )
+      throw new SerenaError('nativeConfigInvalid')
+    return { state, raw }
   }
 
   private async desiredState(service: NativeService): Promise<DesiredState | null> {

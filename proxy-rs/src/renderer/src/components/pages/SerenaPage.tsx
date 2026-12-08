@@ -217,7 +217,11 @@ export function SerenaPage({ api = window.api.serena }: { api?: SerenaApi }): Re
   const visibleError =
     error ??
     loadError ??
-    (snapshot?.issues.includes('nativeRegistryInvalid') ? 'nativeRegistryInvalid' : null)
+    (snapshot?.issues.includes('runtimeMigrationPending')
+      ? 'runtimeMigrationPending'
+      : snapshot?.issues.includes('nativeRegistryInvalid')
+        ? 'nativeRegistryInvalid'
+        : null)
   const [notice, setNotice] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)

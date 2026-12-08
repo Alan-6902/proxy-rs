@@ -108,6 +108,8 @@ export const serenaZh = {
     alreadyRegistered: '该真实项目根已经登记，请使用现有服务。',
     registrationIncomplete:
       '登记中途失败，服务未获准启动。请按 migrations 中的记录修复，勿盲目重试。',
+    runtimeMigrationPending:
+      '运行时版本迁移正在进行或上次迁移中途失败，正常管理、自动清理与登录恢复已暂停；请先通过迁移回退入口恢复。',
     exemptionListInvalid: '准入白名单无法读取，本次没有任何项目被豁免。请修复 exemptions.json。'
   }
 }
@@ -233,6 +235,8 @@ export const serenaEn = {
       'This canonical project root is already registered. Use the existing service.',
     registrationIncomplete:
       'Registration failed partway through. Do not start or blindly retry; repair using the migration record.',
+    runtimeMigrationPending:
+      'A runtime version migration is in progress or failed partway through. Normal management, auto-cleanup and login resume are paused until recovered.',
     exemptionListInvalid:
       'The admission whitelist cannot be read. Nothing is exempt. Repair exemptions.json.'
   }

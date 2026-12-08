@@ -9,8 +9,12 @@ import {
   NATIVE_SERENA_VERSION,
   nativeArguments,
   nativeService,
+  verifyRuntimeFiles,
+  type NativeSerenaVersion,
   type NativeService
 } from './nativeServices'
+import { assertNoRuntimeMigrationPending } from './serviceStore'
+import { withNativeLock } from './operationLock'
 import {
   configObject,
   parseProcesses,
@@ -29,7 +33,7 @@ const LOMBOK_SHOW_GENERATED = 'lombok_show_generated'
 // Serena 2.0 默认展示 Lombok 生成方法，会绕过 JDTLS 对生成方法的跳过（eclipse.jdt.ls#2446），
 // 字段上千的 @Getter/@Setter 类单个 documentSymbol 就能超时。
 const JAVA_LOMBOK_PATH = [LS_SPECIFIC_SETTINGS, JAVA_LANGUAGE, LOMBOK_SHOW_GENERATED]
-// 固定 Serena 2.0.0 的 LanguageServerId；升级运行时需同步核对。
+// 固定 Serena 2.0.0 / 2.1.0 的 LanguageServerId（不自动切换语言服务器）。
 const LANGUAGE_KEYS = new Set([
   'ada',
   'al',
@@ -140,6 +144,7 @@ export interface RegistrationPlan {
   id: string
   root: string
   port: number
+  version: NativeSerenaVersion
   changes: Change[]
 }
 
@@ -285,7 +290,6 @@ async function hostCleanup(
 }
 
 export class NativeRegistration {
-  private busy = false
   constructor(
     readonly inspector: SerenaInspector,
     readonly native: NativeServices
@@ -322,22 +326,14 @@ export class NativeRegistration {
     }
     if (!Number.isInteger(port) || port < FIRST_PORT || port > LAST_PORT)
       throw new SerenaError('nativePortBusy')
-    const service = nativeService(this.inspector.home, root, port)
+    const version = await this.native.activeVersion(services)
+    const service = nativeService(this.inspector.home, root, port, version)
     if (
       (await existing(join(service.directory, 'registration-pending.json'), service.directory)) !==
       null
     )
       throw new SerenaError('registrationIncomplete')
-    const runtime = await lstat(service.executable)
-    if (
-      !runtime.isFile() ||
-      runtime.mode & 0o022 ||
-      (process.getuid && runtime.uid !== process.getuid())
-    )
-      throw new SerenaError('nativeConfigInvalid')
-    const certificate = await lstat(service.certificateFile)
-    if (!certificate.isFile() || (certificate.mode & 0o022) !== 0)
-      throw new SerenaError('nativeConfigInvalid')
+    await verifyRuntimeFiles(this.inspector.home, version)
     const changes: Change[] = []
     const add = async (
       path: string,
@@ -416,8 +412,12 @@ export class NativeRegistration {
       json({
         schemaVersion: 1,
         services: [
-          ...services.map(({ root, port }) => ({ root, port, version: NATIVE_SERENA_VERSION })),
-          { root, port, version: NATIVE_SERENA_VERSION }
+          ...services.map(({ root, port, version: itemVersion }) => ({
+            root,
+            port,
+            version: itemVersion
+          })),
+          { root, port, version }
         ]
       }),
       base,
@@ -425,81 +425,73 @@ export class NativeRegistration {
     )
     if (Buffer.byteLength(changes.at(-1)!.after) > SERENA_REGISTRY_BYTES)
       throw new SerenaError('nativeRegistryInvalid')
-    return { id: randomUUID(), root, port, changes }
+    return { id: randomUUID(), root, port, version, changes }
   }
 
   async publish(plan: RegistrationPlan): Promise<void> {
-    if (this.busy) throw new SerenaError('busy')
-    this.busy = true
     const base = join(this.inspector.home, '.local/share/serena-native')
     const directory = join(base, 'migrations', plan.id)
-    const lock = join(base, 'registration.lock')
-    let locked = false
     const done: string[] = []
-    const service = nativeService(this.inspector.home, plan.root, plan.port)
+    const version = plan.version ?? NATIVE_SERENA_VERSION
+    const service = nativeService(this.inspector.home, plan.root, plan.port, version)
     const pending = join(service.directory, 'registration-pending.json')
-    try {
-      await mkdir(base, { recursive: true, mode: 0o700 })
-      if ((await realpath(base)) !== base) throw new SerenaError('unsafePath')
-      try {
-        await mkdir(lock, { mode: 0o700 })
-        locked = true
-      } catch {
-        throw new SerenaError('busy')
-      }
-      await mkdir(directory, { recursive: true, mode: 0o700 })
-      await writeFile(join(directory, 'plan.json'), json(plan), { flag: 'wx', mode: 0o600 })
-      const boundary = (target: string): string => (within(base, target) ? base : plan.root)
-      for (const change of plan.changes) {
-        const before = await existing(change.path, boundary(change.path))
-        if ((before === null ? null : hash(before)) !== change.hash)
-          throw new SerenaError('stateChanged')
-      }
-      await mkdir(service.directory, { recursive: true, mode: 0o700 })
-      if (!within(base, await realpath(service.directory))) throw new SerenaError('unsafePath')
-      await writeFile(pending, json({ migration: plan.id }), { flag: 'wx', mode: 0o600 })
-      for (const change of plan.changes) {
-        const parent = dirname(change.path)
-        await mkdir(parent, { recursive: true, mode: 0o700 })
-        if (!within(boundary(change.path), await realpath(parent)))
-          throw new SerenaError('unsafePath')
-        const before = await existing(change.path, boundary(change.path))
-        if ((before === null ? null : hash(before)) !== change.hash)
-          throw new SerenaError('stateChanged')
-        const temporary = join(parent, `.serena-${plan.id}-${randomUUID()}`)
-        await writeFile(temporary, change.after, { mode: 0o600, flag: 'wx' })
-        await rename(temporary, change.path)
-        done.push(change.path)
-        await writeFile(join(directory, 'progress.json'), json({ state: 'publishing', done }), {
-          mode: 0o600
-        })
-      }
-      await writeFile(join(directory, 'progress.json'), json({ state: 'completed', done }), {
-        mode: 0o600
-      })
-      await rename(pending, join(directory, 'registration-completed.json'))
-      await this.native.services()
-    } catch (error) {
-      if (done.length) {
-        await writeFile(join(directory, 'progress.json'), json({ state: 'incomplete', done }), {
-          mode: 0o600
-        })
-        throw new SerenaError('registrationIncomplete')
-      }
-      throw error
-    } finally {
-      if (locked) {
-        // 保留锁记录而不永久删除文件；不自动接管其他进程的锁。
-        await rename(lock, join(directory, 'released-lock'))
-      }
-      this.busy = false
-    }
+    await withNativeLock(
+      this.inspector,
+      'registration-publish',
+      async (context) => {
+        await assertNoRuntimeMigrationPending(this.inspector.home)
+        try {
+          await mkdir(directory, { recursive: true, mode: 0o700 })
+          context.releaseDir = directory
+          await writeFile(join(directory, 'plan.json'), json(plan), { flag: 'wx', mode: 0o600 })
+          const boundary = (target: string): string => (within(base, target) ? base : plan.root)
+          for (const change of plan.changes) {
+            const before = await existing(change.path, boundary(change.path))
+            if ((before === null ? null : hash(before)) !== change.hash)
+              throw new SerenaError('stateChanged')
+          }
+          await mkdir(service.directory, { recursive: true, mode: 0o700 })
+          if (!within(base, await realpath(service.directory))) throw new SerenaError('unsafePath')
+          await writeFile(pending, json({ migration: plan.id }), { flag: 'wx', mode: 0o600 })
+          for (const change of plan.changes) {
+            const parent = dirname(change.path)
+            await mkdir(parent, { recursive: true, mode: 0o700 })
+            if (!within(boundary(change.path), await realpath(parent)))
+              throw new SerenaError('unsafePath')
+            const before = await existing(change.path, boundary(change.path))
+            if ((before === null ? null : hash(before)) !== change.hash)
+              throw new SerenaError('stateChanged')
+            const temporary = join(parent, `.serena-${plan.id}-${randomUUID()}`)
+            await writeFile(temporary, change.after, { mode: 0o600, flag: 'wx' })
+            await rename(temporary, change.path)
+            done.push(change.path)
+            await writeFile(join(directory, 'progress.json'), json({ state: 'publishing', done }), {
+              mode: 0o600
+            })
+          }
+          await writeFile(join(directory, 'progress.json'), json({ state: 'completed', done }), {
+            mode: 0o600
+          })
+          await rename(pending, join(directory, 'registration-completed.json'))
+          await this.native.services()
+        } catch (error) {
+          if (done.length) {
+            await writeFile(join(directory, 'progress.json'), json({ state: 'incomplete', done }), {
+              mode: 0o600
+            })
+            throw new SerenaError('registrationIncomplete')
+          }
+          throw error
+        }
+      },
+      { ensureBase: true, fallbackDir: directory }
+    )
   }
 
-  /** Rewrites launchd definitions of registered services; loaded jobs keep old arguments until restarted. */
+  /** Rewrites launchd definitions of registered services in their existing version; never migrates versions. */
   async refresh(): Promise<string[]> {
-    const services = await this.native.services()
     return this.locked(async (directory) => {
+      const services = await this.native.services()
       const changes: Array<{ root: string; path: string; before: string | null; after: string }> =
         []
       for (const service of services) {
@@ -528,10 +520,13 @@ export class NativeRegistration {
     const base = join(this.inspector.home, '.local/share/serena-native')
     const registry = join(base, 'registry.json')
     await this.locked(async (directory) => {
-      await this.native.services()
+      const services = await this.native.services()
       const before = await existing(registry, base)
       if (before === null) throw new SerenaError('notRegistered')
-      let data: { schemaVersion: number; services: Array<{ root: string; port: number }> }
+      let data: {
+        schemaVersion: number
+        services: Array<{ root: string; port: number; version: NativeSerenaVersion }>
+      }
       try {
         data = JSON.parse(before)
       } catch {
@@ -540,8 +535,10 @@ export class NativeRegistration {
       if (data?.schemaVersion !== 1 || !Array.isArray(data.services))
         throw new SerenaError('nativeRegistryInvalid')
       const entry = data.services.find((item) => item?.root === root)
-      if (!entry || !Number.isInteger(entry.port)) throw new SerenaError('notRegistered')
-      const service = nativeService(this.inspector.home, root, entry.port)
+      const registered = services.find((item) => item.root === root)
+      if (!entry || !registered || !Number.isInteger(entry.port))
+        throw new SerenaError('notRegistered')
+      const service = nativeService(this.inspector.home, root, entry.port, registered.version)
       const job = await this.inspector.run('/bin/launchctl', [
         'print',
         `gui/${process.getuid!()}/${service.label}`
@@ -597,24 +594,17 @@ export class NativeRegistration {
   }
 
   private async locked<T>(task: (directory: string) => Promise<T>): Promise<T> {
-    if (this.busy) throw new SerenaError('busy')
-    this.busy = true
     const base = join(this.inspector.home, '.local/share/serena-native')
     const directory = join(base, 'migrations', randomUUID())
-    const lock = join(base, 'registration.lock')
-    let locked = false
-    try {
-      try {
-        await mkdir(lock, { mode: 0o700 })
-        locked = true
-      } catch {
-        throw new SerenaError('busy')
-      }
-      await mkdir(directory, { recursive: true, mode: 0o700 })
-      return await task(directory)
-    } finally {
-      if (locked) await rename(lock, join(directory, 'released-lock'))
-      this.busy = false
-    }
+    return withNativeLock(
+      this.inspector,
+      'registration-maintenance',
+      async (context) => {
+        await mkdir(directory, { recursive: true, mode: 0o700 })
+        context.releaseDir = directory
+        return task(directory)
+      },
+      { fallbackDir: directory }
+    )
   }
 }

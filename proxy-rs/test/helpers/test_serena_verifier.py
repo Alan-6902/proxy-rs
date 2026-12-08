@@ -9,18 +9,28 @@ spec = importlib.util.spec_from_file_location("native_verifier", SCRIPT)
 assert spec is not None and spec.loader is not None
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+REAL_MCP_CLIENT = module.McpClient
 
 
 class FakeClient:
     binding = "/projects/example"
+    version = "2.0.0"
     overview = {"Class": ["Example"]}
     references = {"src/caller.ts": {"Function": [{"name_path": "call"}]}}
+    extra_tools: list[str] = []
 
     def __init__(self, _url):
-        self.tools = {name: {} for name in ["initial_instructions", "get_symbols_overview", "find_symbol", "find_referencing_symbols"]}
+        names = [
+            "initial_instructions",
+            "get_symbols_overview",
+            "find_symbol",
+            "find_referencing_symbols",
+            *self.extra_tools,
+        ]
+        self.tools = {name: {} for name in names}
 
     def initialize(self):
-        return {"serverInfo": {"version": "2.0.0"}}
+        return {"serverInfo": {"version": self.version}}
 
     def call(self, name, arguments):
         if name == "initial_instructions":
@@ -46,11 +56,41 @@ class VerifierTest(unittest.TestCase):
         self.addCleanup(self.mock.stop)
         self.samples = {"typescript": {"path": "src/example.ts", "symbol": "Example", "reference": "src/caller.ts"}}
 
-    def verify(self):
-        return module.verify("http://127.0.0.1:39101/mcp", "/projects/example", self.samples)
+    def verify(self, expected_version=None):
+        if expected_version is None:
+            return module.verify("http://127.0.0.1:39101/mcp", "/projects/example", self.samples)
+        return module.verify(
+            "http://127.0.0.1:39101/mcp",
+            "/projects/example",
+            self.samples,
+            expected_version=expected_version,
+        )
 
     def test_valid_structured_evidence(self):
-        self.assertTrue(self.verify()["passed"])
+        report = self.verify()
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["expected_version"], "2.0.0")
+        self.assertEqual(report["server_version"], "2.0.0")
+
+    def test_expected_version_2_1_0_matches_and_rejects_mismatch(self):
+        with patch.object(FakeClient, "version", "2.1.0"):
+            report = self.verify("2.1.0")
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["expected_version"], "2.1.0")
+            self.assertEqual(report["server_version"], "2.1.0")
+            self.assertFalse(self.verify()["passed"])
+        self.assertFalse(self.verify("2.1.0")["passed"])
+
+    def test_unsupported_expected_version_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported expected Serena version"):
+            self.verify("2.2.0")
+
+    def test_activate_project_and_non_loopback_stay_rejected(self):
+        with patch.object(FakeClient, "extra_tools", ["activate_project"]):
+            with self.assertRaisesRegex(RuntimeError, "fixed-project tool set"):
+                self.verify("2.1.0")
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            REAL_MCP_CLIENT("http://0.0.0.0:39101/mcp")
 
     def test_path_prefix_is_not_a_binding(self):
         with patch.object(FakeClient, "binding", "/projects/example-other"):

@@ -46,6 +46,7 @@ export type SerenaIssue =
   | 'notRegistered'
   | 'alreadyRegistered'
   | 'registrationIncomplete'
+  | 'runtimeMigrationPending'
   | 'exemptionListInvalid'
 
 export interface SerenaInstance {
